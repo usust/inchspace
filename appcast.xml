@@ -1,0 +1,22 @@
+<?xml version="1.0" standalone="yes"?>
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+    <channel>
+        <title>inchspace</title>
+        <item>
+            <title>0.0.19</title>
+            <pubDate>Wed, 02 Dec 2026 21:00:27 +0800</pubDate>
+            <link>https://github.com/usust/inchspace</link>
+            <sparkle:version>3</sparkle:version>
+            <sparkle:shortVersionString>0.0.19</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>26.5</sparkle:minimumSystemVersion>
+            <description sparkle:format="markdown"><![CDATA[# inchspace 0.0.19
+
+- 新增远程目录同步。可以定时将服务器文件同步到 Mac，也可以在 Linux AMD64 服务器上安装监听器，在文件变化后自动同步。
+- 新增端口管理，可按 TCP 或 UDP 筛选本机端口、查看占用进程，并在确认后结束进程。
+- 新增休眠设置，可分别调整电池供电和外接电源时的系统休眠与显示器关闭时间。
+- 更新工作台首页和工具目录，可从首页查看服务器与同步任务，也可通过搜索直接打开工具。
+]]></description>
+            <enclosure url="https://github.com/usust/inchspace/releases/download/v0.0.19/inchspace-0.0.19.dmg" length="15447499" type="application/octet-stream" sparkle:edSignature="mOaNANm+qLEUGLbpx/aIi9gWsXkZNAaIPNCXPtPcok1oZIe7Vr+lhWSmzqNUdZAUy2nbgTRXUyDyA+9VidITAw=="/>
+        </item>
+    </channel>
+</rss>

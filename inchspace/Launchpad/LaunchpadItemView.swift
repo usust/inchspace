@@ -41,10 +41,15 @@ struct LaunchpadEntryCell: View {
                 .frame(maxWidth: 106)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background {
+            if isHovering && !isEditing {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.055))
+            }
+        }
         .opacity(isDragged ? 0 : 1)
         .contentShape(Rectangle())
         .focusable()
-        .focusEffectDisabled()
         .onKeyPress(.return) {
             guard !isEditing else { return .ignored }
             onOpen()
@@ -55,6 +60,7 @@ struct LaunchpadEntryCell: View {
         .accessibilityElement(children: isEditing ? .contain : .combine)
         .accessibilityLabel(entry.displayName)
         .accessibilityHint(entryHint)
+        .accessibilityAction { onOpen() }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: isHovering)
         .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.75), value: isGroupCandidate)
     }
@@ -135,7 +141,7 @@ struct LaunchpadEntryCell: View {
             }
 
             Divider()
-            Button("从工作台移除", systemImage: "trash", role: .destructive, action: onDelete)
+            Button("从启动台移除", systemImage: "trash", role: .destructive, action: onDelete)
 
         case .group:
             Button("打开分组", systemImage: "folder", action: onOpen)
@@ -160,14 +166,14 @@ struct LaunchpadEntryCell: View {
 
     private var removeAccessibilityLabel: String {
         switch entry {
-        case .item: "从工作台移除 \(entry.displayName)"
+        case .item: "从启动台移除 \(entry.displayName)"
         case .group: "解散分组 \(entry.displayName)"
         }
     }
 
     private var removeHelpText: String {
         switch entry {
-        case .item: "从工作台移除快捷入口"
+        case .item: "从启动台移除快捷入口"
         case .group: "解散分组并保留其中的快捷入口"
         }
     }
@@ -312,12 +318,7 @@ struct LaunchpadIconImage: View {
                     .antialiased(true)
                     .scaledToFit()
             } else {
-                Image(systemName: fallbackSymbol)
-                    .resizable()
-                    .scaledToFit()
-                    .padding(size * 0.16)
-                    .foregroundStyle(.secondary)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: size * 0.22))
+                AppIconTile(symbol: item.category.librarySymbol, size: size)
             }
         }
         .frame(width: size, height: size)
@@ -326,13 +327,6 @@ struct LaunchpadIconImage: View {
         }
     }
 
-    private var fallbackSymbol: String {
-        switch item.category {
-        case .application: "app.dashed"
-        case .directory: "folder.fill"
-        case .website: "globe"
-        }
-    }
 }
 
 struct LaunchpadGroupIcon: View {
@@ -341,11 +335,8 @@ struct LaunchpadGroupIcon: View {
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 15, style: .continuous)
-                .fill(.regularMaterial)
-                .overlay {
-                    RoundedRectangle(cornerRadius: 15, style: .continuous)
-                        .stroke(Color.primary.opacity(0.08), lineWidth: 1)
-                }
+                .fill(Color.accentColor.opacity(0.08))
+                .appSurface(cornerRadius: 15)
 
             if items.isEmpty {
                 Image(systemName: "folder")

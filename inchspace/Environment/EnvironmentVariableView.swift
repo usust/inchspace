@@ -19,11 +19,19 @@ struct EnvironmentVariableView: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            Color(nsColor: .windowBackgroundColor).ignoresSafeArea()
             VStack(spacing: 0) {
                 toolbar
                 if let issue = model.scanIssues.first { issueBanner(issue) }
-                content
+                VStack(spacing: 0) {
+                    filters.padding(12)
+                    Divider()
+                    content
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .clipShape(.rect(cornerRadius: AppLayout.cardRadius))
+                .appSurface()
+                .padding(.horizontal, AppLayout.pagePadding)
+                .padding(.bottom, AppLayout.pagePadding)
             }
             keyboardActions
             if let toast = model.toast { toastView(toast).transition(.opacity.combined(with: .scale(scale: 0.96))) }
@@ -77,53 +85,34 @@ struct EnvironmentVariableView: View {
     }
 
     private var toolbar: some View {
-        VStack(spacing: 14) {
-            HStack(spacing: AppLayout.featureHeaderSpacing) {
-                AppFeatureTitle("环境变量")
-                Spacer(minLength: 16)
+        HStack(spacing: AppLayout.featureHeaderSpacing) {
+            AppFeatureTitle("环境变量", subtitle: "Shell 配置与 PATH 查找顺序")
+            Spacer(minLength: 12)
+            Button("新建变量", systemImage: "plus") { model.newVariable() }
+                .buttonStyle(.glassProminent)
+            Menu {
                 Button("重新加载", systemImage: "arrow.clockwise") { model.reload() }
-                    .buttonStyle(.bordered)
-                Button("新建变量", systemImage: "plus") { model.newVariable() }
-                    .buttonStyle(.borderedProminent)
-                Menu {
-                    Button("复制重新加载命令", systemImage: "doc.on.doc") { model.copy("source ~/.zprofile") }
-                } label: {
-                    Image(systemName: "ellipsis").frame(width: 18, height: 18)
-                }
-                .menuStyle(.borderlessButton)
-                .help("更多操作")
-                .accessibilityLabel("更多操作")
+                Button("复制重新加载命令", systemImage: "doc.on.doc") { model.copy("source ~/.zprofile") }
+            } label: {
+                Label("更多操作", systemImage: "ellipsis").labelStyle(.iconOnly)
             }
-            HStack(spacing: 12) {
-                HStack(spacing: 7) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField("搜索名称、值或来源", text: $model.searchText)
-                        .textFieldStyle(.plain)
-                        .focused($searchFocused)
-                        .accessibilityLabel("搜索环境变量")
-                    if !model.searchText.isEmpty {
-                        Button { model.searchText = "" } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("清除搜索")
-                    }
-                }
-                .padding(.horizontal, 11)
-                .frame(height: 32)
-                .appSurface(cornerRadius: 8)
-                Picker("来源", selection: $model.sourceFilter) {
-                    ForEach(model.sourceFilters) { filter in
-                        Text(filter.title).tag(filter)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .frame(width: 160)
-                .help("按环境变量来源过滤")
-            }
+            .menuStyle(.button)
+            .help("更多操作")
         }
         .appFeatureHeaderBackground()
+    }
+
+    private var filters: some View {
+        HStack(spacing: 12) {
+            LocalToolSearchField(prompt: "搜索名称、值或来源", text: $model.searchText, focus: $searchFocused)
+            Picker("来源", selection: $model.sourceFilter) {
+                ForEach(model.sourceFilters) { filter in Text(filter.title).tag(filter) }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .help("按配置文件筛选")
+            .frame(maxWidth: 180)
+        }
     }
 
     @ViewBuilder
@@ -163,7 +152,6 @@ struct EnvironmentVariableView: View {
                     .padding(.horizontal, 18).frame(height: 36).background(.ultraThinMaterial.opacity(0.36))
                 }
             }
-            .padding(20)
         }
     }
 

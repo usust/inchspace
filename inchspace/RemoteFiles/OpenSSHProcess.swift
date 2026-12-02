@@ -1,6 +1,6 @@
 import Foundation
 
-struct ProcessResult: Sendable {
+nonisolated struct ProcessResult: Sendable {
     let status: Int32
     let output: String
 }
@@ -8,9 +8,22 @@ struct ProcessResult: Sendable {
 nonisolated final class CancellableProcess: @unchecked Sendable {
     private let lock = NSLock()
     private var process: Process?
+    private var cancelled = false
 
-    func set(_ process: Process) { lock.withLock { self.process = process } }
-    func cancel() { lock.withLock { process?.interrupt(); process?.terminate() } }
+    func launch(_ process: Process) throws {
+        try lock.withLock {
+            guard !cancelled else { throw CancellationError() }
+            self.process = process
+            try process.run()
+        }
+    }
+
+    func cancel() {
+        lock.withLock {
+            cancelled = true
+            if let process, process.isRunning { process.terminate() }
+        }
+    }
 }
 
 enum OpenSSHProcess {
@@ -40,8 +53,8 @@ enum OpenSSHProcess {
             process.standardOutput = output
             process.standardError = output
             if input != nil { process.standardInput = inputPipe }
-            cancellation?.set(process)
-            try process.run()
+            if let cancellation { try cancellation.launch(process) }
+            else { try process.run() }
             if let input {
                 try inputPipe.fileHandleForWriting.write(contentsOf: input)
                 try inputPipe.fileHandleForWriting.close()

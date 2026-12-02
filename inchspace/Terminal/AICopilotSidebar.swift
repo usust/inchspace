@@ -47,8 +47,9 @@ struct AICopilotSidebar: View {
                 AppIconTile(symbol: "sparkles", size: 34)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("AI 助手").font(.headline)
-                    Text(conversation.isStreaming ? "正在整理回答…" : "与你一起处理终端任务")
-                        .font(.caption).foregroundStyle(.secondary)
+                    if conversation.isStreaming {
+                        Text("正在回答…").font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 Spacer(minLength: 0)
                 Button {
@@ -136,40 +137,29 @@ struct AICopilotSidebar: View {
     }
 
     private var emptyState: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("下一步，一起完成")
-                    .font(.system(size: 22, weight: .semibold))
-                Text("解释输出、排查错误，或把你的想法变成命令。运行前，你可以先审阅。")
-                    .font(.callout).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            VStack(spacing: 10) {
-                suggestion("解释最近的错误", detail: "理解输出，找到排查方向", symbol: "text.magnifyingglass")
-                suggestion("检查当前环境", detail: "确认路径、版本与依赖", symbol: "slider.horizontal.3")
-                suggestion("帮我生成命令", detail: "描述目标，审阅后再运行", symbol: "terminal")
-            }
+        VStack(alignment: .leading, spacing: 8) {
+            Text("从当前会话开始").font(.callout.weight(.semibold)).foregroundStyle(.secondary)
+            suggestion("解释最近的错误", symbol: "text.magnifyingglass")
+            suggestion("检查当前环境", symbol: "slider.horizontal.3")
+            suggestion("帮我生成命令", symbol: "terminal")
         }
-        .padding(.vertical, 16)
+        .padding(.vertical, 8)
     }
 
-    private func suggestion(_ title: String, detail: String, symbol: String) -> some View {
+    private func suggestion(_ title: String, symbol: String) -> some View {
         Button {
             draft = title
             composerFocused = true
         } label: {
             HStack(spacing: 10) {
-                AppIconTile(symbol: symbol, size: 34)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(title).font(.callout.weight(.medium)).foregroundStyle(.primary)
-                    Text(detail).font(.caption).foregroundStyle(.secondary)
-                }
+                Image(systemName: symbol).frame(width: 18).foregroundStyle(Color.accentColor)
+                Text(title).font(.callout.weight(.medium))
                 Spacer(minLength: 0)
-                Image(systemName: "arrow.up.left").font(.caption).foregroundStyle(.tertiary)
+                Image(systemName: "arrow.up.left").font(.caption).foregroundStyle(.secondary)
             }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .appSurface()
+            .padding(.horizontal, 14)
+            .frame(height: 40)
+            .appSurface(cornerRadius: 12)
         }
         .buttonStyle(AppCardButtonStyle())
     }

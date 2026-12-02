@@ -40,7 +40,7 @@
 2. 侧栏继续使用原生 `Label` 与 `.sidebar`；搜索继续使用 `.searchable(..., placement: .toolbar)`。
 3. 工具卡片删除固定 40×40 图标底板及悬停缩放，使用 `.headline` + `.imageScale(.medium)`；相邻标题承担可访问名称。
 4. 详情展示使用语义 `.largeTitle` 和 hierarchical 渲染，不固定 72×72 frame。
-5. App Icon 独立维护：传统 AppIcon 集合保证当前工程直接可运行；`IconSources` 提供 4 层 SVG，供 Icon Composer 生成 Default/Dark/Mono。
+5. App Icon 独立维护：传统 AppIcon 集合保证当前工程直接可运行；`Support/Design/IconSources` 提供 4 层 SVG，供 Icon Composer 生成 Default/Dark/Mono。
 
 ## 不适合本项目的设计
 

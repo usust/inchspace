@@ -4,7 +4,7 @@
 //
 //  Created by lyu on 8/3/26.
 //
-//  应用根视图：组织可折叠侧栏和空白详情区。
+//  主窗口的路由与工具间的会话交接。
 
 import Combine
 import SwiftUI
@@ -17,10 +17,11 @@ struct ContentView: View {
     @StateObject private var serverManager: ServerManager
     @StateObject private var terminalManager: TerminalManager
     @StateObject private var remoteFileModel: RemoteFileViewModel
+    @StateObject private var fileSyncStore = FileSyncStore()
     @StateObject private var pythonEnvironmentStore = PythonEnvironmentStore()
     @StateObject private var archiveModel = ArchiveViewModel.shared
     private let environmentService: EnvironmentVariableService
-    @State private var selection: SidebarDestination? = .workspace
+    @State private var selection: SidebarDestination? = .overview
     @State private var settingsTab: SettingsTab = .general
     @Environment(\.scenePhase) private var scenePhase
 
@@ -37,7 +38,6 @@ struct ContentView: View {
     var body: some View {
         AppNavigationShell(selection: $selection) {
             detailView
-                .background(AppPageBackground())
         }
         .onReceive(NotificationCenter.default.publisher(for: .inchspaceOpenSettings)) { notification in
             if let rawValue = notification.userInfo?["tab"] as? String,
@@ -50,6 +50,12 @@ struct ContentView: View {
             selection = .terminal
         }
         .onAppear { configureTerminalIntegration() }
+        .task { fileSyncStore.start(manager: serverManager) }
+        .onReceive(NotificationCenter.default.publisher(for: .inchspaceCreateFileSync)) { notification in
+            fileSyncStore.requestedServerID = notification.object as? UUID
+            fileSyncStore.showsEditor = true
+            selection = .fileSync
+        }
         .task { await runnerStore.bootstrap() }
         .task { await xenStore.restoreConnections() }
         .task { _ = environmentService.reloadEnvironment() }
@@ -60,8 +66,12 @@ struct ContentView: View {
 
     @ViewBuilder
     private var detailView: some View {
-        let destination = selection ?? .workspace
+        let destination = selection ?? .overview
         switch destination {
+        case .overview:
+            WorkspaceOverview(repository: repository, runner: runnerStore, servers: serverManager, sync: fileSyncStore)
+        case .catalog:
+            ToolCatalogView()
         case .workspace:
             WorkbenchView(repository: repository)
         case .appRepair:
@@ -78,18 +88,18 @@ struct ContentView: View {
             ServerManagerView(manager: serverManager, xenStore: xenStore)
         case .remoteFiles:
             RemoteFileView(model: remoteFileModel, serverManager: serverManager)
+        case .fileSync:
+            FileSyncView(store: fileSyncStore, manager: serverManager)
         case .environmentVariables:
             EnvironmentVariableView(service: environmentService, terminalManager: terminalManager)
         case .terminal:
             TerminalView(manager: terminalManager, serverManager: serverManager)
+        case .sleepConfiguration:
+            SleepConfigurationView()
+        case .portManager:
+            PortManagerView()
         case .developer:
-            DeveloperToolsView()
-        case .text, .image, .conversion:
-            ContentUnavailableView(
-                destination.title,
-                systemImage: destination.systemImage,
-                description: Text("此工具区域将在后续版本中提供。")
-            )
+            HostsView()
         case .settings:
             SettingsView(repository: repository, updateManager: updateManager, terminalManager: terminalManager, selectedCategory: $settingsTab)
         }

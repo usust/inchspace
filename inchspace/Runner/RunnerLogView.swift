@@ -68,7 +68,7 @@ struct RunnerLogView: View {
             }
             .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 18).frame(height: 34)
         }
-        .frame(minWidth: 780, minHeight: 560)
-        .background(.regularMaterial)
+        .frame(minWidth: 690, minHeight: 460)
+        .background(AppPageBackground())
     }
 }

@@ -5,7 +5,7 @@ struct RunnerLocalServicesView: View {
     @State private var search = ""
     @State private var pendingAction: PendingServiceAction?
     @State private var logPresentation: ServiceLogPresentation?
-    @State private var showsAddService = false
+    @Binding var showsAddService: Bool
 
     private var services: [RunnerService] {
         let keywords = search.split(whereSeparator: \Character.isWhitespace).map(String.init)
@@ -20,13 +20,12 @@ struct RunnerLocalServicesView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 HStack {
-                    Text("本机服务").font(.title2.weight(.semibold))
+                    Text("服务清单").font(.title3.weight(.semibold))
+                    Text("\(services.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     Spacer()
-                    TextField("搜索服务", text: $search).textFieldStyle(.roundedBorder).frame(width: 220)
-                    Button("添加服务", systemImage: "plus") { showsAddService = true }
-                        .buttonStyle(.borderedProminent)
+                    TextField("搜索服务", text: $search).textFieldStyle(.roundedBorder).frame(maxWidth: 220)
                     Button("刷新", systemImage: "arrow.clockwise") { Task { await store.refreshLocalServices() } }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.glass)
                 }
 
                 if services.isEmpty {
@@ -47,7 +46,9 @@ struct RunnerLocalServicesView: View {
                     .runnerGlassCard()
                 }
             }
-            .padding(.horizontal, 32).padding(.vertical, 26)
+            .padding(AppLayout.pagePadding)
+            .frame(maxWidth: AppLayout.contentMaxWidth)
+            .frame(maxWidth: .infinity)
         }
         .sheet(isPresented: $showsAddService) { RunnerAddServiceView(store: store) }
         .confirmationDialog(

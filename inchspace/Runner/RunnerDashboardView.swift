@@ -6,14 +6,14 @@ struct RunnerDashboardView: View {
     let editTask: (RunnerTask) -> Void
     let showLogs: (UUID) -> Void
 
-    private let columns = [GridItem(.adaptive(minimum: 260, maximum: 320), spacing: 12, alignment: .top)]
+    private let columns = [GridItem(.adaptive(minimum: 266, maximum: 410), spacing: 12, alignment: .top)]
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
+            VStack(alignment: .leading, spacing: 18) {
                 machineOverview
                 if !favoriteTasks.isEmpty {
-                    sectionTitle("常用")
+                    sectionTitle("收藏的任务")
                     favoriteStrip
                 }
                 taskSectionTitle
@@ -68,9 +68,7 @@ struct RunnerDashboardView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text(Host.current().localizedName ?? "这台 Mac")
                     .font(.title3.weight(.semibold)).lineLimit(1)
-                Label(store.runningCount > 0 ? "\(store.runningCount) 个任务正在运行" : "等待任务启动",
-                      systemImage: store.runningCount > 0 ? "play.circle.fill" : "pause.circle")
-                    .font(.caption).foregroundStyle(.secondary)
+                Text("本机资源").font(.caption).foregroundStyle(.secondary)
             }
         }
         .frame(maxWidth: 260, alignment: .leading)
@@ -78,7 +76,7 @@ struct RunnerDashboardView: View {
 
     private var metrics: some View {
         HStack(spacing: 24) {
-            metric(title: "运行中", value: "\(store.runningCount)", unit: "个任务")
+            metric(title: "运行中", value: "\(store.runningCount)", unit: "项")
             metric(title: "CPU", value: store.cpuPercent.formatted(.number.precision(.fractionLength(0))), unit: "%")
             metric(title: "内存", value: store.memoryPercent.formatted(.number.precision(.fractionLength(0))), unit: "%")
         }
@@ -124,24 +122,20 @@ struct RunnerDashboardView: View {
     }
 
     private var emptyTasks: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "terminal")
-                .font(.system(size: 30, weight: .medium))
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(Color.accentColor)
-                .frame(width: 68, height: 68)
-                .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-            Text("还没有任务").font(.headline)
-            Button(action: addTask) {
-                Label("新建任务", systemImage: "plus")
+        HStack(spacing: 16) {
+            AppIconTile(symbol: "terminal", size: 48)
+            VStack(alignment: .leading, spacing: 5) {
+                Text("还没有命令任务").font(.headline)
+                Text("添加常用命令，即可查看运行状态与日志。")
+                    .font(.callout).foregroundStyle(.secondary)
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.regular)
-            .keyboardShortcut("n", modifiers: .command)
-            .help("创建一个可运行的命令任务")
+            Spacer(minLength: 6)
+            Button("新建任务", systemImage: "plus", action: addTask)
+                .buttonStyle(.glass)
         }
-        .frame(maxWidth: .infinity, minHeight: 250)
-        .runnerGlassCard()
+        .padding(22)
+        .frame(maxWidth: .infinity)
+        .appSurface()
     }
 
     private var taskSectionTitle: some View {

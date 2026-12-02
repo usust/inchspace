@@ -17,6 +17,7 @@ struct ArchiveBrowserPanel: View {
             footer
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipShape(.rect(cornerRadius: AppLayout.cardRadius))
         .appSurface()
     }
 
@@ -41,17 +42,8 @@ struct ArchiveBrowserPanel: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .fixedSize()
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("搜索所有文件", text: $model.searchText).textFieldStyle(.plain)
-                if !model.searchText.isEmpty {
-                    Button { model.searchText = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
-                        .buttonStyle(.plain).accessibilityLabel("清除搜索")
-                }
-            }
-            .padding(.horizontal, 10).frame(width: 200, height: 26)
-            .background(Color(nsColor: .textBackgroundColor).opacity(0.6), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color(nsColor: .separatorColor).opacity(0.5)))
+            LocalToolSearchField(prompt: "搜索所有文件", text: $model.searchText)
+                .frame(width: 170)
         }
         .padding(.horizontal, 12).frame(height: 46)
     }

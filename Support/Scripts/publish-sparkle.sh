@@ -7,8 +7,8 @@ assume_yes=false
 
 usage() {
   echo "Usage: $script_name [--yes] <X.Y.Z> [--build <number>] [release-notes.md]" >&2
-  echo "Example: $script_name 1.1.0 Docs/ReleaseNotes/1.1.0.md" >&2
-  echo "Override: $script_name 1.1.0 --build 110 Docs/ReleaseNotes/1.1.0.md" >&2
+  echo "Example: $script_name 1.1.0 Support/Docs/ReleaseNotes/1.1.0.md" >&2
+  echo "Override: $script_name 1.1.0 --build 110 Support/Docs/ReleaseNotes/1.1.0.md" >&2
   echo >&2
   echo "Optional environment variables:" >&2
   echo "  SPARKLE_ACCOUNT           generate_keys account (default: inchspace)" >&2

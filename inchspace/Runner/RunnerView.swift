@@ -8,7 +8,7 @@ struct RunnerView: View {
         var id: String { rawValue }
         var title: String {
             switch self {
-            case .dashboard: "概览"
+            case .dashboard: "命令任务"
             case .localServices: "本机服务"
             }
         }
@@ -24,25 +24,21 @@ struct RunnerView: View {
     @State private var page: Page = .dashboard
     @State private var taskEditor: RunnerTaskEditorRequest?
     @State private var logTaskID: UUID?
+    @State private var showsAddService = false
 
     var body: some View {
-        ZStack {
-            RunnerBackground()
-            VStack(spacing: 0) {
-                header
-                Group {
-                    switch page {
-                    case .dashboard:
-                        RunnerDashboardView(
-                            store: store,
-                            addTask: presentNewTaskEditor,
-                            editTask: edit,
-                            showLogs: { logTaskID = $0 }
-                        )
-                    case .localServices:
-                        RunnerLocalServicesView(store: store)
-                    }
-                }
+        VStack(spacing: 0) {
+            header
+            switch page {
+            case .dashboard:
+                RunnerDashboardView(
+                    store: store,
+                    addTask: presentNewTaskEditor,
+                    editTask: edit,
+                    showLogs: { logTaskID = $0 }
+                )
+            case .localServices:
+                RunnerLocalServicesView(store: store, showsAddService: $showsAddService)
             }
         }
         .sheet(item: $taskEditor) { request in
@@ -64,7 +60,7 @@ struct RunnerView: View {
     private var header: some View {
         HStack(spacing: AppLayout.featureHeaderSpacing) {
             AppFeatureTitle("运行中心")
-            Spacer(minLength: 16)
+            Spacer(minLength: 12)
             Picker("页面", selection: $page) {
                 ForEach(Page.allCases) { item in
                     Text(item.title).tag(item)
@@ -72,9 +68,12 @@ struct RunnerView: View {
             }
             .labelsHidden()
             .pickerStyle(.segmented)
-            .frame(width: 200)
-            Button("新建任务", systemImage: "plus", action: presentNewTaskEditor)
-                .buttonStyle(.borderedProminent)
+            .fixedSize()
+            Button(page == .dashboard ? "新建任务" : "添加服务", systemImage: "plus") {
+                if page == .dashboard { presentNewTaskEditor() }
+                else { showsAddService = true }
+            }
+                .buttonStyle(.glassProminent)
                 .keyboardShortcut("n", modifiers: .command)
         }
         .appFeatureHeaderBackground()
@@ -86,13 +85,6 @@ struct RunnerView: View {
 
     private func presentNewTaskEditor() {
         taskEditor = RunnerTaskEditorRequest(task: nil)
-    }
-}
-
-struct RunnerBackground: View {
-    var body: some View {
-        Color(nsColor: .windowBackgroundColor)
-            .ignoresSafeArea()
     }
 }
 

@@ -1,6 +1,6 @@
 # GitHub 自动编译与发布
 
-当前保留手动 CI。Sparkle 更新使用 `Scripts/publish-sparkle.sh` 在发布 Mac 上完成
+当前保留手动 CI。Sparkle 更新使用 `Support/Scripts/publish-sparkle.sh` 在发布 Mac 上完成
 Ad-hoc 签名、GitHub Release 和 GitHub Pages appcast 发布，不使用 Apple Developer
 账号、公证或 App Store Connect。
 
@@ -56,13 +56,13 @@ xcodebuild test \
 ## 发布版本
 
 正式更新请使用 Sparkle 发布脚本；完整的首次配置见
-`Docs/SparkleUpdate.md`：
+`Support/Docs/SparkleUpdate.md`：
 
 ```bash
-./Scripts/publish-sparkle.sh 1.1.0 Docs/ReleaseNotes/1.1.0.md
+./Support/Scripts/publish-sparkle.sh 1.1.0 Support/Docs/ReleaseNotes/1.1.0.md
 ```
 
-`Scripts/release.sh` 是此前 Ad-hoc GitHub Release 流程的辅助脚本，不要再用它发布
+`Support/Scripts/release.sh` 是此前 Ad-hoc GitHub Release 流程的辅助脚本，不要再用它发布
 Sparkle 更新。
 
 脚本成功后，GitHub Releases 页面会出现：
@@ -86,4 +86,4 @@ inchspace-1.0.0.dmg.sha256
 
 ## Sparkle
 
-首次密钥配置、发布脚本参数、安全要求和端到端更新测试见 `Docs/SparkleUpdate.md`。
+首次密钥配置、发布脚本参数、安全要求和端到端更新测试见 `Support/Docs/SparkleUpdate.md`。

@@ -41,7 +41,7 @@ struct RunnerTaskEditor: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text(isEditing ? "编辑任务" : "新建任务").font(.title2.weight(.semibold))
+                AppFeatureTitle(isEditing ? "编辑任务" : "新建任务")
                 Spacer()
             }
             .padding(24)
@@ -113,14 +113,14 @@ struct RunnerTaskEditor: View {
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("保存", action: save)
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.glassProminent)
                     .keyboardShortcut(.defaultAction)
             }
             .padding(.horizontal, AppLayout.pagePadding)
             .padding(.vertical, 16)
         }
-        .frame(width: 610, height: 680)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .frame(width: 610, height: 510)
+        .background(AppPageBackground())
     }
 
     private func launchModeCard(_ mode: RunnerLaunchMode) -> some View {

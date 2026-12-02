@@ -6,6 +6,7 @@ struct EnvironmentPathManagerView: View {
     let source: EnvironmentVariableSource
     let onSaved: () -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var entries: [EnvironmentPathEntry] = []
     @State private var newPath = ""
     @State private var selectedID: UUID?
@@ -13,15 +14,8 @@ struct EnvironmentPathManagerView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("PATH").font(.title2.weight(.semibold))
-                    .help("拖动或使用箭头调整目录查找顺序。")
-                Spacer()
-                Button { dismiss() } label: { Image(systemName: "xmark.circle.fill") }
-                    .buttonStyle(.plain).foregroundStyle(.secondary)
-                    .accessibilityLabel("关闭")
-            }
-            .appFeatureHeaderBackground()
+            AppFeatureTitle("PATH 查找顺序", subtitle: source.displayName, subtitleLineLimit: 1)
+                .appFeatureHeaderBackground()
 
             List(selection: $selectedID) {
                 ForEach(entries) { entry in
@@ -29,7 +23,8 @@ struct EnvironmentPathManagerView: View {
                         Image(systemName: "line.3.horizontal")
                             .foregroundStyle(.tertiary)
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(entry.path).font(.system(.body, design: .monospaced)).lineLimit(1)
+                            Text(entry.path).font(.body.monospaced()).lineLimit(1)
+                                .truncationMode(.middle).help(entry.path)
                             Label(entry.exists ? "目录存在" : "目录不存在", systemImage: entry.exists ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                                 .font(.caption)
                                 .foregroundStyle(entry.exists ? AnyShapeStyle(.green) : AnyShapeStyle(.orange))
@@ -49,6 +44,7 @@ struct EnvironmentPathManagerView: View {
                 .onMove { indexes, offset in entries.move(fromOffsets: indexes, toOffset: offset) }
             }
             .listStyle(.inset)
+            .scrollContentBackground(.hidden)
 
             Divider()
             VStack(spacing: 12) {
@@ -77,13 +73,13 @@ struct EnvironmentPathManagerView: View {
                     Spacer()
                     Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                     Button("保存 PATH") { save() }
-                        .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                        .buttonStyle(.glassProminent).keyboardShortcut(.defaultAction)
                 }
             }
             .padding(AppLayout.pagePadding)
         }
-        .frame(width: 720, height: 620)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .frame(minWidth: 510, idealWidth: 640, minHeight: 360, idealHeight: 470)
+        .background(AppPageBackground())
         .onAppear { entries = service.pathEntries(from: source.value) }
     }
 
@@ -111,7 +107,7 @@ struct EnvironmentPathManagerView: View {
     private func moveSelected(by offset: Int) {
         guard let selectedID, let index = entries.firstIndex(where: { $0.id == selectedID }),
               entries.indices.contains(index + offset) else { return }
-        withAnimation(.smooth(duration: 0.2)) { entries.swapAt(index, index + offset) }
+        withAnimation(reduceMotion ? nil : AppMotion.feedback) { entries.swapAt(index, index + offset) }
     }
 
     private func chooseDirectory() {

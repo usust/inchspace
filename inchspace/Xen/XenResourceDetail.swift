@@ -44,7 +44,7 @@ struct XenResourceDetail: View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Button(action: back) { Image(systemName: "chevron.left") }.buttonStyle(.glass).help("返回清单")
-                Image(systemName: record.kind.symbol).font(.title2).foregroundStyle(.secondary)
+                AppIconTile(symbol: record.kind.symbol, size: 36)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(record.name).font(.title2.weight(.semibold)).lineLimit(2)
                     Text(record.isVM ? record.stateTitle : record.kind.title).font(.callout).foregroundStyle(.secondary)
@@ -122,8 +122,8 @@ struct XenResourceDetail: View {
                         Button("\(capability.title) · 暂不可用") {}.disabled(true)
                     }
                 } label: { Image(systemName: "ellipsis") }
-                .menuStyle(.borderlessButton).fixedSize().help("资源操作")
-            }.padding(.horizontal, 24).padding(.vertical, 16)
+                .menuStyle(.button).buttonStyle(.glass).fixedSize().help("资源操作").accessibilityLabel("资源操作")
+            }.padding(.horizontal, AppLayout.pagePadding).padding(.vertical, 10)
             Picker("详情栏目", selection: $tab) { ForEach(tabs, id: \.self) { Text($0) } }
                 .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 520).padding(.horizontal, 24).padding(.bottom, 16)
             ScrollView {
@@ -250,7 +250,7 @@ struct XenResourceDetail: View {
                     metric("内存上限", XenFormat.bytes(record["memory_static_max"]))
                     metric("状态", record.stateTitle)
                 }.padding(20).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 16))
+                    .appSurface()
             }
             if (record.isVM && record.state == "Running") || record.kind == .host {
                 XenMonitoringView(store: store, cluster: cluster, record: record)
@@ -264,6 +264,8 @@ struct XenResourceDetail: View {
                     if record.fields[key] != nil { info(title, displayField(key, record[key])) }
                 }
             }
+            .padding(18)
+            .appSurface()
         }
     }
     private var configuration: some View {

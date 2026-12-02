@@ -51,7 +51,7 @@ struct XenAdvancedEditor: View {
     private struct Entry: Identifiable { let id = UUID(); var key: String; var value: String }
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Text("高级配置").font(.title2.weight(.semibold))
+            AppFeatureTitle("高级配置", subtitle: vm.name, subtitleLineLimit: 1)
             Picker("配置类型", selection: $field) {
                 Text("平台").tag("platform"); Text("启动参数").tag("HVM_boot_params"); Text("其他配置").tag("other_config"); Text("主机与标签").tag("placement")
             }.pickerStyle(.segmented).labelsHidden().disabled(saving)
@@ -63,7 +63,7 @@ struct XenAdvancedEditor: View {
                     }
                     TextField("启动延迟（秒）", value: $delay, format: .number)
                     TextField("标签（以逗号分隔）", text: $tags)
-                }.formStyle(.grouped)
+                }.formStyle(.grouped).scrollContentBackground(.hidden)
             } else {
                 Text("平台与启动参数仅在虚拟机关机后修改。").font(.caption).foregroundStyle(.secondary)
                 ScrollView {
@@ -82,9 +82,10 @@ struct XenAdvancedEditor: View {
             if let message { XenInlineError(message: message) }
             HStack {
                 Spacer(); Button("取消", role: .cancel) { dismiss() }.disabled(saving)
-                Button(saving ? "正在保存…" : "保存") { save() }.buttonStyle(.borderedProminent).disabled(saving || (field != "placement" && vm.state != "Halted"))
+                Button(saving ? "正在保存…" : "保存") { save() }.buttonStyle(.glassProminent).disabled(saving || (field != "placement" && vm.state != "Halted"))
             }
         }.padding(24).frame(width: 640, height: 460).interactiveDismissDisabled(saving)
+        .background(AppPageBackground())
         .onAppear {
             populate(); hostID = vm["affinity"].string.isEmpty ? "OpaqueRef:NULL" : vm["affinity"].string
             delay = Int(vm["start_delay"].string) ?? 0; tags = vm["tags"].array.map(\.string).joined(separator: ", ")

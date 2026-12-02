@@ -190,7 +190,7 @@ private struct RunnerServerEditor: View {
                 TextField("名称", text: $server.name, prompt: Text("生产服务器"))
                 TextField("地址", text: $server.host, prompt: Text("192.168.1.100"))
                 TextField("用户名", text: $server.username, prompt: Text("root"))
-                TextField("端口", value: $server.port, format: .number)
+                TextField("端口", value: $server.port, format: .number.grouping(.never))
                 Picker("认证方式", selection: $server.authentication) {
                     ForEach(RunnerServerAuthentication.allCases) { method in
                         Text(method.title).tag(method)

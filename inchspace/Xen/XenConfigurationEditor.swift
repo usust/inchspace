@@ -17,8 +17,10 @@ struct XenConfigurationEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            Text("计算与启动配置").font(.title2.weight(.semibold))
-            Picker("配置", selection: $mode) { Text("内存"); Text("CPU"); Text("启动顺序") }.pickerStyle(.segmented)
+            AppFeatureTitle("计算与启动配置", subtitle: record.name, subtitleLineLimit: 1)
+            Picker("配置", selection: $mode) {
+                ForEach(["内存", "CPU", "启动顺序"], id: \.self) { Text($0).tag($0) }
+            }.pickerStyle(.segmented).labelsHidden()
             Form {
                 if mode == "内存" {
                     TextField("动态下限（GiB）", text: $minimum)
@@ -36,15 +38,16 @@ struct XenConfigurationEditor: View {
                     Text("c：磁盘　d：光驱　n：网络，例如 cdn。需关机后修改。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-            }.formStyle(.grouped).scrollDisabled(true)
+            }.formStyle(.grouped).scrollContentBackground(.hidden)
             if let message { XenInlineError(message: message) }
             HStack {
                 Spacer()
                 Button("取消", role: .cancel) { dismiss() }.disabled(saving)
                 Button(saving ? "正在保存…" : "保存") { save() }
-                    .buttonStyle(.borderedProminent).disabled(saving)
+                    .buttonStyle(.glassProminent).disabled(saving)
             }
-        }.padding(24).frame(width: 480).interactiveDismissDisabled(saving)
+        }.padding(24).frame(width: 480, height: 430).interactiveDismissDisabled(saving)
+        .background(AppPageBackground())
         .onAppear {
             cpu = Int(record["VCPUs_at_startup"].string) ?? 1
             cpuMaximum = Int(record["VCPUs_max"].string) ?? cpu

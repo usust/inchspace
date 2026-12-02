@@ -18,9 +18,7 @@ struct XenClusterEditor: View {
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            Text(isEditing ? "编辑 Xen 集群" : "添加 Xen 集群").font(.title2.weight(.semibold))
-            Text("填写 XCP-ng 或 XenServer 的管理地址，连接后识别资源池。")
-                .font(.callout).foregroundStyle(.secondary)
+            AppFeatureTitle(isEditing ? "编辑 Xen 集群" : "添加 Xen 集群", subtitle: "XCP-ng / XenServer")
             Form {
                 TextField("名称", text: $cluster.name)
                 TextField("管理地址", text: $cluster.address, prompt: Text("https://192.168.1.10"))
@@ -42,7 +40,7 @@ struct XenClusterEditor: View {
                 }
             }
             .formStyle(.grouped)
-            .scrollDisabled(true)
+            .scrollContentBackground(.hidden)
             if let message { Text(message).font(.callout).foregroundStyle(.red).textSelection(.enabled) }
             HStack {
                 Spacer()
@@ -54,13 +52,14 @@ struct XenClusterEditor: View {
                         dismiss()
                     } catch { message = error.localizedDescription }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.glassProminent)
                 .keyboardShortcut(.defaultAction)
                 .disabled(cluster.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (!isEditing && password.isEmpty))
             }
         }
         .padding(24)
-        .frame(width: 500)
+        .frame(width: 500, height: 480)
+        .background(AppPageBackground())
     }
 }
 
@@ -73,7 +72,7 @@ struct XenClusterSection: View {
             ForEach(store.clusters) { cluster in
                 Button { open(cluster) } label: {
                     HStack(spacing: 14) {
-                        Image(systemName: "square.stack.3d.up").font(.title2).foregroundStyle(.secondary).frame(width: 40)
+                        AppIconTile(symbol: "square.stack.3d.up", size: 42)
                         VStack(alignment: .leading, spacing: 5) {
                             Text(cluster.name).font(.headline).foregroundStyle(.primary)
                             Text(cluster.address).font(.callout).foregroundStyle(.secondary)
@@ -90,10 +89,10 @@ struct XenClusterSection: View {
                     }
                     .padding(18)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 16))
+                    .appSurface()
                     .contentShape(RoundedRectangle(cornerRadius: 16))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(AppCardButtonStyle())
                 .accessibilityLabel("\(cluster.name)，Xen 集群，\(store.state(cluster.id).connected ? "已连接" : "未连接")")
             }
         }

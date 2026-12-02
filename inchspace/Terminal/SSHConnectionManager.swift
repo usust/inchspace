@@ -35,6 +35,9 @@ enum SSHConnectionManager {
         credential: SSHCredential?,
         jumpHost: Server?
     ) throws -> TerminalProcessConfiguration {
+        var server = server
+        server.host = server.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        server.user = server.user.trimmingCharacters(in: .whitespacesAndNewlines)
         var arguments = [
             "-o", "ConnectTimeout=\(max(1, server.connectionTimeout))",
             "-o", "StrictHostKeyChecking=accept-new",
@@ -78,7 +81,7 @@ enum SSHConnectionManager {
         }
 
         if let jumpHost {
-            arguments += ["-J", "\(jumpHost.user)@\(jumpHost.host):\(jumpHost.port)"]
+            arguments += ["-J", "\(jumpHost.user.trimmingCharacters(in: .whitespacesAndNewlines))@\(jumpHost.host.trimmingCharacters(in: .whitespacesAndNewlines)):\(jumpHost.port)"]
         }
         arguments.append("\(server.user)@\(server.host)")
 

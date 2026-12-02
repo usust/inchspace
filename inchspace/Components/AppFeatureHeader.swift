@@ -2,11 +2,11 @@ import SwiftUI
 
 enum AppLayout {
     static let pagePadding: CGFloat = 24
-    static let sectionSpacing: CGFloat = 24
-    static let contentMaxWidth: CGFloat = 1120
-    static let cardRadius: CGFloat = 18
-    static let featureHeaderHorizontalPadding: CGFloat = 20
-    static let featureHeaderVerticalPadding: CGFloat = 16
+    static let sectionSpacing: CGFloat = 22
+    static let contentMaxWidth: CGFloat = 1160
+    static let cardRadius: CGFloat = 17
+    static let featureHeaderHorizontalPadding: CGFloat = 18
+    static let featureHeaderVerticalPadding: CGFloat = 12
     static let featureHeaderSpacing: CGFloat = 12
 }
 
@@ -15,10 +15,29 @@ enum AppMotion {
     static let transition = Animation.spring(response: 0.28, dampingFraction: 0.9)
 }
 
+enum AppPalette {
+    static let canvas = adaptive(light: 0xF5F6F2, dark: 0x191D1C)
+    static let card = adaptive(light: 0xFDFEFB, dark: 0x252A28)
+    static let ink = adaptive(light: 0x202C28, dark: 0xF1F4EF)
+    static let pine = adaptive(light: 0x276852, dark: 0x8BD2AE)
+    static let blue = adaptive(light: 0x3C6B8B, dark: 0x8FC1DF)
+    static let ochre = adaptive(light: 0x94642C, dark: 0xE7BC80)
+    static let violet = adaptive(light: 0x74638F, dark: 0xC6AFDE)
+    static let slate = adaptive(light: 0x516A68, dark: 0xADCECA)
+
+    private static func adaptive(light: Int, dark: Int) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let value = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
+            return NSColor(srgbRed: CGFloat((value >> 16) & 255) / 255,
+                           green: CGFloat((value >> 8) & 255) / 255,
+                           blue: CGFloat(value & 255) / 255, alpha: 1)
+        })
+    }
+}
+
 struct AppPageBackground: View {
     var body: some View {
-        Color(nsColor: .windowBackgroundColor)
-            .ignoresSafeArea()
+        AppPalette.canvas.ignoresSafeArea().allowsHitTesting(false)
     }
 }
 
@@ -34,9 +53,10 @@ struct AppFeatureTitle: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 4) {
             Text(title)
-                .font(.system(size: 24, weight: .semibold))
+                .font(.system(size: 24, weight: .bold))
+                .foregroundStyle(AppPalette.ink)
                 .lineLimit(1)
                 .accessibilityAddTraits(.isHeader)
             if let subtitle {
@@ -50,87 +70,60 @@ struct AppFeatureTitle: View {
     }
 }
 
-private struct AppFeatureHeaderModifier: ViewModifier {
-    let opacity: Double
+private struct AppGlassSurface: ViewModifier {
+    let radius: CGFloat
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
 
     func body(content: Content) -> some View {
-        content
-            .padding(.horizontal, AppLayout.featureHeaderHorizontalPadding)
-            .padding(.vertical, AppLayout.featureHeaderVerticalPadding)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background {
-                let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
-                if reduceTransparency || contrast == .increased {
-                    shape.fill(Color(nsColor: .controlBackgroundColor))
-                } else {
-                    shape.fill(.regularMaterial)
-                    shape.fill(Color(nsColor: .controlBackgroundColor).opacity(opacity * 0.35))
-                }
-            }
-            .overlay {
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .strokeBorder(Color(nsColor: .separatorColor).opacity(contrast == .increased ? 1 : 0.35))
-                    .allowsHitTesting(false)
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 12)
-            .padding(.bottom, 8)
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        if reduceTransparency || contrast == .increased {
+            content.background(AppPalette.card, in: shape)
+                .overlay { shape.strokeBorder(.primary.opacity(0.30)).allowsHitTesting(false) }
+        } else {
+            content.glassEffect(.regular, in: shape)
+        }
     }
 }
 
 private struct AppSurfaceModifier: ViewModifier {
     let cornerRadius: CGFloat
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.colorScheme) private var scheme
 
     func body(content: Content) -> some View {
-        content
-            .background(
-                Color(nsColor: .controlBackgroundColor),
-                in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-            )
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content.background(AppPalette.card, in: shape)
             .overlay {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(
-                        Color(nsColor: .separatorColor).opacity(contrast == .increased ? 1 : 0.4),
-                        lineWidth: 1
-                    )
+                shape.strokeBorder(.primary.opacity(contrast == .increased ? 0.35 : 0.10), lineWidth: 0.75)
                     .allowsHitTesting(false)
             }
-            .shadow(color: .black.opacity(contrast == .increased ? 0 : (colorScheme == .dark ? 0.12 : 0.035)), radius: 8, y: 3)
+            .shadow(color: .black.opacity(scheme == .dark ? 0.09 : 0.025), radius: 4, y: 2)
     }
 }
 
-/// Apply only to actionable cards; informational surfaces must not imply a click action.
 struct AppCardButtonStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
     func makeBody(configuration: Configuration) -> some View {
-        CardBody(configuration: configuration, reduceMotion: reduceMotion)
+        CardBody(configuration: configuration)
     }
 
     private struct CardBody: View {
         let configuration: ButtonStyle.Configuration
-        let reduceMotion: Bool
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
         @Environment(\.isEnabled) private var isEnabled
         @Environment(\.isFocused) private var isFocused
         @State private var isHovered = false
 
         var body: some View {
+            let shape = RoundedRectangle(cornerRadius: AppLayout.cardRadius, style: .continuous)
             configuration.label
-                .contentShape(RoundedRectangle(cornerRadius: AppLayout.cardRadius))
+                .contentShape(shape)
                 .overlay {
-                    RoundedRectangle(cornerRadius: AppLayout.cardRadius)
-                        .strokeBorder(
-                            Color.accentColor.opacity(isEnabled && (isHovered || isFocused) ? (isFocused ? 1 : 0.55) : 0),
-                            lineWidth: isFocused ? 2 : 1
-                        )
+                    shape.strokeBorder(AppPalette.pine.opacity(isEnabled && (isHovered || isFocused) ? 0.8 : 0), lineWidth: isFocused ? 2 : 1)
                         .allowsHitTesting(false)
                 }
                 .scaleEffect(configuration.isPressed && !reduceMotion ? 0.985 : 1)
-                .opacity(isEnabled ? (configuration.isPressed ? 0.82 : 1) : 0.5)
+                .opacity(isEnabled ? (configuration.isPressed ? 0.85 : 1) : 0.5)
                 .onHover { isHovered = $0 }
                 .animation(reduceMotion ? nil : AppMotion.feedback, value: isHovered)
                 .animation(reduceMotion ? nil : AppMotion.feedback, value: configuration.isPressed)
@@ -140,23 +133,35 @@ struct AppCardButtonStyle: ButtonStyle {
 
 struct AppIconTile: View {
     let symbol: String
-    var color: Color = .accentColor
+    var color: Color = AppPalette.pine
     var size: CGFloat = 40
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
         Image(systemName: symbol)
-            .font(.system(size: size * 0.42, weight: .medium))
+            .font(.system(size: size * 0.46, weight: .medium))
             .symbolRenderingMode(.hierarchical)
             .foregroundStyle(color)
             .frame(width: size, height: size)
-            .background(color.opacity(0.10), in: RoundedRectangle(cornerRadius: size * 0.3, style: .continuous))
+            .background(LinearGradient(colors: [color.opacity(0.09), color.opacity(0.20)], startPoint: .topLeading, endPoint: .bottomTrailing), in: shape)
+            .overlay { shape.strokeBorder(color.opacity(0.17), lineWidth: 0.75) }
             .accessibilityHidden(true)
     }
 }
 
 extension View {
-    func appFeatureHeaderBackground(opacity: Double = 0.56) -> some View {
-        modifier(AppFeatureHeaderModifier(opacity: opacity))
+    func appGlassSurface(cornerRadius: CGFloat) -> some View {
+        modifier(AppGlassSurface(radius: cornerRadius))
+    }
+
+    func appFeatureHeaderBackground() -> some View {
+        padding(.horizontal, AppLayout.featureHeaderHorizontalPadding)
+            .padding(.vertical, AppLayout.featureHeaderVerticalPadding)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .appGlassSurface(cornerRadius: 19)
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+            .padding(.bottom, 8)
     }
 
     func appSurface(cornerRadius: CGFloat = AppLayout.cardRadius) -> some View {

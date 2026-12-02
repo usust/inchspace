@@ -8,6 +8,14 @@
 	<array>
 		<dict>
 			<key>UTTypeIdentifier</key>
+			<string>vip.lylab.inchspace.tool</string>
+			<key>UTTypeDescription</key>
+			<string>寸空间工具</string>
+			<key>UTTypeConformsTo</key>
+			<array><string>public.json</string></array>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
 			<string>vip.lylab.inchspace.configuration-backup</string>
 			<key>UTTypeDescription</key>
 			<string>寸空间配置备份</string>

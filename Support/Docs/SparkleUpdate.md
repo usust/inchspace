@@ -95,7 +95,7 @@ Gatekeeper。
 确保代码已经提交、`main` 与 `origin/main` 完全一致，然后运行：
 
 ```bash
-./Scripts/publish-sparkle.sh 1.1.0 Docs/ReleaseNotes/1.1.0.md
+./Support/Scripts/publish-sparkle.sh 1.1.0 Support/Docs/ReleaseNotes/1.1.0.md
 ```
 
 脚本会依次执行测试、通用 Archive、Ad-hoc 签名检查、DMG、Sparkle Ed25519 appcast
@@ -109,7 +109,7 @@ Gatekeeper。
 特殊覆盖，可使用 `--build`，但该值仍必须大于 appcast 中已发布的最大构建号：
 
 ```bash
-./Scripts/publish-sparkle.sh 1.1.0 --build 110
+./Support/Scripts/publish-sparkle.sh 1.1.0 --build 110
 ```
 
 GitHub 仓库的 Pages Source 需要设置为 `gh-pages` 分支根目录。旧的 GitHub Release

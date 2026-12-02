@@ -20,8 +20,12 @@
 | 快速开始 | Hero 按钮 | 继续/进入 | `arrow.right` | `play` | 否 | 单色，由 Button 决定 | 系统按钮状态 | 快速开始 | `WorkspaceView.swift` |
 | 进入详情 | 卡片尾部 | Disclosure | `chevron.right` | `arrow.right` | 否 | 单色 tertiary | 不变 | 装饰隐藏（链接标题已命名） | `WorkspaceView.swift` |
 | 就绪状态 | 详情状态 | 成功/可用 | `checkmark.circle.fill` | `checkmark.circle` | 否 | 单色 secondary | 不适用 | 界面入口已就绪… | `WorkspaceView.swift` |
-| App Icon | Dock/Finder | InchSpace 品牌与模块工具空间 | 不适用 | 不适用 | 是 | 全彩分层 | Default/Dark/Mono 由 Icon Composer | InchSpace | `Assets.xcassets/AppIcon.appiconset`, `IconSources` |
+| App Icon | Dock/Finder | InchSpace 品牌与模块工具空间 | 不适用 | 不适用 | 是 | 全彩分层 | Default/Dark/Mono 由 Icon Composer | InchSpace | `Assets.xcassets/AppIcon.appiconset`, `Support/Design/IconSources` |
 
 ## SF Symbols 映射结论
 
 现有功能都能由系统符号准确表达。品牌图标是唯一需要自定义的图标；它不会复用于侧栏、卡片或按钮。
+
+## 空间总览封面摄影
+
+`WorkspaceLandscape` 使用美国国家公园管理局摄影师 Jacob W. Frank 的公共领域照片《Morning Fog at Lake McDonald 3.19.16》，经横向裁切和缩放用于启动台入口。[Glacier National Park 原图](https://www.flickr.com/photos/glaciernps/26221638572) · [来源与公共领域说明](https://commons.wikimedia.org/wiki/File:Morning_Fog_at_Lake_McDonald_3_19_16_%2826221638572%29.jpg)

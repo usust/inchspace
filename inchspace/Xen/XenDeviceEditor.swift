@@ -10,7 +10,7 @@ struct XenDeviceEditor: View {
     @State private var message: String?
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            Text("添加虚拟网卡").font(.title2.weight(.semibold))
+            AppFeatureTitle("添加虚拟网卡", subtitle: vm.name, subtitleLineLimit: 1)
             Picker("网络", selection: $networkID) {
                 Text("选择网络").tag("")
                 ForEach(store.state(cluster.id).records[.network] ?? []) { network in Text(network.name).tag(network.id) }
@@ -31,9 +31,10 @@ struct XenDeviceEditor: View {
                         saving = false
                         if store.error == nil { dismiss() } else { message = store.error }
                     }
-                }.buttonStyle(.borderedProminent).disabled(networkID.isEmpty || saving)
+                }.buttonStyle(.glassProminent).disabled(networkID.isEmpty || saving)
             }
         }.padding(24).frame(width: 460).interactiveDismissDisabled(saving)
+        .background(AppPageBackground())
         .task { await store.refresh(cluster.id, kind: .network) }
     }
 }
@@ -48,7 +49,7 @@ struct XenNetworkEditor: View {
     @State private var message: String?
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            Text("创建网络").font(.title2.weight(.semibold))
+            AppFeatureTitle("创建网络", subtitle: cluster.name, subtitleLineLimit: 1)
             TextField("名称", text: $name)
             TextField("MTU", value: $mtu, format: .number)
             Text("创建资源池内部网络。物理接口、VLAN 和 Bond 配置仍受保护。")
@@ -68,8 +69,9 @@ struct XenNetworkEditor: View {
                         saving = false
                         if store.error == nil { dismiss() } else { message = store.error }
                     }
-                }.buttonStyle(.borderedProminent).disabled(saving || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }.buttonStyle(.glassProminent).disabled(saving || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }.padding(24).frame(width: 460).interactiveDismissDisabled(saving)
+        .background(AppPageBackground())
     }
 }

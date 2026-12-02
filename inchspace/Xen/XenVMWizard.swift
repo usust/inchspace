@@ -83,7 +83,7 @@ struct XenVMWizard: View {
     private var system: Bool { template?["other_config"].dictionary["default_template", default: .null].boolean == true }
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            Text("创建虚拟机").font(.title2.weight(.semibold))
+            AppFeatureTitle("创建虚拟机", subtitle: cluster.name, subtitleLineLimit: 1)
             HStack(spacing: 18) {
                 ForEach(Array(["模板", "资源", "确认"].enumerated()), id: \.offset) { index, title in
                     Label(title, systemImage: "\(index + 1).circle\(index == step ? ".fill" : "")")
@@ -125,7 +125,7 @@ struct XenVMWizard: View {
                     Toggle("创建完成后启动", isOn: $startAfter)
                     Text("创建或配置中断时保留对象和设备，供核对与继续处理。").font(.caption).foregroundStyle(.secondary)
                 }
-            }.formStyle(.grouped)
+            }.formStyle(.grouped).scrollContentBackground(.hidden)
             if let message { XenInlineError(message: message) }
             if let error = state.errors[.template] { XenInlineError(message: error) }
             HStack {
@@ -134,9 +134,10 @@ struct XenVMWizard: View {
                 if step > 0 { Button("上一步") { step -= 1 }.disabled(saving) }
                 Button(saving ? "正在创建…" : step == 2 ? "创建" : "下一步") {
                     if step < 2 { step += 1 } else { create() }
-                }.buttonStyle(.borderedProminent).disabled(saving || template == nil || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }.buttonStyle(.glassProminent).disabled(saving || template == nil || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-        }.padding(24).frame(width: 580, height: 570).interactiveDismissDisabled(saving)
+        }.padding(24).frame(width: 580, height: 510).interactiveDismissDisabled(saving)
+        .background(AppPageBackground())
         .task { for kind: XenResourceKind in [.template, .storage, .network, .disk] { await store.refresh(cluster.id, kind: kind) } }
     }
     private func create() {

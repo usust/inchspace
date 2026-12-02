@@ -25,7 +25,7 @@ struct ConfigurationBackupSettingsSection: View {
                     Text("配置备份")
                         .font(.title2.weight(.semibold))
                         .accessibilityAddTraits(.isHeader)
-                    Text("保存你的启动台，轻松迁移到另一台 Mac。")
+                    Text("导出启动台与通用设置，或从已有备份恢复。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -60,7 +60,7 @@ struct ConfigurationBackupSettingsSection: View {
                 }
             }
             .padding(22)
-            .settingsGlassSurface()
+            .appSurface()
         }
         .fileImporter(
             isPresented: $isChoosingFile,
@@ -113,12 +113,12 @@ struct ConfigurationBackupSettingsSection: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Button("导出配置…", action: exportConfiguration)
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.glassProminent)
                 .controlSize(.large)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(24)
-        .settingsGlassSurface()
+        .appSurface()
     }
 
     private var importCard: some View {
@@ -136,12 +136,12 @@ struct ConfigurationBackupSettingsSection: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Button("导入配置…") { isChoosingFile = true }
-                .buttonStyle(.bordered)
+                .buttonStyle(.glass)
                 .controlSize(.large)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(24)
-        .settingsGlassSurface()
+        .appSurface()
     }
 
     private var recoveryLabel: some View {
@@ -266,10 +266,10 @@ private struct ConfigurationImportPreview: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("导入配置预览").font(.title2.bold())
+            AppFeatureTitle("导入配置预览", subtitle: fileName, subtitleLineLimit: 1)
+                .help(fileName)
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    Text(fileName).font(.headline).textSelection(.enabled)
                     LabeledContent("导出时间", value: document.exportedAt.formatted(date: .abbreviated, time: .shortened))
                     LabeledContent("来源版本", value: document.appVersion)
                     Divider()
@@ -303,14 +303,18 @@ private struct ConfigurationImportPreview: View {
                         .foregroundStyle(.secondary)
                 }
                 .font(.callout)
+                .padding(16)
+                .appSurface()
             }
             HStack {
                 Spacer()
                 Button("取消", role: .cancel, action: cancel).keyboardShortcut(.cancelAction)
-                Button("备份当前配置并导入", action: confirm).keyboardShortcut(.defaultAction)
+                Button("备份当前配置并导入", action: confirm)
+                    .buttonStyle(.glassProminent).keyboardShortcut(.defaultAction)
             }
         }
         .padding(24)
-        .frame(width: 520, height: 570)
+        .frame(minWidth: 450, idealWidth: 540, minHeight: 360, idealHeight: 480)
+        .background(AppPageBackground())
     }
 }

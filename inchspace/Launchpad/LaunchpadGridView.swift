@@ -83,13 +83,23 @@ struct LaunchpadGridView: View {
                 if entries.isEmpty {
                     emptyAreaInteractionSurface
 
-                    ContentUnavailableView {
-                        Label("还没有\(category.title)", systemImage: emptySymbol)
-                    } description: {
+                    VStack(spacing: 0) {
+                        AppIconTile(symbol: category.librarySymbol, size: 72)
+                        Text("还没有收藏的\(category.title)")
+                            .font(.title3.weight(.semibold))
+                            .padding(.top, 12)
                         Text(category.emptyDescription)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 6)
+                        Button(category.addTitle, systemImage: "plus", action: onAddItem)
+                            .buttonStyle(.glassProminent)
+                            .controlSize(.large)
+                            .keyboardShortcut("n", modifiers: .command)
+                            .padding(.top, 18)
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .allowsHitTesting(false)
+                    .multilineTextAlignment(.center)
+                    .padding(18)
                 } else {
                     GeometryReader { viewport in
                         ScrollView(.vertical) {
@@ -110,14 +120,14 @@ struct LaunchpadGridView: View {
                             }
                             .padding(.horizontal, metrics.horizontalPadding)
                             .frame(width: metrics.contentWidth, alignment: .leading)
-                            .padding(.top, 10)
+                            .padding(.top, 12)
                             .frame(minHeight: viewport.size.height, alignment: .topLeading)
                             .background { emptyAreaInteractionSurface }
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .id("\(category.rawValue)-\(currentPage)")
-                    .transition(.opacity.combined(with: .offset(x: 20)))
+                    .transition(.opacity)
                     .animation(
                         reduceMotion ? nil : .easeOut(duration: 0.16),
                         value: displayedEntries.map(\.id)
@@ -152,22 +162,38 @@ struct LaunchpadGridView: View {
                 }
             }
 
-            LaunchpadPageIndicator(
-                pageCount: pages.count,
-                currentPage: currentPage,
-                canGoBackward: currentPage > 0,
-                canGoForward: currentPage + 1 < pages.count,
-                selectPage: { page in
-                    guard !dragCoordinator.state.isDragging else { return }
-                    dragCoordinator.cancelPress()
-                    withPageAnimation {
-                        repository.setSelectedPage(page, for: category, capacity: metrics.capacity)
+            if !entries.isEmpty {
+                HStack(spacing: 8) {
+                    if dragCoordinator.state.isEditing {
+                        Button("完成整理", systemImage: "checkmark", action: exitEditing)
+                            .buttonStyle(.glass)
+                            .disabled(dragCoordinator.state.isDragging)
+                    } else {
+                        Label("长按图标整理", systemImage: "hand.tap")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                },
-                moveBackward: { turnPage(direction: -1, metrics: metrics, carriesDraggedEntry: false) },
-                moveForward: { turnPage(direction: 1, metrics: metrics, carriesDraggedEntry: false) }
-            )
-            .padding(.bottom, 16)
+                    Spacer(minLength: 0)
+                    if pages.count > 1 {
+                        LaunchpadPageIndicator(
+                            pageCount: pages.count,
+                            currentPage: currentPage,
+                            selectPage: { page in
+                                guard !dragCoordinator.state.isDragging else { return }
+                                dragCoordinator.cancelPress()
+                                withPageAnimation {
+                                    repository.setSelectedPage(page, for: category, capacity: metrics.capacity)
+                                }
+                            },
+                            moveBackward: { turnPage(direction: -1, metrics: metrics, carriesDraggedEntry: false) },
+                            moveForward: { turnPage(direction: 1, metrics: metrics, carriesDraggedEntry: false) }
+                        )
+                    }
+                }
+                .frame(height: 28)
+                .padding(.horizontal, 18)
+                .padding(.bottom, 10)
+            }
         }
     }
 
@@ -599,13 +625,6 @@ struct LaunchpadGridView: View {
         do { try LaunchpadOpenService.revealInFinder(item) } catch { onError(error) }
     }
 
-    private var emptySymbol: String {
-        switch category {
-        case .application: "square.grid.3x3"
-        case .directory: "folder"
-        case .website: "globe"
-        }
-    }
 }
 
 struct LaunchpadGridMetrics {
@@ -689,42 +708,49 @@ struct LaunchpadDragSlotSnapshot {
 struct LaunchpadPageIndicator: View {
     let pageCount: Int
     let currentPage: Int
-    let canGoBackward: Bool
-    let canGoForward: Bool
     let selectPage: (Int) -> Void
     let moveBackward: () -> Void
     let moveForward: () -> Void
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 7) {
             Button(action: moveBackward) {
                 Image(systemName: "chevron.left")
+                    .frame(width: 22, height: 22)
             }
             .buttonStyle(.plain)
-            .disabled(!canGoBackward)
+            .accessibilityLabel("上一页")
+            .disabled(currentPage <= 0)
             .keyboardShortcut(.leftArrow, modifiers: [.command])
 
-            HStack(spacing: 7) {
-                ForEach(0..<max(pageCount, 1), id: \.self) { page in
-                    Button { selectPage(page) } label: {
-                        Circle()
-                            .fill(page == currentPage ? Color.primary.opacity(0.75) : Color.secondary.opacity(0.25))
-                            .frame(width: 7, height: 7)
-                            .contentShape(Rectangle().inset(by: -5))
+            Menu {
+                Picker("页码", selection: Binding(get: { currentPage }, set: selectPage)) {
+                    ForEach(0..<pageCount, id: \.self) { page in
+                        Text("第 \(page + 1) 页").tag(page)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("第 \(page + 1) 页")
                 }
+            } label: {
+                Text("\(currentPage + 1) / \(pageCount)")
+                    .font(.caption.monospacedDigit().weight(.medium))
             }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel("第 \(currentPage + 1) 页，共 \(pageCount) 页")
+            .help("跳转到指定页")
 
             Button(action: moveForward) {
                 Image(systemName: "chevron.right")
+                    .frame(width: 22, height: 22)
             }
             .buttonStyle(.plain)
-            .disabled(!canGoForward)
+            .accessibilityLabel("下一页")
+            .disabled(currentPage + 1 >= pageCount)
             .keyboardShortcut(.rightArrow, modifiers: [.command])
         }
         .foregroundStyle(.secondary)
+        .padding(.horizontal, 5)
+        .background(Color.secondary.opacity(0.07), in: Capsule())
     }
 }
 

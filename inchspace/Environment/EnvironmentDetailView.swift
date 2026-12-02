@@ -10,33 +10,25 @@ struct EnvironmentDetailView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(variable.name).font(.title2.weight(.semibold))
-                    Text(variable.sources.allSatisfy(\.isProcessEnvironment)
-                         ? "只读"
-                         : (variable.managedByApp ? "由 inchspace 管理" : "来自用户配置"))
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button { dismiss() } label: { Image(systemName: "xmark.circle.fill") }
-                    .buttonStyle(.plain).foregroundStyle(.secondary)
-                    .accessibilityLabel("关闭")
-            }
-            .appFeatureHeaderBackground()
+            AppFeatureTitle(variable.name, subtitle: variable.sources.allSatisfy(\.isProcessEnvironment)
+                            ? "只读" : (variable.managedByApp ? "由寸空间管理" : "来自用户配置"))
+                .appFeatureHeaderBackground()
 
             ScrollView {
-                VStack(alignment: .leading, spacing: AppLayout.sectionSpacing) {
-                    GroupBox("当前值") {
-                        HStack(alignment: .top) {
-                            Text(variable.effectiveValue)
-                                .font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            Text("当前值").font(.headline)
                             Spacer()
-                            Button { onCopy(variable.effectiveValue) } label: { Image(systemName: "doc.on.doc") }
-                                .buttonStyle(.borderless).help("复制变量值")
-                        }.padding(8)
+                            Button("复制值", systemImage: "doc.on.doc") { onCopy(variable.effectiveValue) }
+                                .buttonStyle(.glass)
+                        }
+                        Text(variable.effectiveValue).font(.body.monospaced()).textSelection(.enabled)
                     }
-                    GroupBox("来源") {
+                    .padding(16)
+                    .appSurface()
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("来源").font(.headline)
                         VStack(spacing: 0) {
                             ForEach(Array(variable.sources.enumerated()), id: \.element.id) { index, source in
                                 HStack {
@@ -66,16 +58,20 @@ struct EnvironmentDetailView: View {
                             }
                         }
                     }
-                }.padding(AppLayout.pagePadding)
+                    .padding(16)
+                    .appSurface()
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 16)
             }
 
             Divider()
             HStack {
                 Spacer()
-                Button("完成") { dismiss() }
+                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
                 let enabledEditableSources = editableSources.filter(\.isEnabled)
                 if enabledEditableSources.count == 1, let source = enabledEditableSources.first {
-                    Button("编辑") { dismiss(); onEdit(source) }.buttonStyle(.borderedProminent)
+                    Button("编辑") { dismiss(); onEdit(source) }.buttonStyle(.glassProminent)
                 } else if enabledEditableSources.count > 1 {
                     Menu("编辑来源…") {
                         ForEach(enabledEditableSources) { source in
@@ -86,7 +82,7 @@ struct EnvironmentDetailView: View {
             }
             .padding(AppLayout.pagePadding)
         }
-        .frame(width: 590, height: 500)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .frame(minWidth: 450, idealWidth: 560, minHeight: 340, idealHeight: 460)
+        .background(AppPageBackground())
     }
 }

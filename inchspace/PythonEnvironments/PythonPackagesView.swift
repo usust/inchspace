@@ -16,15 +16,12 @@ struct PythonPackagesView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("已安装模块").font(.title2.bold())
-                    Text(environment.name).foregroundStyle(.secondary)
-                }
+                AppFeatureTitle("已安装模块", subtitle: environment.name)
                 Spacer()
                 Button("刷新", systemImage: "arrow.clockwise") { refreshID = UUID() }.disabled(loading)
             }
             Text(environment.pythonPath).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
-            TextField("搜索模块名称或版本", text: $search).textFieldStyle(.roundedBorder)
+            LocalToolSearchField(prompt: "搜索模块名称或版本", text: $search)
             if loading {
                 VStack(spacing: 12) { ProgressView(); Text("正在读取当前环境的模块…").foregroundStyle(.secondary) }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -58,6 +55,7 @@ struct PythonPackagesView: View {
             }
         }
         .padding(24).frame(minWidth: 580, idealWidth: 660, minHeight: 480, idealHeight: 560)
+        .background(AppPageBackground())
         .task(id: refreshID) {
             loading = true
             errorMessage = nil

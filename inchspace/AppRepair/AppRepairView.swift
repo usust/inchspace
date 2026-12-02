@@ -11,6 +11,7 @@ struct AppRepairView: View {
     @StateObject private var model = AppRepairViewModel()
     @State private var isDropTargeted = false
     @State private var showsRepairConfirmation = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(spacing: 0) {
@@ -18,11 +19,11 @@ struct AppRepairView: View {
             ScrollView {
                 content
                     .frame(maxWidth: AppLayout.contentMaxWidth, alignment: .leading)
-                    .padding(AppLayout.pagePadding)
+                    .padding(.horizontal, AppLayout.pagePadding)
+                    .padding(.bottom, AppLayout.pagePadding)
                     .frame(maxWidth: .infinity)
             }
         }
-        .background(Color(nsColor: .windowBackgroundColor))
         .alert(item: $model.presentedError) { error in
             Alert(title: Text(error.title), message: Text(error.message), dismissButton: .default(Text("好")))
         }
@@ -39,7 +40,7 @@ struct AppRepairView: View {
     }
 
     private var header: some View {
-        AppFeatureTitle("应用修复")
+        AppFeatureTitle("应用修复", subtitle: "检查应用签名、架构与隔离状态")
             .frame(maxWidth: .infinity, alignment: .leading)
             .appFeatureHeaderBackground()
     }
@@ -57,26 +58,26 @@ struct AppRepairView: View {
     }
 
     private var dropZone: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "shippingbox.and.arrow.backward")
-                .font(.system(size: 32, weight: .medium))
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(Color.accentColor)
-
-            Text("拖入 .app 应用")
-                .font(.headline)
-
-            Button("选择应用…") { model.selectApplication() }
-                .buttonStyle(.borderedProminent)
+        VStack(spacing: 15) {
+            AppIconTile(symbol: "app.dashed", size: 64)
+            Text("拖入应用以开始检测")
+                .font(.title3.weight(.semibold))
+            Text("从访达拖入 .app 文件，或从本机选择应用。")
+                .font(.callout).foregroundStyle(.secondary)
+            Button("选择应用…", systemImage: "folder", action: model.selectApplication)
+                .controlSize(.large).buttonStyle(.glassProminent)
         }
         .frame(maxWidth: .infinity, minHeight: 240)
-        .padding(AppLayout.pagePadding)
+        .padding(20)
         .appSurface()
         .overlay {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(isDropTargeted ? Color.accentColor : Color.clear, lineWidth: 2)
+            RoundedRectangle(cornerRadius: AppLayout.cardRadius - 4)
+                .strokeBorder(isDropTargeted ? Color.accentColor : Color.secondary.opacity(0.32),
+                              style: StrokeStyle(lineWidth: isDropTargeted ? 2 : 1, dash: [5, 5]))
+                .padding(8)
+                .allowsHitTesting(false)
         }
-        .animation(.easeOut(duration: 0.16), value: isDropTargeted)
+        .animation(reduceMotion ? nil : AppMotion.feedback, value: isDropTargeted)
         .dropDestination(for: URL.self) { urls, _ in
             guard let url = urls.first(where: { $0.pathExtension.lowercased() == "app" }) else {
                 model.presentedError = PresentedError(title: "无法检测", message: "请拖入一个 .app 应用。")
@@ -90,8 +91,8 @@ struct AppRepairView: View {
     private func reportView(_ report: AppRepairReport) -> some View {
         VStack(spacing: AppLayout.sectionSpacing) {
             applicationCard(report)
-            findingsCard(report)
             actionCard(report)
+            findingsCard(report)
             privacyGuidance
         }
     }
@@ -177,11 +178,11 @@ struct AppRepairView: View {
                 ProgressView().controlSize(.small)
             } else if model.phase == .repaired {
                 Button("打开应用") { model.openApplication() }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.glassProminent)
                     .controlSize(.large)
             } else {
                 Button("移除隔离属性") { showsRepairConfirmation = true }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.glassProminent)
                     .controlSize(.large)
                     .disabled(!report.needsRepair || !report.structureIsValid)
             }
@@ -191,15 +192,16 @@ struct AppRepairView: View {
     }
 
     private var privacyGuidance: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label("安全放行与隐私授权是两回事", systemImage: "hand.raised")
-                .font(.headline)
-            Text("移除下载隔离属性不会授予本地网络、辅助功能或屏幕录制权限，也不保证系统设置中的“已阻止”提示消失。签名完整性检查通过，也不等于应用来自已验证的开发者。")
-            Text("若应用仍被阻止，优先从开发者官方渠道获取已签名并公证的版本。仅在确认来源可信后，才考虑在系统设置 → 隐私与安全性中使用“仍要打开”。")
-            Text("若无法访问本地网络，请在系统设置 → 隐私与安全性 → 本地网络中检查该应用的开关。若没有条目，重新打开应用并实际触发局域网访问；仍无提示或连接失败时，需要进一步检查应用本身。不要通过强制重签名或清空所有隐私授权来处理。")
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 9) {
+                Text("移除下载隔离属性不会授予本地网络、辅助功能或屏幕录制权限，也不保证系统设置中的“已阻止”提示消失。签名完整性检查通过，也不等于应用来自已验证的开发者。")
+                Text("若应用仍被阻止，优先从开发者官方渠道获取已签名并公证的版本。仅在确认来源可信后，才考虑在系统设置 → 隐私与安全性中使用“仍要打开”。")
+                Text("若无法访问本地网络，请在系统设置 → 隐私与安全性 → 本地网络中检查该应用的开关。若没有条目，重新打开应用并实际触发局域网访问；仍无提示或连接失败时，需要进一步检查应用本身。不要通过强制重签名或清空所有隐私授权来处理。")
+            }
+            .font(.caption).foregroundStyle(.secondary).padding(.top, 8)
+        } label: {
+            Label("安全与隐私说明", systemImage: "hand.raised").font(.headline)
         }
-        .font(.caption)
-        .foregroundStyle(.secondary)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(20)
         .appSurface()

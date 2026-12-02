@@ -51,27 +51,24 @@ struct EnvironmentEditorView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(variable == nil ? "新建环境变量" : "编辑 \(variable?.name ?? "")")
-                        .font(.title2.weight(.semibold))
-                    if let source {
-                        Text(source.displayName)
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                Spacer()
-                Button { dismiss() } label: { Image(systemName: "xmark.circle.fill") }
-                    .buttonStyle(.plain).foregroundStyle(.secondary)
-                    .accessibilityLabel("关闭")
-            }
-            .appFeatureHeaderBackground()
+            AppFeatureTitle(variable.map { "编辑 \($0.name)" } ?? "新建环境变量", subtitle: source?.displayName, subtitleLineLimit: 1)
+                .appFeatureHeaderBackground()
 
             Form {
                 Section("变量") {
-                    TextField("变量名称", text: $name)
-                        .focused($focusedField, equals: .name)
-                        .disabled(variable != nil)
+                    HStack {
+                        TextField("变量名称", text: $name)
+                            .focused($focusedField, equals: .name)
+                            .disabled(variable != nil)
+                        if variable == nil {
+                            Menu("常用名称") {
+                                ForEach(templates, id: \.self) { template in
+                                    Button(template) { name = template; focusedField = .value }
+                                }
+                            }
+                            .fixedSize()
+                        }
+                    }
                     if !name.isEmpty, !isNameValid {
                         Label("名称只能包含字母、数字和下划线，且不能以数字开头", systemImage: "exclamationmark.circle")
                             .font(.caption).foregroundStyle(.red)
@@ -80,18 +77,6 @@ struct EnvironmentEditorView: View {
                         TextField("变量值", text: $value)
                             .focused($focusedField, equals: .value)
                         Button("选择目录…") { chooseDirectory() }
-                    }
-                }
-
-                if variable == nil {
-                    Section("常用变量") {
-                        HStack(spacing: 7) {
-                            ForEach(templates, id: \.self) { template in
-                                Button(template) { name = template; focusedField = .value }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                            }
-                        }
                     }
                 }
 
@@ -112,6 +97,7 @@ struct EnvironmentEditorView: View {
                 }
             }
             .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
 
             Divider()
             HStack {
@@ -119,15 +105,15 @@ struct EnvironmentEditorView: View {
                 Button("取消") { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button("保存并应用") { onSave(trimmedName, value, destinationURL, exportToPath) }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.glassProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(!isNameValid)
                     .help("已运行的外部终端需重新加载配置。")
             }
             .padding(AppLayout.pagePadding)
         }
-        .frame(width: 620, height: 490)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .frame(minWidth: 460, idealWidth: 580, minHeight: 380, idealHeight: 460)
+        .background(AppPageBackground())
         .onAppear { focusedField = variable == nil ? .name : .value }
     }
 

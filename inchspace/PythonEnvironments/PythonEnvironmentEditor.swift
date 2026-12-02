@@ -44,7 +44,7 @@ struct PythonEnvironmentEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            Text(mode.title).font(.title2.bold())
+            AppFeatureTitle(mode.title)
             Form {
                 TextField("名称", text: $name)
                 directoryField("环境目录", path: $path, action: chooseEnvironment)
@@ -61,6 +61,7 @@ struct PythonEnvironmentEditor: View {
                 }
             }
             .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
             Text("仅添加你信任的本地环境。检查版本和查看模块会运行该环境的 Python，打开终端会执行其激活脚本。首版支持 venv、virtualenv 和 uv 创建的标准虚拟环境，不支持 Conda。")
                 .font(.caption).foregroundStyle(.secondary)
             if let errorMessage { Text(errorMessage).foregroundStyle(.red).font(.callout).textSelection(.enabled) }
@@ -69,10 +70,11 @@ struct PythonEnvironmentEditor: View {
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
                 Button(creating && createdEnvironment == nil ? "创建并添加" : "保存", action: save)
-                    .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(!canSave)
+                    .buttonStyle(.glassProminent).keyboardShortcut(.defaultAction).disabled(!canSave)
             }
         }
         .padding(24).frame(width: 620)
+        .background(AppPageBackground())
         .interactiveDismissDisabled(saving)
         .onAppear {
             if case .edit(let environment) = mode {
@@ -183,7 +185,7 @@ struct PythonDiscoverySheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("发现的 Python 环境").font(.title2.bold())
+            AppFeatureTitle("发现的 Python 环境")
             Text("扫描只检查目录结构，不执行代码。只添加你信任的环境；选中已添加的环境时会运行其 Python 检查版本。扫描范围有深度和数量限制，未找到的环境可以手动添加。")
                 .font(.callout).foregroundStyle(.secondary)
             if environments.isEmpty {
@@ -206,6 +208,7 @@ struct PythonDiscoverySheet: View {
             if let errorMessage { Text(errorMessage).foregroundStyle(.red) }
             HStack { Spacer(); Button("完成") { dismiss() }.keyboardShortcut(.defaultAction) }
         }.padding(24).frame(width: 640, height: 460)
+        .background(AppPageBackground())
     }
 
     private func isAdded(_ environment: PythonEnvironment) -> Bool {

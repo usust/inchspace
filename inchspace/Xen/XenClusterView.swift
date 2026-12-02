@@ -34,7 +34,6 @@ struct XenClusterView: View {
             if !state.connected {
                 connectionState
             } else {
-                navigation
                 if let selected {
                     XenResourceDetail(store: store, cluster: cluster, record: selected, back: {
                         self.selected = resourceHistory.popLast()
@@ -102,21 +101,21 @@ struct XenClusterView: View {
     }
     private var header: some View {
         HStack(spacing: 12) {
-            Button(action: back) { Label("服务器", systemImage: "chevron.left") }
-                .buttonStyle(.plain).buttonBorderShape(.capsule)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(cluster.name).font(.title3.weight(.semibold))
-                Text(state.connected ? "已连接 · \(cluster.address)" : cluster.address)
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-            }
+            Button(action: back) { Image(systemName: "chevron.left") }
+                .buttonStyle(.glass).buttonBorderShape(.circle)
+                .accessibilityLabel("返回服务器").help("返回服务器")
+            AppFeatureTitle(cluster.name, subtitle: state.connected ? "已连接 · \(cluster.address)" : cluster.address, subtitleLineLimit: 1)
             Spacer(minLength: 10)
             if state.loading.contains(section) { ProgressView().controlSize(.small) }
             if state.connected {
+                navigation
                 Button { Task { await store.refresh(cluster.id, kind: section) } } label: { Image(systemName: "arrow.clockwise") }
-                    .buttonStyle(.plain).help("刷新当前栏目").disabled(state.loading.contains(section))
+                    .buttonStyle(.glass).accessibilityLabel("刷新当前栏目").help("刷新当前栏目").disabled(state.loading.contains(section))
             }
             Menu {
                 if state.connected {
+                    Button("告警与规则…", systemImage: "bell.badge") { showsAlerts = true }
+                    Divider()
                     Button("断开连接") { Task { await store.disconnect(cluster.id) } }
                         .disabled(store.hasActiveOperation(cluster.id))
                 } else {
@@ -126,29 +125,32 @@ struct XenClusterView: View {
                 Button("移除集群…", role: .destructive) { removing = true }
                     .disabled(store.hasActiveOperation(cluster.id) || state.connecting)
             } label: { Image(systemName: "ellipsis") }
-            .menuStyle(.borderlessButton).fixedSize().buttonStyle(.plain).help("集群操作")
+            .menuStyle(.button).buttonStyle(.glass).accessibilityLabel("集群操作").help("集群操作")
         }
-        .modifier(XenToolbarSurface())
+        .appFeatureHeaderBackground()
     }
     private var navigation: some View {
-        HStack(spacing: 12) {
-            Picker("资源栏目", selection: $section) {
-                ForEach(XenResourceKind.primary) { Text($0.title).tag($0) }
-                if !XenResourceKind.primary.contains(section) { Text(section.title).tag(section) }
+        Menu {
+            Section("资源清单") {
+                ForEach(XenResourceKind.primary) { kind in resourceLink(kind) }
             }
-            .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 520)
-            Menu {
-                ForEach(XenResourceKind.additional) { kind in
-                    Button(kind.title, systemImage: kind.symbol) { section = kind }
-                }
-                Divider()
-                Button("告警与规则…", systemImage: "bell.badge") { showsAlerts = true }
-            } label: { Label("更多", systemImage: "ellipsis.circle") }
-            .fixedSize()
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 24).padding(.vertical, 12)
+            Section("更多资源") {
+                ForEach(XenResourceKind.additional) { kind in resourceLink(kind) }
+            }
+        } label: { Label(section.title, systemImage: section.symbol) }
+        .buttonStyle(.glass)
+        .accessibilityLabel("资源栏目，\(section.title)")
     }
+
+    private func resourceLink(_ kind: XenResourceKind) -> some View {
+        Button(kind.title, systemImage: kind == section ? "checkmark" : kind.symbol) {
+            if section == kind {
+                selected = nil
+                resourceHistory.removeAll()
+            } else { section = kind }
+        }
+    }
+
     private var connectionState: some View {
         ContentUnavailableView {
             Label(state.connecting ? "正在连接集群" : "连接 Xen 集群", systemImage: "square.stack.3d.up")
@@ -168,17 +170,11 @@ struct XenClusterView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 if let error = state.errors[.pool] { XenInlineError(message: error) }
-                HStack(spacing: 0) {
-                    summary("主机", value: "\(state.records[.host]?.count ?? 0)", symbol: "server.rack")
-                    Divider().frame(height: 44)
-                    summary("运行中虚拟机", value: "\(state.records[.vm]?.filter { $0.state == "Running" }.count ?? 0)", symbol: "desktopcomputer")
-                    Divider().frame(height: 44)
-                    summary("虚拟机", value: "\(state.records[.vm]?.count ?? 0)", symbol: "square.stack")
-                    Divider().frame(height: 44)
-                    summary("存储仓库", value: "\(state.records[.storage]?.count ?? 0)", symbol: "externaldrive")
+                HStack(spacing: 12) {
+                    summary(.host)
+                    summary(.vm)
+                    summary(.storage)
                 }
-                .padding(.vertical, 18)
-                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 16))
                 if let pool = state.records[.pool]?.first {
                     VStack(alignment: .leading, spacing: 12) {
                         Text(pool.name).font(.headline)
@@ -187,18 +183,23 @@ struct XenClusterView: View {
                         LabeledContent("高可用", value: pool.fields["ha_enabled"] == nil ? "未知" : pool["ha_enabled"].boolean ? "已启用" : "未启用")
                     }
                     .font(.callout)
+                    .padding(18).appSurface()
                 }
                 VStack(alignment: .leading, spacing: 12) {
                     Text("主机").font(.headline)
                     if let error = state.errors[.host] { XenInlineError(message: error) }
                     ForEach(state.records[.host] ?? []) { host in
-                        HStack {
-                            Label(host.name, systemImage: "server.rack")
-                            Spacer()
-                            Text(host["address"].string).foregroundStyle(.secondary)
-                            Text(host["enabled"].boolean ? "已启用" : "已禁用").foregroundStyle(.secondary)
+                        Button { selected = host } label: {
+                            HStack {
+                                Label(host.name, systemImage: "server.rack")
+                                Spacer()
+                                Text(host["address"].string).foregroundStyle(.secondary)
+                                Text(host["enabled"].boolean ? "已启用" : "已禁用").foregroundStyle(.secondary)
+                                Image(systemName: "chevron.right").font(.caption)
+                            }
+                            .font(.callout).padding(.vertical, 9).contentShape(Rectangle())
                         }
-                        .font(.callout).padding(.vertical, 9)
+                        .buttonStyle(.plain)
                         Divider()
                     }
                 }
@@ -218,12 +219,30 @@ struct XenClusterView: View {
             .padding(24).frame(maxWidth: AppLayout.contentMaxWidth).frame(maxWidth: .infinity)
         }
     }
-    private func summary(_ title: String, value: String, symbol: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label(title, systemImage: symbol).font(.caption).foregroundStyle(.secondary)
-            Text(value).font(.system(size: 26, weight: .semibold, design: .rounded)).monospacedDigit()
-        }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20)
+    private func summary(_ kind: XenResourceKind) -> some View {
+        Button { section = kind } label: {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label(kind.title, systemImage: kind.symbol).font(.callout).foregroundStyle(.secondary)
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
+                }
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("\(state.records[kind]?.count ?? 0)")
+                        .font(.system(size: 26, weight: .semibold)).monospacedDigit()
+                    if kind == .vm {
+                        Text("\(state.records[.vm]?.filter { $0.state == "Running" }.count ?? 0) 运行中")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .appSurface()
+        }
+        .buttonStyle(AppCardButtonStyle())
     }
+
     private var resourceList: some View {
         VStack(spacing: 0) {
             HStack {

@@ -44,35 +44,40 @@ struct LaunchpadGroupOverlay: View {
     var body: some View {
         GeometryReader { outerProxy in
             ZStack {
-                Color.black.opacity(0.20)
+                Color.black.opacity(0.16)
                     .ignoresSafeArea()
                     .onTapGesture(perform: close)
 
-                VStack(spacing: 22) {
-                    HStack {
-                        Image(systemName: "folder.fill")
-                            .foregroundStyle(Color.accentColor)
-                        TextField("分组名称", text: $name)
-                            .font(.title2.weight(.semibold))
-                            .textFieldStyle(.plain)
-                            .onSubmit(saveName)
-                        Spacer()
+                VStack(spacing: 16) {
+                    HStack(spacing: 12) {
+                        AppIconTile(symbol: "folder", size: 40)
+                        VStack(alignment: .leading, spacing: 3) {
+                            TextField("分组名称", text: $name)
+                                .font(.title2.weight(.semibold))
+                                .textFieldStyle(.plain)
+                                .onSubmit(saveName)
+                                .help("编辑分组名称")
+                            Text("\(group.itemIDs.count) 个程序")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Button("关闭分组", systemImage: "xmark", action: close)
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.glass)
+                            .buttonBorderShape(.circle)
                     }
 
+                    Divider()
                     groupGrid
                 }
-                .padding(28)
+                .padding(24)
                 .frame(
-                    width: min(max(outerProxy.size.width * 0.68, 470), 720),
-                    height: min(max(outerProxy.size.height * 0.62, 390), 570),
+                    width: max(0, min(outerProxy.size.width - 32, max(outerProxy.size.width * 0.72, 460), 720)),
+                    height: max(0, min(outerProxy.size.height - 32, max(outerProxy.size.height * 0.65, 360), 570)),
                     alignment: .top
                 )
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 28, style: .continuous)
-                        .stroke(Color.primary.opacity(0.10), lineWidth: 1)
-                }
-                .shadow(color: .black.opacity(0.24), radius: 32, y: 16)
+                .appSurface(cornerRadius: 26)
+                .shadow(color: .black.opacity(0.14), radius: 28, y: 12)
                 .contentShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
                 .onTapGesture { }
             }
@@ -151,8 +156,8 @@ struct LaunchpadGroupOverlay: View {
                 .overlay(alignment: .topTrailing) {
                     if dragCoordinator.state.isEditing && !isDragged {
                         LaunchpadRemoveButton(
-                            accessibilityLabel: "从工作台移除 \(item.name)",
-                            helpText: "从工作台移除快捷入口",
+                            accessibilityLabel: "从启动台移除 \(item.name)",
+                            helpText: "从启动台移除快捷入口",
                             action: { removeGroupItem(item.id) }
                         )
                         .offset(LaunchpadRemoveControlLayout.badgeOffset)
@@ -186,7 +191,7 @@ struct LaunchpadGroupOverlay: View {
                 moveOut(item.id)
             }
             Divider()
-            Button("从工作台移除", systemImage: "trash", role: .destructive) {
+            Button("从启动台移除", systemImage: "trash", role: .destructive) {
                 removeGroupItem(item.id)
             }
         }
@@ -203,7 +208,9 @@ struct LaunchpadGroupOverlay: View {
                 .onEnded { _ in handlePointerEnded(item) }
         )
         .focusable()
-        .focusEffectDisabled()
+        .accessibilityElement(children: dragCoordinator.state.isEditing ? .contain : .combine)
+        .accessibilityLabel(item.name)
+        .accessibilityAction { onOpenItem(item) }
         .onKeyPress(.return) {
             guard !dragCoordinator.state.isEditing else { return .ignored }
             onOpenItem(item)

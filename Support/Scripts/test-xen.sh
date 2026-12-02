@@ -2,7 +2,7 @@
 set -eu
 # Build all native Xen sources in isolation from optional app dependencies.
 # HTTP and RFB integration fixtures bind only to 127.0.0.1.
-repo_dir="$(cd "$(dirname "$0")/.." && pwd)"
+repo_dir="$(cd "$(dirname "$0")/../.." && pwd)"
 test_dir="$(mktemp -d /tmp/inchspace-xen-tests.XXXXXX)"
 trap 'rm -rf "$test_dir"' EXIT
 mkdir -p "$test_dir/Sources/inchspace" "$test_dir/Tests/inchspaceTests"

@@ -46,12 +46,14 @@ struct ServerDetailPanel: View {
                 HStack {
                     Button("编辑服务器", systemImage: "pencil", action: edit)
                     Button("复制 SSH 配置", systemImage: "doc.on.doc", action: copyConfiguration)
+                    Button("创建同步任务", systemImage: "arrow.triangle.2.circlepath") {
+                        NotificationCenter.default.post(name: .inchspaceCreateFileSync, object: server.id)
+                    }
                     Spacer()
                     Button("删除服务器", systemImage: "trash", role: .destructive, action: delete)
                 }
-                .buttonStyle(.borderless)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .buttonStyle(.glass)
+                .controlSize(.small)
                 .padding(.horizontal, 4)
             }
             .padding(AppLayout.pagePadding)

@@ -26,6 +26,7 @@ struct inchspaceApp: App {
         .windowResizability(.contentMinSize)
         .windowStyle(.hiddenTitleBar)
         .commands {
+            ToolNavigationCommands()
             CommandGroup(replacing: .appSettings) {
                 Button("设置…") {
                     visibilityController.openSettings()

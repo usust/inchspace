@@ -15,13 +15,6 @@ struct ServerEditorView: View {
             }
         }
 
-        var symbol: String {
-            switch self {
-            case .basic: "server.rack"
-            case .authentication: "key.horizontal"
-            case .advanced: "slider.horizontal.3"
-            }
-        }
     }
 
     @Environment(\.dismiss) private var dismiss
@@ -50,52 +43,30 @@ struct ServerEditorView: View {
     var body: some View {
         VStack(spacing: 0) {
             header
-            Divider().opacity(0.5)
-            HStack(spacing: 0) {
-                stepSidebar
-                Divider().opacity(0.45)
-                formContent
-            }
+            formContent
             Divider().opacity(0.5)
             footer
         }
-        .frame(width: 720, height: 570)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .frame(width: 610, height: 515)
+        .background(AppPageBackground())
         .onAppear { credential.serverID = server.id }
     }
 
     private var header: some View {
         HStack {
-            Text(originalServer == nil ? "添加服务器" : "编辑服务器")
-                .font(.title2.weight(.semibold))
-            Spacer()
-        }
-        .padding(22)
-    }
-
-    private var stepSidebar: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            ForEach(Step.allCases, id: \.rawValue) { item in
-                Button {
-                    if canMove(to: item) { withAnimation(.snappy(duration: 0.2)) { step = item } }
-                } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: item.symbol).frame(width: 19)
-                        Text(item.title).font(.subheadline.weight(.medium))
-                        Spacer()
-                    }
-                    .padding(.horizontal, 11)
-                    .frame(height: 48)
-                    .background(step == item ? Color.accentColor.opacity(0.16) : Color.clear, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            AppFeatureTitle(originalServer == nil ? "添加服务器" : "编辑服务器")
+            Spacer(minLength: 12)
+            Picker("设置步骤", selection: Binding(
+                get: { step },
+                set: { if canMove(to: $0) { step = $0 } }
+            )) {
+                ForEach(Step.allCases, id: \.rawValue) { item in
+                    Text(item.title).tag(item)
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(step == item ? Color.accentColor : Color.primary)
             }
-            Spacer()
+            .pickerStyle(.segmented).labelsHidden().fixedSize()
         }
-        .padding(14)
-        .frame(width: 170)
-        .background(.ultraThinMaterial.opacity(0.6))
+        .padding(.horizontal, 24).padding(.top, 22)
     }
 
     @ViewBuilder
@@ -127,7 +98,7 @@ struct ServerEditorView: View {
             field("服务器地址") { TextField("IP 地址或域名", text: $server.host) }
             HStack(spacing: 14) {
                 field("用户名") { TextField("root", text: $server.user) }
-                field("端口") { TextField("22", value: $server.port, format: .number).frame(width: 90) }
+                field("端口") { TextField("22", value: $server.port, format: .number.grouping(.never)).frame(width: 90) }
             }
         }
     }
@@ -224,11 +195,11 @@ struct ServerEditorView: View {
                     guard validateCurrentStep() else { return }
                     withAnimation(.snappy(duration: 0.2)) { step = Step(rawValue: step.rawValue + 1)! }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.glassProminent)
                 .keyboardShortcut(.defaultAction)
             } else {
                 Button(originalServer == nil ? "添加服务器" : "保存更改", action: save)
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.glassProminent)
                     .keyboardShortcut(.defaultAction)
             }
         }
@@ -259,6 +230,8 @@ struct ServerEditorView: View {
         errorMessage = nil
         switch step {
         case .basic:
+            server.host = server.host.trimmingCharacters(in: .whitespacesAndNewlines)
+            server.user = server.user.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !server.name.trimmingCharacters(in: .whitespaces).isEmpty,
                   !server.host.trimmingCharacters(in: .whitespaces).isEmpty,
                   !server.user.trimmingCharacters(in: .whitespaces).isEmpty,

@@ -49,7 +49,6 @@ struct TerminalView: View {
             .padding(.top, 4)
             .padding(.bottom, 16)
         }
-        .background(Color(nsColor: .windowBackgroundColor))
         .onAppear { manager.applyPreferences() }
         .onReceive(manager.preferences.objectWillChange) { _ in
             DispatchQueue.main.async { manager.applyPreferences() }
@@ -83,73 +82,59 @@ struct TerminalView: View {
     }
 
     private var header: some View {
-        HStack(alignment: .center, spacing: AppLayout.featureHeaderSpacing) {
-            Label("终端", systemImage: "terminal")
-                .font(.headline)
-            Spacer(minLength: 24)
-
-            HStack(spacing: 8) {
-                Button {
-                    showsAppearance.toggle()
-                } label: {
-                    toolbarSymbol("paintpalette")
-                }
-                .buttonStyle(.glass)
-                .buttonBorderShape(.circle)
-                .help("终端外观")
-                .accessibilityLabel("终端外观")
-                .popover(isPresented: $showsAppearance) {
-                    TerminalThemeChooser(preferences: manager.preferences)
-                        .padding(18)
-                        .frame(width: 340)
-                }
-                Button {
-                    copilot.isSidebarVisible.toggle()
-                } label: {
-                    toolbarSymbol("sparkles")
-                        .foregroundStyle(copilot.isSidebarVisible ? Color.accentColor : Color.primary)
-                }
-                .accessibilityValue(copilot.isSidebarVisible ? "已打开" : "已关闭")
-                .buttonStyle(.glass)
-                .buttonBorderShape(.circle)
-                .help("打开或关闭 AI 助手（⌘⇧A）")
-                .disabled(manager.selectedSession == nil)
-                .accessibilityLabel("AI 助手")
-
+        HStack(spacing: 10) {
+            AppFeatureTitle("终端")
+            if !manager.sessions.isEmpty {
+                Text("\(manager.sessions.count) 个会话")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 8)
+            if manager.selectedSession != nil {
                 Button {
                     manager.selectedSession?.showSearch()
-                } label: {
-                    toolbarSymbol("magnifyingglass")
-                }
+                } label: { toolbarSymbol("magnifyingglass") }
                 .buttonStyle(.glass)
-                .buttonBorderShape(.circle)
+                .accessibilityLabel("搜索终端历史")
                 .help("搜索终端历史（⌘F）")
-                .disabled(manager.selectedSession == nil)
 
                 Menu {
                     Button("左右分屏", systemImage: "rectangle.split.2x1") { manager.split(.vertical) }
                     Button("上下分屏", systemImage: "rectangle.split.1x2") { manager.split(.horizontal) }
                     if let session = manager.selectedSession, session.panes.count > 1 {
                         Divider()
-                        Button("关闭当前 Pane", systemImage: "xmark.rectangle") { closeActivePane() }
+                        Button("关闭当前分屏", systemImage: "xmark.rectangle") { closeActivePane() }
                     }
-                } label: {
-                    toolbarSymbol("rectangle.split.2x1")
-                } primaryAction: {
-                    manager.split(.vertical)
-                }
+                } label: { toolbarSymbol("rectangle.split.2x1") }
+                primaryAction: { manager.split(.vertical) }
                 .buttonStyle(.glass)
-                .buttonBorderShape(.circle)
-                .help("左右分屏；展开可选择上下分屏")
-                .disabled(manager.selectedSession == nil)
+                .help("左右分屏，展开可选择上下分屏")
+                .accessibilityLabel("分屏")
 
-                newTerminalMenu
+                Button {
+                    copilot.isSidebarVisible.toggle()
+                } label: { Label("AI 助手", systemImage: "sparkles") }
+                .buttonStyle(.glass)
+                .foregroundStyle(copilot.isSidebarVisible ? Color.accentColor : .primary)
+                .accessibilityValue(copilot.isSidebarVisible ? "已打开" : "已关闭")
+                .help("打开或关闭 AI 助手（⌘⇧A）")
             }
-            .controlSize(.regular)
+            Button {
+                showsAppearance.toggle()
+            } label: { toolbarSymbol("paintpalette") }
+            .buttonStyle(.glass)
+            .help("终端外观")
+            .accessibilityLabel("终端外观")
+            .popover(isPresented: $showsAppearance) {
+                TerminalThemeChooser(preferences: manager.preferences)
+                    .padding(18)
+                    .frame(width: 340)
+            }
+            newTerminalMenu
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 12)
+        .fixedSize(horizontal: false, vertical: true)
         .background(TerminalWindowDragRegion())
+        .appFeatureHeaderBackground()
     }
 
     private func toolbarSymbol(_ name: String) -> some View {
@@ -181,7 +166,9 @@ struct TerminalView: View {
                 }
             }
         } label: {
-            Label("新建终端", systemImage: "plus")
+            Label("新建会话", systemImage: "plus")
+        } primaryAction: {
+            manager.openLocalSession()
         }
         .buttonStyle(.glassProminent)
         .buttonBorderShape(.capsule)
@@ -195,11 +182,8 @@ struct TerminalView: View {
     private var emptyState: some View {
         VStack(spacing: 18) {
             Spacer()
-            Image(systemName: "terminal")
-                .font(.system(size: 42, weight: .light))
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(Color.accentColor)
-            Text("终端").font(.title2.weight(.semibold))
+            AppIconTile(symbol: "terminal", size: 58)
+            Text("打开终端会话").font(.title2.weight(.semibold))
             Button("新建本地终端", systemImage: "plus") {
                 manager.openLocalSession()
             }

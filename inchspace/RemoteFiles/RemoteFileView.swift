@@ -12,33 +12,40 @@ struct RemoteFileView: View {
     @State private var localDropTargeted = false
     @State private var remoteDropTargeted = false
     @State private var actionFeedback: String?
+    @State private var showsLocalPane = true
+    @Environment(\.openDestination) private var openDestination
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(spacing: 0) {
             toolbar
-            // Keep the tables' minimum sizes inside the detail column so switching
-            // to this page cannot resize the navigation sidebar or the window.
             GeometryReader { geometry in
-                // Reserve some divider travel when two 340-point panels do not fit.
-                let minimumPanelWidth = min(340, max(0, (geometry.size.width - 1) * 0.4))
-                HSplitView {
-                    filePanel(title: "本机", symbol: "laptopcomputer", path: model.localPath, pathInput: $localPathInput, editsPath: $editsLocalPath, items: model.localItems, selection: $model.selectedLocalIDs, isLocal: true)
-                        .frame(minWidth: minimumPanelWidth, maxWidth: .infinity)
-                    filePanel(title: selectedServer?.name ?? "服务器", symbol: "server.rack", path: model.remotePath, pathInput: $remotePathInput, editsPath: $editsRemotePath, items: model.remoteItems, selection: $model.selectedRemoteIDs, isLocal: false)
-                        .frame(minWidth: minimumPanelWidth, maxWidth: .infinity)
+                if geometry.size.width >= 730 {
+                    HSplitView {
+                        localPane.frame(minWidth: min(340, geometry.size.width * 0.4))
+                        remotePane.frame(minWidth: min(340, geometry.size.width * 0.4))
+                    }
+                    .frame(width: geometry.size.width, height: geometry.size.height)
+                } else {
+                    VStack(spacing: 8) {
+                        Picker("文件位置", selection: $showsLocalPane) {
+                            Label("本机", systemImage: "laptopcomputer").tag(true)
+                            Label("服务器", systemImage: "server.rack").tag(false)
+                        }
+                        .pickerStyle(.segmented).labelsHidden().fixedSize()
+                        if showsLocalPane { localPane } else { remotePane }
+                    }
+                    .frame(width: geometry.size.width, height: geometry.size.height)
                 }
-                .frame(width: geometry.size.width, height: geometry.size.height)
             }
             .padding(.horizontal, 16)
             .padding(.top, 4)
             .padding(.bottom, 12)
             if model.showsTransfers {
-                transferPanel
+                RemoteTransferPanel(transfers: model.transfers)
                     .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .background(Color(nsColor: .windowBackgroundColor))
         .overlay(alignment: .top) {
             if let actionFeedback {
                 Label(actionFeedback, systemImage: "checkmark.circle.fill")
@@ -69,37 +76,79 @@ struct RemoteFileView: View {
         .onDisappear { model.disconnect() }
         .focusable()
         .onKeyPress(.init("r"), phases: .down) { event in guard event.modifiers.contains(.command) else { return .ignored }; model.refreshLocal(); Task { await model.refreshRemote() }; return .handled }
-        .onKeyPress(.init("l"), phases: .down) { event in guard event.modifiers.contains(.command) else { return .ignored }; localPathInput = model.localPath; editsLocalPath = true; return .handled }
+        .onKeyPress(.init("l"), phases: .down) { event in guard event.modifiers.contains(.command) else { return .ignored }; showsLocalPane = true; localPathInput = model.localPath; editsLocalPath = true; return .handled }
     }
 
     private var selectedServer: Server? { serverManager.servers.first { $0.id == model.selectedServerID } }
 
     private var toolbar: some View {
         HStack(spacing: AppLayout.featureHeaderSpacing) {
-            AppFeatureTitle("远程文件", subtitle: "在本机与服务器之间整理、传输文件")
-            Spacer()
-            HStack(spacing: 7) {
-                Circle().fill(model.connectionState == .connected ? Color.green : (model.connectionState == .connecting ? .orange : .secondary)).frame(width: 7, height: 7)
-                Text(model.connectionState.title).lineLimit(1).font(.caption)
-            }
-            Menu {
-                Button("断开连接", systemImage: "xmark.circle") { model.disconnect() }.disabled(model.connectionState == .disconnected)
-                Divider()
-                ForEach(serverManager.servers) { server in
-                    Button { model.selectServer(server, credential: serverManager.credential(for: server)) } label: {
-                        VStack { Text(server.name); Text(server.endpoint) }
-                    }
-                }
-            } label: { Label(selectedServer?.name ?? "选择服务器", systemImage: "server.rack") }
-            .menuStyle(.button).buttonStyle(.glass)
+            AppFeatureTitle("远程文件", subtitle: statusDescription, subtitleLineLimit: 1)
+            Spacer(minLength: 8)
+            serverMenu
+            Button {
+                model.showsTransfers.toggle()
+            } label: { Label("传输", systemImage: "arrow.up.arrow.down") }
+            .buttonStyle(.glass)
+            .foregroundStyle(model.showsTransfers ? Color.accentColor : .primary)
+            .accessibilityValue(model.showsTransfers ? "队列已展开" : "队列已收起")
             Menu {
                 Toggle("显示隐藏文件", isOn: $model.showsHiddenFiles)
-                Toggle("显示传输队列", isOn: $model.showsTransfers)
-            } label: { Image(systemName: "ellipsis") }.menuStyle(.button).buttonStyle(.glass)
-                .help("文件视图选项")
-                .accessibilityLabel("文件视图选项")
+            } label: { Image(systemName: "ellipsis") }
+            .menuStyle(.button).buttonStyle(.glass)
+            .help("文件视图选项")
+            .accessibilityLabel("文件视图选项")
         }
-        .appFeatureHeaderBackground(opacity: 0.58)
+        .appFeatureHeaderBackground()
+    }
+
+    private var statusDescription: String {
+        guard let selectedServer else { return model.connectionState.title }
+        return "\(selectedServer.name) · \(model.connectionState.title)"
+    }
+
+    private var serverMenu: some View {
+        Menu {
+            ForEach(serverManager.servers) { server in
+                Button(server.name, systemImage: "server.rack") {
+                    model.selectServer(server, credential: serverManager.credential(for: server))
+                    showsLocalPane = false
+                }
+            }
+            Divider()
+            Button("管理服务器…", systemImage: "server.rack") { openDestination(.servers) }
+            Button("断开连接", systemImage: "xmark.circle") { model.disconnect() }
+                .disabled(model.connectionState == .disconnected)
+        } label: { Label("连接服务器", systemImage: "cable.connector") }
+        .menuStyle(.button).buttonStyle(.glass)
+    }
+
+    private var localPane: some View {
+        filePanel(title: "本机", symbol: "laptopcomputer", path: model.localPath, pathInput: $localPathInput, editsPath: $editsLocalPath, items: model.localItems, selection: $model.selectedLocalIDs, isLocal: true)
+    }
+
+    @ViewBuilder private var remotePane: some View {
+        if model.connectionState == .connected {
+            filePanel(title: selectedServer?.name ?? "服务器", symbol: "server.rack", path: model.remotePath, pathInput: $remotePathInput, editsPath: $editsRemotePath, items: model.remoteItems, selection: $model.selectedRemoteIDs, isLocal: false)
+        } else {
+            VStack(spacing: 14) {
+                AppIconTile(symbol: "server.rack", size: 50)
+                if model.connectionState == .connecting {
+                    ProgressView("正在连接服务器…").controlSize(.small)
+                } else {
+                    Text("连接远程目录").font(.headline)
+                    if serverManager.servers.isEmpty {
+                        Button("管理服务器", systemImage: "server.rack") { openDestination(.servers) }
+                            .buttonStyle(.glass)
+                    } else {
+                        serverMenu
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .appSurface()
+            .padding(.horizontal, 4)
+        }
     }
 
     private func filePanel(title: String, symbol: String, path: String, pathInput: Binding<String>, editsPath: Binding<Bool>, items: [FileItem], selection: Binding<Set<String>>, isLocal: Bool) -> some View {
@@ -251,33 +300,6 @@ struct RemoteFileView: View {
         }
     }
 
-    private var transferPanel: some View {
-        VStack(spacing: 0) {
-            HStack { Text("传输").font(.headline); Text("\(model.transfers.transfers.count)").font(.caption).foregroundStyle(.secondary); Spacer(); Button("清除已完成") { model.transfers.clearCompleted() }.buttonStyle(.borderless) }.padding(.horizontal, 14).frame(height: 35)
-            Divider()
-            if model.transfers.transfers.isEmpty { Text("暂无传输任务").font(.caption).foregroundStyle(.tertiary).frame(maxWidth: .infinity, minHeight: 56) }
-            else {
-                ScrollView { LazyVStack(spacing: 0) { ForEach(model.transfers.transfers) { transfer in transferRow(transfer); Divider().padding(.leading, 45) } } }.frame(maxHeight: 150)
-            }
-        }.background(.ultraThinMaterial).overlay(alignment: .top) { Divider() }
-    }
-
-    private func transferRow(_ transfer: FileTransfer) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: transfer.direction.symbol).foregroundStyle(Color.accentColor).frame(width: 24)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack { Text(transfer.filename).lineLimit(1); Spacer(); Text(transfer.state.title).font(.caption).foregroundStyle(transfer.state == .failed ? Color.red : .secondary) }
-                ProgressView(value: transfer.progress)
-                HStack { Text("\(ByteCountFormatter.string(fromByteCount: transfer.transferredBytes, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: transfer.totalBytes, countStyle: .file))"); Spacer(); if transfer.bytesPerSecond > 0 { Text("\(ByteCountFormatter.string(fromByteCount: Int64(transfer.bytesPerSecond), countStyle: .file))/s") }; if let eta = transfer.eta { Text("剩余 \(Duration.seconds(eta).formatted(.units(allowed: [.minutes, .seconds], width: .abbreviated)))") } }.font(.caption2).foregroundStyle(.secondary)
-                if let error = transfer.error, transfer.state == .failed {
-                    Text(error).font(.caption2).foregroundStyle(.red).lineLimit(2)
-                }
-            }
-            if transfer.state == .transferring || transfer.state == .waiting { Button { model.transfers.cancel(transfer.id) } label: { Image(systemName: "xmark.circle") }.buttonStyle(.borderless) }
-            else if transfer.state == .failed { Button { model.transfers.retry(transfer.id) } label: { Image(systemName: "arrow.clockwise.circle") }.buttonStyle(.borderless).help("重试") }
-        }.padding(.horizontal, 14).padding(.vertical, 8)
-    }
-
     private func trustSheet(_ request: PendingHostTrust) -> some View {
         VStack(alignment: .leading, spacing: 18) {
             Label(request.changed ? "服务器身份已改变" : "无法验证服务器身份", systemImage: request.changed ? "exclamationmark.triangle.fill" : "lock.shield").font(.title2.weight(.semibold)).foregroundStyle(request.changed ? Color.orange : .primary)
@@ -347,4 +369,47 @@ private struct FileNameSheet: View {
             HStack { Spacer(); Button("取消") { dismiss() }; Button("完成") { apply(prompt); dismiss() }.buttonStyle(.borderedProminent).disabled(prompt.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) }
         }.padding(24).frame(width: 420).background(.regularMaterial)
     }
+}
+
+private struct RemoteTransferPanel: View {
+    @ObservedObject var transfers: TransferManager
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Label("传输队列", systemImage: "arrow.up.arrow.down").font(.callout.weight(.semibold))
+                Text(transfers.transfers.isEmpty ? "暂无任务" : "\(transfers.transfers.count) 个任务")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                if transfers.transfers.contains(where: { $0.state == .completed || $0.state == .cancelled }) {
+                    Button("清除已完成") { transfers.clearCompleted() }.buttonStyle(.borderless)
+                }
+            }
+            .padding(.horizontal, 16).frame(height: 38)
+            if !transfers.transfers.isEmpty {
+                Divider()
+                ScrollView { LazyVStack(spacing: 0) { ForEach(transfers.transfers) { transfer in transferRow(transfer); Divider().padding(.leading, 45) } } }.frame(maxHeight: 150)
+            }
+        }
+        .appSurface(cornerRadius: 14)
+        .padding(.horizontal, 20)
+        .padding(.bottom, 12)
+    }
+
+    private func transferRow(_ transfer: FileTransfer) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: transfer.direction.symbol).foregroundStyle(Color.accentColor).frame(width: 24)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack { Text(transfer.filename).lineLimit(1); Spacer(); Text(transfer.state.title).font(.caption).foregroundStyle(transfer.state == .failed ? Color.red : .secondary) }
+                ProgressView(value: transfer.progress)
+                HStack { Text("\(ByteCountFormatter.string(fromByteCount: transfer.transferredBytes, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: transfer.totalBytes, countStyle: .file))"); Spacer(); if transfer.bytesPerSecond > 0 { Text("\(ByteCountFormatter.string(fromByteCount: Int64(transfer.bytesPerSecond), countStyle: .file))/s") }; if let eta = transfer.eta { Text("剩余 \(Duration.seconds(eta).formatted(.units(allowed: [.minutes, .seconds], width: .abbreviated)))") } }.font(.caption2).foregroundStyle(.secondary)
+                if let error = transfer.error, transfer.state == .failed {
+                    Text(error).font(.caption2).foregroundStyle(.red).lineLimit(2)
+                }
+            }
+            if transfer.state == .transferring || transfer.state == .waiting { Button { transfers.cancel(transfer.id) } label: { Image(systemName: "xmark.circle") }.buttonStyle(.borderless) }
+            else if transfer.state == .failed { Button { transfers.retry(transfer.id) } label: { Image(systemName: "arrow.clockwise.circle") }.buttonStyle(.borderless).help("重试") }
+        }.padding(.horizontal, 14).padding(.vertical, 8)
+    }
+
 }

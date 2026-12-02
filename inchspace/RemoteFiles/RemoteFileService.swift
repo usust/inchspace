@@ -2,6 +2,9 @@ import Foundation
 
 @MainActor
 final class RemoteFileService {
+    private let controlSuffix: String
+
+    init(controlSuffix: String = "") { self.controlSuffix = controlSuffix }
     private(set) var server: Server?
     private var credential: SSHCredential?
     private var acceptedKeyLine: String?
@@ -30,11 +33,11 @@ final class RemoteFileService {
         formatter.dateFormat = "MMM d yyyy"
         return formatter
     }()
-    private static func controlPath(for server: Server) -> String {
+    private func controlPath(for server: Server) -> String {
         // Unix-domain socket paths are limited to roughly 100 bytes on macOS.
         // Keep this out of the much longer Application Support path.
         FileManager.default.temporaryDirectory
-            .appending(path: "inchspace-ssh-\(server.id.uuidString.prefix(12))")
+            .appending(path: "inchspace-ssh-\(server.id.uuidString.prefix(12))\(controlSuffix)")
             .path
     }
 
@@ -98,7 +101,7 @@ final class RemoteFileService {
 
     func disconnect() {
         if let server {
-            let arguments = ["-S", Self.controlPath(for: server), "-p", String(server.port), "-O", "exit", "\(server.user)@\(server.host)"]
+            let arguments = ["-S", controlPath(for: server), "-p", String(server.port), "-O", "exit", "\(server.user)@\(server.host)"]
             Task { _ = try? await OpenSSHProcess.run(executable: "/usr/bin/ssh", arguments: arguments) }
         }
         server = nil
@@ -108,6 +111,71 @@ final class RemoteFileService {
         passwordScriptURL = nil
         securityScopedKeyURL?.stopAccessingSecurityScopedResource()
         securityScopedKeyURL = nil
+    }
+
+    /// Pull directory contents with rsync, using the same credentials and verified host key as SFTP.
+    func synchronize(_ task: FileSyncTask, to destination: URL, cancellation: CancellableProcess) async throws -> String {
+        let ssh = try syncSSHArguments()
+        let result = try await OpenSSHProcess.run(
+            executable: "/usr/bin/rsync",
+            arguments: FileSyncTask.arguments(task, destination: destination.path, ssh: ssh),
+            cancellation: cancellation
+        )
+        guard result.status == 0 else { throw RemoteFileError.processFailed(String(result.output.suffix(12000))) }
+        return String(result.output.suffix(12000))
+    }
+
+    func watch(_ task: FileSyncTask, session: FileSyncWatchSession) throws -> AsyncThrowingStream<FileSyncWatchEvent, Error> {
+        guard let server, let realtime = task.realtime else { throw RemoteFileError.noServer }
+        var arguments = Array(try syncSSHArguments().dropFirst())
+        arguments += ["-T", "\(server.user)@\(server.host)",
+                      "exec \(FileSyncTask.shellQuote(realtime.executable)) --connect-or-watch --path \(FileSyncTask.shellQuote(task.remotePath)) --debounce-ms \(realtime.debounceMilliseconds)"]
+        return session.events(executable: "/usr/bin/ssh", arguments: arguments)
+    }
+
+    private func syncSSHArguments() throws -> [String] {
+        guard let server else { throw RemoteFileError.noServer }
+        var ssh = ["/usr/bin/ssh", "-p", String(server.port),
+                   "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                   "-o", "ConnectTimeout=\(max(1, server.connectionTimeout))",
+                   "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+                   "-o", OpenSSHProcess.configurationOption("UserKnownHostsFile", value: Self.knownHostsURL.path),
+                   "-o", OpenSSHProcess.configurationOption("ControlPath", value: controlPath(for: server))]
+        if let credential, credential.authentication == .sshKey, !credential.keyPath.isEmpty {
+            ssh += ["-i", credential.keyPath]
+        }
+        return ssh
+    }
+
+    func installWatcher(archive: URL, remoteDirectory: String, cancellation: CancellableProcess) async throws -> String {
+        guard let server else { throw RemoteFileError.noServer }
+        let archivePath = "/tmp/inchspace-watch-\(UUID().uuidString).tar.gz"
+        try await upload(localPath: archive.path, remotePath: archivePath, cancellation: cancellation)
+        let command = Self.watcherInstallCommand(archivePath: archivePath, remoteDirectory: remoteDirectory, user: server.user)
+        let arguments = Array(try syncSSHArguments().dropFirst()) + ["-T", "\(server.user)@\(server.host)", command]
+        let result = try await OpenSSHProcess.run(executable: "/usr/bin/ssh", arguments: arguments, cancellation: cancellation)
+        guard result.status == 0 else {
+            throw RemoteFileError.processFailed("安装失败。需要 Linux AMD64、systemd、rsync，以及 root 或免密 sudo 权限。\n" + String(result.output.suffix(10000)))
+        }
+        return String(result.output.suffix(10000))
+    }
+
+    static func watcherInstallCommand(archivePath: String, remoteDirectory: String, user: String) -> String {
+        let q = FileSyncTask.shellQuote
+        return """
+        set -eu
+        archive=\(q(archivePath))
+        stage=$(mktemp -d /tmp/inchspace-watch-install.XXXXXX)
+        trap 'rm -rf -- "$stage"; rm -f -- "$archive"' EXIT HUP INT TERM
+        tar -xzf "$archive" -C "$stage"
+        cd "$stage"
+        sha256sum -c SHA256SUMS
+        if [ "$(id -u)" = 0 ]; then
+            sh ./install.sh --path \(q(remoteDirectory)) --user \(q(user))
+        else
+            sudo -n sh "$stage/install.sh" --path \(q(remoteDirectory)) --user \(q(user))
+        fi
+        """
     }
 
     func list(_ path: String, showsHiddenFiles: Bool) async throws -> [FileItem] {
@@ -233,7 +301,7 @@ final class RemoteFileService {
             "-o", "ControlPersist=60",
             "-o", OpenSSHProcess.configurationOption(
                 "ControlPath",
-                value: Self.controlPath(for: server)
+                value: controlPath(for: server)
             ),
             "-P", String(server.port),
         ]
@@ -250,7 +318,7 @@ final class RemoteFileService {
     private func ensurePasswordControlConnection(environment: [String: String]) async throws {
         guard let server else { throw RemoteFileError.noServer }
         let endpoint = "\(server.user)@\(server.host)"
-        let controlPath = Self.controlPath(for: server)
+        let controlPath = controlPath(for: server)
         let check = try await OpenSSHProcess.run(
             executable: "/usr/bin/ssh",
             arguments: ["-S", controlPath, "-p", String(server.port), "-O", "check", endpoint]

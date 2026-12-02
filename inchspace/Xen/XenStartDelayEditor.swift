@@ -22,7 +22,7 @@ struct XenStartDelayEditor: View {
     private struct Entry: Identifiable { var id: String { vm.id }; let vm: XenRecord; var seconds: Int }
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Text("虚拟机启动延迟").font(.title2.weight(.semibold))
+            AppFeatureTitle("虚拟机启动延迟", subtitle: cluster.name, subtitleLineLimit: 1)
             Text("分别设置每台虚拟机的启动延迟，不开启资源池 HA 或自动启动。").font(.callout).foregroundStyle(.secondary)
             ScrollView {
                 LazyVStack(spacing: 12) {
@@ -50,9 +50,10 @@ struct XenStartDelayEditor: View {
                         saving = false
                         if store.error == nil { dismiss() } else { message = store.error }
                     }
-                }.buttonStyle(.borderedProminent).disabled(saving)
+                }.buttonStyle(.glassProminent).disabled(saving)
             }
         }.padding(24).frame(width: 560, height: 460).interactiveDismissDisabled(saving)
+        .background(AppPageBackground())
         .onAppear { entries = (store.state(cluster.id).records[.vm] ?? []).map { Entry(vm: $0, seconds: Int($0["start_delay"].string) ?? 0) } }
     }
 }

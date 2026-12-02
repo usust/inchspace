@@ -31,7 +31,6 @@ struct PythonEnvironmentView: View {
             pageContent
                 .frame(width: page.size.width, height: page.size.height, alignment: .top)
         }
-        .background(Color(nsColor: .windowBackgroundColor))
         .onAppear { if selection == nil { selection = store.environments.first?.id } }
         .onChange(of: store.environments) { _, environments in
             if !environments.contains(where: { $0.id == selection }) { selection = environments.first?.id }
@@ -84,14 +83,23 @@ struct PythonEnvironmentView: View {
                 .background(Color.accentColor.opacity(0.08))
             }
             if store.environments.isEmpty {
-                ContentUnavailableView {
-                    Label("添加你的第一个 Python 环境", systemImage: "terminal")
-                } description: {
-                    Text("登记已有的 venv、virtualenv 或 uv 虚拟环境。之后一键进入项目，无需重复激活。")
-                } actions: {
-                    Button("添加已有环境") { editor = .add }.buttonStyle(.borderedProminent)
+                VStack(alignment: .leading, spacing: 14) {
+                    AppIconTile(symbol: "shippingbox", size: 50)
+                    Text("添加第一个 Python 环境").font(.title3.weight(.semibold))
+                    Text("选择已有的 venv、virtualenv 或 uv 环境，也可以从项目文件夹批量发现。")
+                        .font(.callout).foregroundStyle(.secondary)
+                    HStack(spacing: 10) {
+                        Button("添加已有环境…", systemImage: "folder.badge.plus") { editor = .add }
+                            .buttonStyle(.glassProminent)
+                        Button("扫描文件夹…", systemImage: "magnifyingglass", action: discover)
+                            .buttonStyle(.glass).disabled(discovering)
+                    }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(24)
+                .appSurface()
+                .padding(.horizontal, AppLayout.pagePadding)
+                Spacer(minLength: 0)
             } else {
                 PythonEnvironmentColumns {
                     environmentList
@@ -130,8 +138,7 @@ struct PythonEnvironmentView: View {
 
     private var environmentList: some View {
         VStack(spacing: 0) {
-            TextField("搜索名称或路径", text: $search)
-                .textFieldStyle(.roundedBorder).padding(12)
+            LocalToolSearchField(prompt: "搜索名称或路径", text: $search).padding(12)
             List(selection: $selection) {
                 ForEach(filtered) { environment in
                     VStack(alignment: .leading, spacing: 5) {
@@ -272,16 +279,19 @@ struct PythonEnvironmentHeader: View {
     }
 
     private var title: some View {
-        AppFeatureTitle("Python 环境", subtitle: "独立环境，一键进入项目")
+        AppFeatureTitle("Python 环境", subtitle: "项目虚拟环境与解释器")
             .fixedSize(horizontal: true, vertical: false)
     }
 
     @ViewBuilder
     private var actions: some View {
         if discovering { ProgressView().controlSize(.small) }
-        Button("发现环境", systemImage: "magnifyingglass", action: onDiscover).disabled(discovering)
-        Button("添加已有", systemImage: "folder.badge.plus", action: onAdd)
-        Button("新建环境", systemImage: "plus", action: onCreate).buttonStyle(.borderedProminent)
+        Menu {
+            Button("添加已有环境…", systemImage: "folder.badge.plus", action: onAdd)
+            Button("扫描文件夹…", systemImage: "magnifyingglass", action: onDiscover).disabled(discovering)
+        } label: { Label("导入环境", systemImage: "folder") }
+        .menuStyle(.button)
+        Button("新建环境", systemImage: "plus", action: onCreate).buttonStyle(.glassProminent)
     }
 }
 
@@ -323,96 +333,81 @@ struct PythonEnvironmentDetailView: View {
     }
 
     private var detailContent: some View {
-            VStack(alignment: .leading, spacing: 24) {
-                HStack(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(environment.name).font(.title2.bold()).textSelection(.enabled)
-                        if inspecting {
-                            HStack { ProgressView().controlSize(.small); Text("正在检查环境…") }.foregroundStyle(.secondary)
-                        } else if let inspection {
-                            Label("\(inspection.kind) · Python \(inspection.version)", systemImage: "checkmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Label("环境需要检查", systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
-                        }
-                    }
-                    Spacer()
-                }
-                if let issue {
-                    Text(issue).font(.callout).foregroundStyle(.red).textSelection(.enabled)
-                }
-                VStack(alignment: .leading, spacing: 16) {
-                    pathRow("环境目录", value: environment.path)
-                    pathRow("Python", value: environment.pythonPath)
-                    pathRow("工作目录", value: environment.workingDirectory)
-                    pathRow("默认终端", value: environment.terminalTarget.title)
-                }
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 10) { launchButtons }
-                    VStack(alignment: .leading, spacing: 10) { launchButtons }
-                }
-                Divider()
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("激活命令").font(.headline)
-                    Text((try? PythonEnvironmentService.activationCommand(for: environment)) ?? "环境路径无效，请编辑后重试。")
-                        .font(.system(.callout, design: .monospaced))
-                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                    Text("适用于 zsh / bash，只激活环境，不改变当前目录。只影响粘贴命令的终端会话，不修改全局配置。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Divider()
-                Button(action: onPackages) {
-                    HStack {
-                        Image(systemName: "shippingbox")
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("已安装模块").font(.headline)
-                            Text("查看当前环境可用的第三方包及版本").font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.right").foregroundStyle(.secondary)
-                    }
-                    .padding(.vertical, 8).contentShape(Rectangle())
-                }.buttonStyle(.plain)
-                ViewThatFits(in: .horizontal) {
-                    HStack {
-                        managementButtons
-                        Spacer(minLength: 12)
-                        Button("移除记录", role: .destructive, action: onRemove)
-                    }
-                    VStack(alignment: .leading, spacing: 12) {
-                        managementButtons
-                        Button("移除记录", role: .destructive, action: onRemove)
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .center, spacing: 12) {
+                AppIconTile(symbol: "shippingbox", size: 42)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(environment.name).font(.title2.weight(.semibold)).textSelection(.enabled)
+                    if inspecting {
+                        HStack { ProgressView().controlSize(.small); Text("正在检查环境…") }
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else if let inspection {
+                        Text("\(inspection.kind) · Python \(inspection.version)").font(.callout).foregroundStyle(.secondary)
+                    } else {
+                        Label("环境需要检查", systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
                     }
                 }
-                Text("Python 终端以独立的干净 Shell 启动，不加载个人启动脚本。支持 zsh / bash；不会影响其他终端的环境。")
-                    .font(.caption).foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                Menu {
+                    Button("编辑环境", systemImage: "pencil", action: onEdit)
+                    Button("在访达中显示", systemImage: "folder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: environment.path)])
+                    }
+                    Divider()
+                    Button("移除记录…", role: .destructive, action: onRemove)
+                } label: { Label("环境操作", systemImage: "ellipsis").labelStyle(.iconOnly) }
+                .menuStyle(.button)
             }
-    }
-
-    @ViewBuilder
-    private var managementButtons: some View {
-        Button("编辑", systemImage: "pencil", action: onEdit)
-        Button("在 Finder 中显示", systemImage: "folder") {
-            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: environment.path)])
-        }
-    }
-
-    private var launchButtons: some View {
-        Group {
-            HStack(spacing: 0) {
-                Button("打开终端", systemImage: "terminal") { onOpen(environment.terminalTarget) }
-                    .buttonStyle(.borderedProminent)
+            if let issue { Text(issue).font(.callout).foregroundStyle(.red).textSelection(.enabled) }
+            HStack(spacing: 12) {
                 Menu {
                     Button("在内置终端打开") { onOpen(.builtIn) }
                     Button("在系统终端打开") { onOpen(.system) }
-                } label: { Image(systemName: "chevron.down") }
-                .menuIndicator(.hidden)
-                .menuStyle(.borderlessButton).frame(width: 26).help("选择终端")
-            }.disabled(opening)
-            Button("运行脚本", systemImage: "play", action: onScript).disabled(opening)
-            Button("复制激活命令", systemImage: "doc.on.doc", action: onCopy)
+                } label: {
+                    Label("打开终端", systemImage: "terminal")
+                } primaryAction: {
+                    onOpen(environment.terminalTarget)
+                }
+                .menuStyle(.button)
+                .buttonStyle(.glassProminent)
+                Button("运行脚本", systemImage: "play", action: onScript).buttonStyle(.glass)
+            }
+            .disabled(opening)
+            VStack(alignment: .leading, spacing: 13) {
+                pathRow("环境目录", value: environment.path)
+                pathRow("Python", value: environment.pythonPath)
+                pathRow("工作目录", value: environment.workingDirectory)
+                pathRow("默认终端", value: environment.terminalTarget.title)
+            }
+            .padding(16)
+            .appSurface()
+            Button(action: onPackages) {
+                HStack(spacing: 12) {
+                    AppIconTile(symbol: "square.stack.3d.up", size: 32)
+                    Text("已安装模块").font(.headline)
+                    Spacer()
+                    Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                }
+                .padding(14)
+                .appSurface()
+            }
+            .buttonStyle(AppCardButtonStyle())
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("激活命令").font(.headline)
+                    Spacer()
+                    Button("复制命令", systemImage: "doc.on.doc", action: onCopy).buttonStyle(.glass)
+                }
+                Text((try? PythonEnvironmentService.activationCommand(for: environment)) ?? "环境路径无效，请编辑后重试。")
+                    .font(.callout.monospaced())
+                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                Text("适用于 zsh 或 bash。激活仅在当前会话生效。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            .padding(16)
+            .appSurface()
+            Text("内置终端使用独立 Shell，跳过个人启动脚本。")
+                .font(.caption).foregroundStyle(.secondary)
         }
     }
 

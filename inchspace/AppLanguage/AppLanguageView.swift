@@ -59,7 +59,6 @@ struct AppLanguageWorkbenchView: View {
             }
             .frame(width: page.size.width, height: page.size.height)
         }
-        .background(Color(nsColor: .windowBackgroundColor))
     }
 
     private var applicationDetail: some View {
@@ -75,7 +74,6 @@ struct AppLanguageWorkbenchView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: .controlBackgroundColor))
     }
 
     private var header: some View {
@@ -95,7 +93,7 @@ struct AppLanguageWorkbenchView: View {
     }
 
     private var headerTitle: some View {
-        AppFeatureTitle("应用语言")
+        AppFeatureTitle("应用语言", subtitle: "为单个应用指定显示语言")
             .fixedSize(horizontal: true, vertical: false)
     }
 
@@ -104,9 +102,11 @@ struct AppLanguageWorkbenchView: View {
             if model.isScanning {
                 ProgressView().controlSize(.small).accessibilityLabel("正在扫描应用")
             }
-            Button("添加应用", systemImage: "plus", action: model.addApplication)
             Button("重新扫描", systemImage: "arrow.clockwise") { Task { await model.refresh() } }
+                .buttonStyle(.glass)
                 .help("重新扫描应用目录与 Spotlight 索引")
+            Button("添加应用", systemImage: "plus", action: model.addApplication)
+                .buttonStyle(.glassProminent)
         }
         .buttonStyle(.bordered)
         .disabled(model.isBusy || model.isScanning)
@@ -114,6 +114,7 @@ struct AppLanguageWorkbenchView: View {
 
     private var applicationList: some View {
         VStack(spacing: 0) {
+            listControls.padding(.horizontal, 12).padding(.top, 5).padding(.bottom, 6)
             List(selection: $model.selection) {
                 ForEach(model.filteredApplications) { app in
                     HStack(spacing: 10) {
@@ -143,12 +144,7 @@ struct AppLanguageWorkbenchView: View {
                                            description: Text(model.isScanning ? "正在读取本机应用信息…" : "尝试切换分类、修改关键词或添加应用。"))
                 }
             }
-            .safeAreaInset(edge: .top, spacing: 0) {
-                listControls.padding(.horizontal, 12).padding(.top, 4).padding(.bottom, 8)
-            }
             HStack(spacing: 8) {
-                Text(model.filter.title)
-                Spacer()
                 Text("\(model.filteredApplications.count) / \(model.applications.count) 个应用")
                     .monospacedDigit()
             }
@@ -159,38 +155,17 @@ struct AppLanguageWorkbenchView: View {
     }
 
     private var listControls: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 7) {
+            LocalToolSearchField(prompt: "搜索名称、标识或路径", text: $model.search)
             Picker("应用来源", selection: $model.filter) {
                 ForEach(AppLanguageFilter.allCases) { filter in
-                    Text(filter.title).tag(filter)
-                        .accessibilityLabel(filter.accessibilityTitle)
+                    Text(filter.title).tag(filter).accessibilityLabel(filter.accessibilityTitle)
                 }
             }
             .pickerStyle(.segmented)
             .labelsHidden()
             .accessibilityLabel("按应用来源筛选")
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-                TextField("搜索名称、标识或路径", text: $model.search)
-                    .textFieldStyle(.plain)
-                    .accessibilityLabel("搜索应用")
-                if !model.search.isEmpty {
-                    Button {
-                        model.search = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("清除搜索")
-                    .help("清除搜索")
-                }
-            }
-            .padding(.horizontal, 9).padding(.vertical, 7)
-            .background(Color.primary.opacity(0.05), in: .rect(cornerRadius: 9))
         }
-        .padding(10)
-        .appSurface()
     }
 
     @ViewBuilder
@@ -208,7 +183,7 @@ struct AppLanguageWorkbenchView: View {
         } label: {
             Label(model.isRestarting ? "正在重启…" : (hasChanges ? "保存并重启" : "重启应用"), systemImage: "arrow.clockwise")
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(.glassProminent)
         .disabled(unavailableReason != nil || !model.preferenceReadable)
         .help(unavailableReason ?? "正常退出并重新打开应用；未运行时直接打开。")
     }
@@ -261,6 +236,8 @@ struct AppLanguageWorkbenchView: View {
                         .font(.callout).foregroundStyle(.secondary)
                 }
             }
+            .padding(18)
+            .appSurface()
 
             if !model.warnings.isEmpty {
                 Label(model.warnings.joined(separator: "\n"), systemImage: "exclamationmark.triangle")

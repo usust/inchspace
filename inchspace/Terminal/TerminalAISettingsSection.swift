@@ -34,10 +34,8 @@ struct TerminalAISettingsSection: View {
                     }
                 }
 
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 10)], spacing: 10) {
-                    ForEach(settings.providerProfiles) { provider in
-                        providerCard(provider)
-                    }
+                VStack(spacing: 8) {
+                    ForEach(settings.providerProfiles) { provider in providerCard(provider) }
                 }
 
                 if let providerMessage {
@@ -71,7 +69,7 @@ struct TerminalAISettingsSection: View {
         let service = provider.configuration.service
         let isSelected = settings.activeProviderID == provider.id
         let isConfigured = (try? provider.configuration.validated()) != nil
-        return VStack(alignment: .leading, spacing: 0) {
+        return HStack(spacing: 10) {
             Button {
                 do {
                     try settings.activateProvider(id: provider.id)
@@ -80,63 +78,41 @@ struct TerminalAISettingsSection: View {
                     providerMessage = ModelMessage(text: error.localizedDescription, style: .error)
                 }
             } label: {
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack {
-                        Image(systemName: service.cardSymbol)
-                            .font(.system(size: 19, weight: .medium))
-                            .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-                            .frame(width: 34, height: 34)
-                            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 9))
-                        Spacer(minLength: 8)
-                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                            .font(.system(size: 16))
-                            .foregroundStyle(isSelected ? Color.accentColor : Color.secondary.opacity(0.35))
-                    }
+                HStack(spacing: 12) {
+                    AppIconTile(symbol: service.cardSymbol, color: isSelected ? AppPalette.pine : AppPalette.slate, size: 34)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(provider.name)
-                            .font(.system(.body, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        Text(service.cardDescription)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                        Text(provider.name).font(.body.weight(.semibold)).lineLimit(1)
+                        Text(provider.configuration.model.isEmpty ? service.cardDescription : provider.configuration.model)
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    }
+                    Spacer(minLength: 0)
+                    if isSelected || !isConfigured {
+                        Text(isConfigured ? "已启用" : "未配置")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(isConfigured ? AppPalette.pine : .secondary)
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(14)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("启用 \(provider.name)")
-            .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
             .accessibilityIdentifier("ai.provider.\(provider.id)")
-
-            HStack {
-                Text(isConfigured ? (isSelected ? "已启用" : "可启用") : "未配置")
-                    .font(.caption)
-                    .foregroundStyle(isSelected && isConfigured ? Color.accentColor : Color.secondary)
-                Spacer(minLength: 8)
-                Button("详情") {
-                    providerMessage = nil
-                    editor = ProviderEditorRequest(provider: provider, isNew: false)
-                }
-                .buttonStyle(.borderless)
-                .font(.caption)
-                .accessibilityLabel("\(provider.name) 详情")
-                .accessibilityIdentifier("ai.providerDetails.\(provider.id)")
+            Button("详情", systemImage: "slider.horizontal.3") {
+                providerMessage = nil
+                editor = ProviderEditorRequest(provider: provider, isNew: false)
             }
-            .padding(.horizontal, 14)
-            .padding(.bottom, 12)
+            .buttonStyle(.glass)
+            .accessibilityLabel("\(provider.name) 详情")
+            .accessibilityIdentifier("ai.providerDetails.\(provider.id)")
         }
-        .background(
-            isSelected ? Color.accentColor.opacity(0.08) : Color(nsColor: .controlBackgroundColor),
-            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-        )
+        .padding(12)
+        .appSurface(cornerRadius: 12)
         .overlay {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(isSelected ? Color.accentColor : Color.primary.opacity(0.1), lineWidth: isSelected ? 1.5 : 1)
-                .allowsHitTesting(false)
+            if isSelected {
+                RoundedRectangle(cornerRadius: 12).strokeBorder(AppPalette.pine.opacity(0.60), lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
         }
     }
 
@@ -217,22 +193,11 @@ private struct TerminalAIProviderEditor: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Image(systemName: draft.service.cardSymbol)
-                    .font(.title2)
-                    .foregroundStyle(Color.accentColor)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(isNew ? "新增提供商" : "提供商详情")
-                        .font(.title2.weight(.semibold))
-                    Text(isNew ? "添加独立的 AI 服务配置" : name)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
+                AppIconTile(symbol: draft.service.cardSymbol, size: 36)
+                AppFeatureTitle(isNew ? "新增提供商" : "提供商详情", subtitle: isNew ? nil : name, subtitleLineLimit: 1)
                 Spacer()
             }
-            .padding(24)
-
-            Divider()
+            .appFeatureHeaderBackground()
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
@@ -292,13 +257,14 @@ private struct TerminalAIProviderEditor: View {
                 Button("取消") { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button(isNew ? "添加并启用" : "保存配置", action: saveConfiguration)
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.glassProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(isFetchingModels || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (try? draft.validated()) == nil)
             }
             .padding(20)
         }
-        .frame(width: 620, height: 650)
+        .frame(minWidth: 460, idealWidth: 580, minHeight: 370, idealHeight: 490)
+        .background(AppPageBackground())
         .onAppear(perform: resetEndpointState)
         .onChange(of: draft.service) { oldService, service in
             if name.isEmpty || name == oldService.cardTitle { name = service.cardTitle }

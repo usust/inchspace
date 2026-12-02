@@ -11,7 +11,6 @@ struct TerminalSettingsSection: View {
 
     var body: some View {
         Group {
-            sessionSettings
             appearanceSettings
                 .onChange(of: preferences.fontSize) { _, _ in manager.applyPreferences() }
                 .onChange(of: preferences.fontFamily) { _, _ in manager.applyPreferences() }
@@ -25,6 +24,7 @@ struct TerminalSettingsSection: View {
                 .onChange(of: preferences.customCursorColor) { _, _ in manager.applyPreferences() }
                 .onChange(of: preferences.customSelectionColor) { _, _ in manager.applyPreferences() }
                 .onChange(of: preferences.copySelectionAutomatically) { _, _ in manager.applyPreferences() }
+            sessionSettings
             interactionSettings
         }
     }
@@ -252,10 +252,13 @@ struct TerminalThemeChooser: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Picker("终端主题", selection: $preferences.theme) {
-                ForEach(TerminalThemePreference.allCases) { theme in
-                    Text(theme.title).tag(theme)
+            HStack {
+                Picker("终端主题", selection: $preferences.theme) {
+                    ForEach(TerminalThemePreference.allCases) { theme in Text(theme.title).tag(theme) }
                 }
+                Spacer(minLength: 10)
+                Button("应用推荐外观") { preferences.applyRecommendedAppearance() }
+                    .buttonStyle(.glass)
             }
             let appearance = TerminalAppearance(
                 theme: preferences.theme, resolvedDark: colorScheme == .dark, preferences: preferences
@@ -268,12 +271,12 @@ struct TerminalThemeChooser: View {
                 Text("Python 3.12.8")
                     .foregroundStyle(Color(nsColor: appearance.foreground))
             }
-            .font(.system(size: 13, design: .monospaced))
+            .font(.custom(preferences.fontFamily, size: preferences.fontSize))
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(14)
-            .background(Color(nsColor: appearance.background), in: RoundedRectangle(cornerRadius: 8))
-            .accessibilityLabel("主题配色示例，不是真实终端输出")
-            Button("应用推荐外观") { preferences.applyRecommendedAppearance() }
+            .background(Color(nsColor: appearance.background), in: RoundedRectangle(cornerRadius: 12))
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("终端配色与字体预览")
             Text("配色立即生效；推荐外观同时启用双行提示符和 1.20 倍行高。提示符在新会话中生效。")
                 .font(.caption)
                 .foregroundStyle(.secondary)

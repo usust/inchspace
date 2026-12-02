@@ -9,12 +9,10 @@ import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject private var visibilityController: AppVisibilityController
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var repository: LaunchpadRepository
     @ObservedObject var updateManager: UpdateManager
     @ObservedObject var terminalManager: TerminalManager
     @Binding var selectedCategory: SettingsTab
-    @Namespace private var navigationNamespace
 
     private var generalSettings: some View {
         Group {
@@ -110,58 +108,35 @@ struct SettingsView: View {
         }
     }
 
-    private var categoryPicker: some View {
-        Picker("设置分类", selection: $selectedCategory) {
-            ForEach(SettingsTab.allCases) { category in
-                Label(category.title, systemImage: category.symbol)
-                    .tag(category)
-            }
-        }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .frame(maxWidth: 780)
-        .padding(.horizontal, 8)
-        .padding(.bottom, 8)
-    }
-
     private var categoryNavigation: some View {
-        VStack(spacing: 6) {
-            ForEach(SettingsTab.allCases) { category in
-                Button {
-                    withAnimation(reduceMotion ? nil : AppMotion.transition) {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 4) {
+                ForEach(SettingsTab.allCases) { category in
+                    Button {
                         selectedCategory = category
+                    } label: {
+                        Label(category.title, systemImage: category.symbol)
+                            .font(.system(size: 13, weight: selectedCategory == category ? .semibold : .regular))
+                            .fixedSize()
+                            .padding(.horizontal, 12)
+                            .frame(height: 32)
+                            .foregroundStyle(selectedCategory == category ? Color.accentColor : .primary)
+                            .background(selectedCategory == category ? Color.accentColor.opacity(0.14) : .clear, in: Capsule())
+                            .contentShape(Capsule())
                     }
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: category.symbol)
-                            .font(.system(size: 17, weight: .medium))
-                            .symbolRenderingMode(.hierarchical)
-                            .foregroundStyle(selectedCategory == category ? Color.accentColor : .secondary)
-                            .frame(width: 24)
-                        Text(category.title)
-                            .font(.body.weight(selectedCategory == category ? .semibold : .regular))
-                            .lineLimit(1)
-                        Spacer(minLength: 0)
-                    }
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 14)
-                    .frame(height: 48)
-                    .background {
-                        if selectedCategory == category {
-                            RoundedRectangle(cornerRadius: 14)
-                                .fill(Color.accentColor.opacity(0.12))
-                                .matchedGeometryEffect(id: "selection", in: navigationNamespace)
-                        }
-                    }
-                    .contentShape(RoundedRectangle(cornerRadius: 14))
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selectedCategory == category ? .isSelected : [])
                 }
-                .buttonStyle(AppCardButtonStyle())
-                .accessibilityAddTraits(selectedCategory == category ? [.isSelected] : [])
             }
+            .padding(4)
+            .background(.quaternary.opacity(0.45), in: Capsule())
+            Picker("设置分类", selection: $selectedCategory) {
+                ForEach(SettingsTab.allCases) { category in
+                    Label(category.title, systemImage: category.symbol).tag(category)
+                }
+            }
+            .pickerStyle(.menu)
         }
-        .padding(10)
-        .frame(width: 196)
-        .settingsGlassSurface()
         .accessibilityElement(children: .contain)
         .accessibilityLabel("设置分类")
     }
@@ -190,70 +165,31 @@ struct SettingsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
+            HStack(spacing: 16) {
                 AppFeatureTitle("设置")
-                Spacer()
+                Spacer(minLength: 12)
+                categoryNavigation
             }
-            .padding(.horizontal, 28)
-            .padding(.top, 24)
-            .padding(.bottom, 8)
+            .appFeatureHeaderBackground()
 
-            GeometryReader { geometry in
-                let isWide = geometry.size.width >= 760
-                let layout = isWide
-                    ? AnyLayout(HStackLayout(alignment: .top, spacing: 16))
-                    : AnyLayout(VStackLayout(spacing: 0))
-
-                // Keep the form at the same structural position across size changes.
-                layout {
-                    Group {
-                        if isWide {
-                            categoryNavigation
-                        } else {
-                            categoryPicker
-                        }
-                    }
-                    ZStack(alignment: .top) {
-                        settingsForm
-                            .opacity(selectedCategory == .backup ? 0 : 1)
-                            .allowsHitTesting(selectedCategory != .backup)
-                            .disabled(selectedCategory == .backup)
-                            .accessibilityHidden(selectedCategory == .backup)
-                        if selectedCategory == .backup {
-                            ScrollView {
-                                ConfigurationBackupSettingsSection(repository: repository, preferences: visibilityController.preferences)
-                                    .frame(maxWidth: 760)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(8)
-                            }
-                        }
+            ZStack(alignment: .top) {
+                // Keep provider and credential edits alive when visiting another category.
+                settingsForm
+                    .opacity(selectedCategory == .backup ? 0 : 1)
+                    .allowsHitTesting(selectedCategory != .backup)
+                    .disabled(selectedCategory == .backup)
+                    .accessibilityHidden(selectedCategory == .backup)
+                if selectedCategory == .backup {
+                    ScrollView {
+                        ConfigurationBackupSettingsSection(repository: repository, preferences: visibilityController.preferences)
+                            .padding(AppLayout.pagePadding)
+                            .frame(maxWidth: 820)
+                            .frame(maxWidth: .infinity)
                     }
                 }
-                .padding(.horizontal, 24)
-                .padding(.top, 16)
-                .padding(.bottom, 20)
             }
         }
         .navigationTitle("设置")
-    }
-}
-
-private struct SettingsGlassSurface: ViewModifier {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var contrast
-
-    func body(content: Content) -> some View {
-        if reduceTransparency || contrast == .increased {
-            content.appSurface(cornerRadius: 22)
-        } else {
-            content.glassEffect(.regular, in: .rect(cornerRadius: 22))
-        }
-    }
-}
-
-extension View {
-    func settingsGlassSurface() -> some View {
-        modifier(SettingsGlassSurface())
     }
 }
 
@@ -268,10 +204,15 @@ struct SettingsPreferenceLabel: View {
                 .foregroundStyle(.tint)
                 .frame(width: 20)
                 .accessibilityHidden(true)
-            Text(title)
-                .lineLimit(1)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                Text(description)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
-        .help(description)
+        .padding(.vertical, 3)
     }
 }
 

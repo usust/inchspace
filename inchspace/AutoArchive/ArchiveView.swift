@@ -1,7 +1,5 @@
 import SwiftUI
 
-/// Auto-archive as one full-width workbench: a header with every action, a status strip, a Finder-style browser
-/// of the folder with each file's status, and a side column with the selected file's details and the batch history.
 struct ArchiveView: View {
     @ObservedObject var model: ArchiveViewModel
     @ObservedObject var aiSettings: TerminalAISettings
@@ -55,37 +53,33 @@ private struct ArchiveOnboardingView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(spacing: 22) {
-            switch model.onboardingStep {
-            case .welcome: welcome
-            case .folder: folder
-            case .privacy: privacy
+        VStack(spacing: 0) {
+            AppFeatureTitle("自动归档", subtitle: "使用 AI 整理工作文件夹")
+                .appFeatureHeaderBackground()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 22) {
+                    StepDots(current: model.onboardingStep == .privacy ? 1 : 0, count: 2)
+                    if model.onboardingStep == .privacy { privacy } else { folder }
+                }
+                .padding(28)
+                .frame(maxWidth: 520)
+                .appSurface()
+                .frame(maxWidth: .infinity)
+                .padding(AppLayout.pagePadding)
             }
-            StepDots(current: model.onboardingStep.rawValue, count: ArchiveOnboardingStep.allCases.count)
         }
-        .id(model.onboardingStep)
-        .padding(32)
-        .frame(maxWidth: 480)
-        .appSurface(cornerRadius: 24)
-        .padding(24)
         .animation(reduceMotion ? nil : AppMotion.transition, value: model.onboardingStep)
     }
 
-    private var welcome: some View {
-        VStack(spacing: 22) {
-            CardHeader(symbol: "sparkles.rectangle.stack", title: "让文件夹自己变整齐",
-                       subtitle: "选一个文件夹，AI 会逐个识别文件、放到合适的位置，并记下每个文件是什么。")
-            Button { model.advanceOnboarding() } label: { Text("开始").frame(maxWidth: .infinity) }
-                .buttonStyle(.borderedProminent).controlSize(.large)
-        }
-    }
-
     private var folder: some View {
-        VStack(spacing: 22) {
+        VStack(alignment: .leading, spacing: 22) {
             CardHeader(symbol: "folder.badge.plus", title: "选择要整理的文件夹",
                        subtitle: "比如“下载”或“文档”。文件只会在这个文件夹内部移动。")
-            Button { model.chooseFolder() } label: { Text("选择文件夹…").frame(maxWidth: .infinity) }
-                .buttonStyle(.borderedProminent).controlSize(.large)
+            Button("选择文件夹…", systemImage: "folder.badge.plus") {
+                if model.onboardingStep == .welcome { model.advanceOnboarding() }
+                model.chooseFolder()
+            }
+            .buttonStyle(.glassProminent).controlSize(.large)
             if case .failed(let message) = model.activity {
                 Text(message).font(.caption).foregroundStyle(.red).multilineTextAlignment(.center)
             }
@@ -93,7 +87,7 @@ private struct ArchiveOnboardingView: View {
     }
 
     private var privacy: some View {
-        VStack(spacing: 22) {
+        VStack(alignment: .leading, spacing: 22) {
             CardHeader(symbol: "lock.shield", title: "由 AI 来整理",
                        subtitle: "AI 只会收到文件名、所在文件夹和少量关键词，不会收到文件正文。本机模型（如 Ollama 中的 Qwen）数据不出这台 Mac。")
             if let folder = model.workspace {
@@ -103,10 +97,10 @@ private struct ArchiveOnboardingView: View {
             VStack(spacing: 10) {
                 if model.isModelConfigured {
                     Button { model.finishOnboarding() } label: { Text("同意并开始整理").frame(maxWidth: .infinity) }
-                        .buttonStyle(.borderedProminent).controlSize(.large)
+                        .buttonStyle(.glassProminent).controlSize(.large)
                 } else {
                     Button { model.openModelSettings() } label: { Text("先配置 AI 模型").frame(maxWidth: .infinity) }
-                        .buttonStyle(.borderedProminent).controlSize(.large)
+                        .buttonStyle(.glassProminent).controlSize(.large)
                     Button { model.finishOnboarding() } label: { Text("稍后配置，先进入页面").frame(maxWidth: .infinity) }
                         .buttonStyle(.bordered).controlSize(.large)
                 }
@@ -169,6 +163,13 @@ struct ArchiveWorkbenchView: View {
     @ObservedObject var model: ArchiveViewModel
     @State private var confirmsReorganize = false
     @State private var editsConvention = false
+    @State private var compactSection: CompactSection = .files
+
+    private enum CompactSection: String, CaseIterable {
+        case files = "工作文件夹"
+        case detail = "文件详情"
+        case history = "整理记录"
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -186,12 +187,21 @@ struct ArchiveWorkbenchView: View {
                                 .frame(maxHeight: .infinity)
                         }
                     } else {
-                        ScrollView {
-                            VStack(spacing: 16) {
-                                ArchiveStatusStrip(model: model)
-                                ArchiveBrowserPanel(model: model)
-                                    .frame(height: ArchiveWorkbenchLayout.browserHeight(availableHeight: proxy.size.height))
-                                ArchiveSideColumn(model: model).frame(height: 480)
+                        VStack(spacing: 12) {
+                            ArchiveStatusStrip(model: model)
+                            Picker("归档视图", selection: $compactSection) {
+                                ForEach(CompactSection.allCases, id: \.self) { section in
+                                    Text(section.rawValue).tag(section)
+                                }
+                            }
+                            .pickerStyle(.segmented).labelsHidden().fixedSize()
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            switch compactSection {
+                            case .files: ArchiveBrowserPanel(model: model)
+                            case .detail: ArchiveDetailPanel(model: model)
+                            case .history:
+                                ArchiveHistoryPanel(model: model)
+                                    .frame(maxHeight: .infinity, alignment: .top)
                             }
                         }
                     }
@@ -231,7 +241,7 @@ struct ArchiveWorkbenchView: View {
                     .buttonStyle(.bordered)
             } else {
                 Button("立即整理", systemImage: "sparkles") { model.dismissFailure(); model.organize() }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.glassProminent)
                     .disabled(!model.isModelConfigured)
                     .help(model.isModelConfigured ? "现在检查文件夹并整理新文件" : "请先配置 AI 模型")
             }
@@ -240,24 +250,20 @@ struct ArchiveWorkbenchView: View {
             }
             .buttonStyle(.bordered)
             .help(model.isWatching ? "暂停监视文件夹" : "恢复监视，文件夹有变化时自动整理")
-            Divider().frame(height: 18).padding(.horizontal, 2)
-            Group {
-                Button("更换文件夹", systemImage: "folder.badge.gearshape") { model.chooseFolder() }
-                    .help("选择另一个要整理的文件夹")
-                if let folder = model.workspace {
-                    Button("在访达中显示", systemImage: "folder") { model.reveal(folder.url) }
-                        .help("在访达中打开这个文件夹")
-                }
+            Menu {
                 Button("整理规范", systemImage: "list.bullet.rectangle") { editsConvention = true }
                     .disabled(model.isRunning)
-                    .help("查看目录与命名规范，用一句话调整偏好")
-                Button("重新整理全部", systemImage: "arrow.counterclockwise") { confirmsReorganize = true }
-                    .disabled(model.isRunning)
-                    .help("清空处理记录，重新识别每个文件")
                 Button("模型设置", systemImage: "cpu") { model.openModelSettings() }
-                    .help("选择用于整理的 AI 模型")
-            }
-            .buttonStyle(.bordered)
+                Divider()
+                if let folder = model.workspace {
+                    Button("在访达中显示", systemImage: "folder") { model.reveal(folder.url) }
+                }
+                Button("更换文件夹…", systemImage: "folder.badge.gearshape") { model.chooseFolder() }
+                Divider()
+                Button("重新整理全部…", systemImage: "arrow.counterclockwise") { confirmsReorganize = true }
+                    .disabled(model.isRunning)
+            } label: { Label("归档选项", systemImage: "ellipsis") }
+            .menuStyle(.button)
             .labelStyle(ArchiveActionLabelStyle(compact: compact))
         }
         .controlSize(.regular)
@@ -346,9 +352,9 @@ private struct ArchiveStatusStrip: View {
     @ViewBuilder private var trailing: some View {
         switch model.activity {
         case .failed:
-            Button("重试") { model.dismissFailure(); model.organize() }.buttonStyle(.borderedProminent)
+            Button("重试") { model.dismissFailure(); model.organize() }.buttonStyle(.glassProminent)
         case .idle where !model.isModelConfigured:
-            Button("模型设置") { model.openModelSettings() }.buttonStyle(.borderedProminent)
+            Button("模型设置") { model.openModelSettings() }.buttonStyle(.glassProminent)
         default:
             let counts = model.liveCounts
             if counts.completed + counts.unplaced + counts.failed + counts.waiting > 0 {
@@ -691,14 +697,16 @@ private struct ArchiveConventionSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("整理规范").font(.title3.weight(.semibold))
+            AppFeatureTitle("整理规范")
             Text("所有整理步骤都遵循同一套目录与命名规范。可以用一句话调整：类别名用中文或英文、文件名中的词用 - 还是空格连接、按类别还是按项目整理、混合文件夹的阈值，或某个类别的名称（如“图片叫相册”）。")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             TextEditor(text: $draft)
                 .font(.body)
-                .frame(minHeight: 90)
-                .padding(6)
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(.separator))
+                .scrollContentBackground(.hidden)
+                .frame(minHeight: 85, idealHeight: 105, maxHeight: 150)
+                .padding(10)
+                .appSurface(cornerRadius: 10)
+                .accessibilityLabel("目录与命名偏好")
             VStack(alignment: .leading, spacing: 4) {
                 Text("将采用").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 Text(ArchiveConvention.parse(preference: draft).summary).font(.callout)
@@ -712,12 +720,13 @@ private struct ArchiveConventionSheet: View {
                     Task { await model.setPreference(draft) }
                     dismiss()
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.glassProminent)
                 .keyboardShortcut(.defaultAction)
             }
         }
         .padding(20)
-        .frame(width: 480)
+        .frame(minWidth: 440, idealWidth: 520)
+        .background(AppPageBackground())
         .onAppear { draft = model.preference }
     }
 }
@@ -775,10 +784,10 @@ private struct CardHeader: View {
     let subtitle: String
 
     var body: some View {
-        VStack(spacing: 14) {
-            AppIconTile(symbol: symbol, size: 64)
-            Text(title).font(.title2.weight(.semibold)).multilineTextAlignment(.center)
-            Text(subtitle).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+        VStack(alignment: .leading, spacing: 12) {
+            AppIconTile(symbol: symbol, size: 52)
+            Text(title).font(.title2.weight(.semibold))
+            Text(subtitle).font(.callout).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }

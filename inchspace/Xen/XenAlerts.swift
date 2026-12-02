@@ -167,45 +167,72 @@ struct XenAlertsView: View {
     @State private var editing: XenAlertRule?
     @State private var showsEditor = false
     @State private var showsNotifications = false
+    @State private var showsHistory = false
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            HStack { Text("告警与规则").font(.title2.weight(.semibold)); Spacer(); Button("通知设置…") { showsNotifications = true }; Button("完成") { dismiss() } }
-            Text("规则在已连接的集群中采样，每分钟评估持续阈值。断开连接后停止采样。")
-                .font(.callout).foregroundStyle(.secondary)
-            if let error = center.error { XenInlineError(message: error) }
+        VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Text("规则").font(.headline); Spacer()
-                Button("添加规则", systemImage: "plus") { editing = nil; showsEditor = true }
+                AppFeatureTitle("告警与规则")
+                Spacer()
+                Button("通知设置…", systemImage: "bell") { showsNotifications = true }.buttonStyle(.glass)
+                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
             }
-            ForEach(center.rules) { rule in
-                HStack {
-                    Toggle(rule.name, isOn: Binding(get: { rule.enabled }, set: { enabled in var copy = rule; copy.enabled = enabled; do { try center.save(copy) } catch { center.error = error.localizedDescription } }))
-                    Spacer()
-                    Text("\(rule.metricTitle) > \(Int(rule.threshold))\(rule.unit) · \(Int(rule.duration)) 秒").foregroundStyle(.secondary)
-                    Button("编辑") { editing = rule; showsEditor = true }
-                    Button(role: .destructive) { center.remove(rule) } label: { Image(systemName: "trash") }
-                }.font(.callout)
+            HStack {
+                Picker("告警栏目", selection: $showsHistory) {
+                    Text("规则").tag(false)
+                    Text("历史").tag(true)
+                }.pickerStyle(.segmented).labelsHidden().fixedSize()
+                Spacer()
+                if !showsHistory {
+                    Button("添加规则", systemImage: "plus") { editing = nil; showsEditor = true }
+                        .buttonStyle(.glassProminent)
+                }
             }
-            Divider()
-            Text("历史").font(.headline)
-            if center.events.isEmpty { Text("暂无告警").foregroundStyle(.secondary) }
+            if let error = center.error { XenInlineError(message: error) }
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 16) {
-                    ForEach(center.events) { event in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(event.title).font(.callout.weight(.medium))
-                                Text(event.createdAt, style: .date).font(.caption).foregroundStyle(.secondary)
-                                if let status = event.deliveryStatus { Text(status).font(.caption).foregroundStyle(.secondary) }
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    if showsHistory {
+                        if center.events.isEmpty {
+                            ContentUnavailableView("暂无告警", systemImage: "bell")
+                        }
+                        ForEach(center.events) { event in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(event.title).font(.callout.weight(.medium))
+                                    Text(event.createdAt, style: .date).font(.caption).foregroundStyle(.secondary)
+                                    if let status = event.deliveryStatus { Text(status).font(.caption).foregroundStyle(.secondary) }
+                                }
+                                Spacer()
+                                Text(event.recoveredAt == nil ? "告警中" : "已恢复").foregroundStyle(event.recoveredAt == nil ? .orange : .secondary)
+                                if !event.acknowledged { Button("确认") { center.acknowledge(event) } }
                             }
-                            Spacer()
-                            Text(event.recoveredAt == nil ? "告警中" : "已恢复").foregroundStyle(event.recoveredAt == nil ? .orange : .secondary)
-                            if !event.acknowledged { Button("确认") { center.acknowledge(event) } }
+                            .padding(14).appSurface(cornerRadius: 14)
+                        }
+                    } else {
+                        Text("规则在已连接的集群中采样，每分钟评估持续阈值。断开连接后停止采样。")
+                            .font(.callout).foregroundStyle(.secondary)
+                        ForEach(center.rules) { rule in
+                            HStack {
+                                Toggle(rule.name, isOn: Binding(get: { rule.enabled }, set: { enabled in
+                                    var copy = rule
+                                    copy.enabled = enabled
+                                    do { try center.save(copy) } catch { center.error = error.localizedDescription }
+                                }))
+                                Spacer()
+                                Text("\(rule.metricTitle) > \(Int(rule.threshold))\(rule.unit) · \(Int(rule.duration)) 秒").foregroundStyle(.secondary)
+                                Button("编辑") { editing = rule; showsEditor = true }
+                                Button(role: .destructive) { center.remove(rule) } label: { Image(systemName: "trash") }
+                                    .accessibilityLabel("删除规则")
+                            }
+                            .font(.callout).padding(14).appSurface(cornerRadius: 14)
                         }
                     }
                 }
-            }.frame(minHeight: 160)
-        }.padding(24).frame(width: 660, height: 520)
+                .padding(2)
+            }
+        }
+        .padding(22).frame(width: 640, height: 480)
+        .background(AppPageBackground())
         .sheet(isPresented: $showsNotifications) { XenNotificationEditor(center: center) }
         .sheet(isPresented: $showsEditor) { XenAlertRuleEditor(center: center, initial: editing ?? XenAlertRule()) }
     }
@@ -219,7 +246,7 @@ private struct XenAlertRuleEditor: View {
     @State private var message: String?
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Text("告警规则").font(.title2.weight(.semibold))
+            AppFeatureTitle("告警规则")
             Form {
                 TextField("名称", text: $rule.name)
                 Picker("指标", selection: Binding(get: { rule.metric ?? "cpu" }, set: { rule.metric = $0 })) {
@@ -229,8 +256,8 @@ private struct XenAlertRuleEditor: View {
                 TextField("持续时间（秒）", value: $rule.duration, format: .number)
             }
             if let message { XenInlineError(message: message) }
-            HStack { Spacer(); Button("取消", role: .cancel) { dismiss() }; Button("保存") { do { try center.save(rule); dismiss() } catch { message = error.localizedDescription } }.buttonStyle(.borderedProminent) }
-        }.padding(24).frame(width: 420).onAppear { rule = initial }
+            HStack { Spacer(); Button("取消", role: .cancel) { dismiss() }; Button("保存") { do { try center.save(rule); dismiss() } catch { message = error.localizedDescription } }.buttonStyle(.glassProminent) }
+        }.padding(24).frame(width: 420).background(AppPageBackground()).onAppear { rule = initial }
     }
 }
 
@@ -242,7 +269,7 @@ private struct XenNotificationEditor: View {
     @State private var message: String?
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Text("告警通知").font(.title2.weight(.semibold))
+            AppFeatureTitle("告警通知")
             Form {
                 Section("Webhook") {
                     Toggle("发送 Webhook", isOn: $configuration.webhookEnabled)
@@ -252,7 +279,7 @@ private struct XenNotificationEditor: View {
                     Toggle("发送邮件", isOn: $configuration.mailEnabled)
                     if configuration.mailEnabled {
                         TextField("SMTP 主机", text: $configuration.smtpHost)
-                        TextField("TLS 端口", value: $configuration.smtpPort, format: .number)
+                        TextField("TLS 端口", value: $configuration.smtpPort, format: .number.grouping(.never))
                         Text("使用隐式 TLS，通常为 465 端口。密码保存到本机钥匙串。")
                             .font(.caption).foregroundStyle(.secondary)
                         TextField("用户名", text: $configuration.username)
@@ -261,7 +288,7 @@ private struct XenNotificationEditor: View {
                         TextField("收件人", text: $configuration.recipient)
                     }
                 }
-            }.formStyle(.grouped)
+            }.formStyle(.grouped).scrollContentBackground(.hidden)
             if let message { XenInlineError(message: message) }
             HStack {
                 Spacer(); Button("取消", role: .cancel) { dismiss() }
@@ -270,9 +297,9 @@ private struct XenNotificationEditor: View {
                         try center.saveNotifications(configuration, password: password.isEmpty ? nil : password)
                         dismiss()
                     } catch { message = error.localizedDescription }
-                }.buttonStyle(.borderedProminent)
+                }.buttonStyle(.glassProminent)
             }
-        }.padding(24).frame(width: 520, height: 570)
+        }.padding(24).frame(width: 520, height: 480).background(AppPageBackground())
         .onAppear { configuration = center.notificationConfiguration }
     }
 }

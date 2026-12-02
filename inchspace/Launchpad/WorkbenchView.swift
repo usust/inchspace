@@ -26,11 +26,19 @@ struct WorkbenchView: View {
 
     var body: some View {
         ZStack {
-            VStack(spacing: 0) {
-                LaunchpadHeaderView(category: $category)
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 12)
-                    .padding(.bottom, 12)
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(alignment: .center, spacing: 12) {
+                    AppFeatureTitle("启动台", subtitle: "已收藏 \(repository.library.items.count) 个快捷入口")
+                    Spacer(minLength: 8)
+                    if repository.library.items.contains(where: { $0.category == category }) {
+                        Button(category.addTitle, systemImage: "plus", action: addCurrentCategory)
+                            .buttonStyle(.glassProminent)
+                            .controlSize(.large)
+                            .keyboardShortcut("n", modifiers: .command)
+                    }
+                }
+
+                LaunchpadHeaderView(category: $category, items: repository.library.items)
 
                 LaunchpadGridView(
                     category: category,
@@ -48,12 +56,12 @@ struct WorkbenchView: View {
                     onEditWebsite: { websiteRequest = WebsiteEditRequest(item: $0) },
                     onError: present
                 )
-                .padding(.horizontal, AppLayout.pagePadding)
-                .padding(.top, 8)
-                .padding(.bottom, AppLayout.pagePadding)
+                .appSurface(cornerRadius: 22)
             }
-            .background(Color(nsColor: .windowBackgroundColor))
-            .blur(radius: openedGroupID == nil ? 0 : 3)
+            .padding(AppLayout.pagePadding)
+            .allowsHitTesting(openedGroupID == nil)
+            .accessibilityHidden(openedGroupID != nil)
+            .blur(radius: openedGroupID == nil ? 0 : 2)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: openedGroupID)
 
             if let openedGroupID,
@@ -69,7 +77,7 @@ struct WorkbenchView: View {
                     },
                     onDismiss: { self.openedGroupID = nil }
                 )
-                .transition(.scale(scale: 0.94).combined(with: .opacity))
+                .transition(reduceMotion ? .opacity : .scale(scale: 0.96).combined(with: .opacity))
                 .zIndex(2)
             }
         }
@@ -275,32 +283,66 @@ struct WorkbenchView: View {
 
 struct LaunchpadHeaderView: View {
     @Binding var category: LaunchItemCategory
+    let items: [LaunchItem]
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 8) {
             ForEach(LaunchItemCategory.allCases) { item in
+                let selected = category == item
+                let count = items.lazy.filter { $0.category == item }.count
                 Button {
                     category = item
                 } label: {
-                    Text(item.title)
-                        .font(.body.weight(category == item ? .semibold : .regular))
-                        .frame(width: 68, height: 32)
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(category == item ? Color.accentColor : .primary)
-                .background {
-                    if category == item {
-                        Capsule().fill(Color.accentColor.opacity(0.15))
+                    HStack(spacing: 9) {
+                        Image(systemName: item.librarySymbol)
+                            .font(.system(size: 16, weight: .medium))
+                            .frame(width: 20)
+                            .accessibilityHidden(true)
+                        Text(item.title)
+                            .font(.system(size: 14, weight: selected ? .semibold : .regular))
+                        Spacer(minLength: 0)
+                        Text(count, format: .number)
+                            .font(.caption.monospacedDigit().weight(.medium))
+                            .foregroundStyle(.secondary)
                     }
+                    .padding(.horizontal, 14)
+                    .frame(maxWidth: .infinity, minHeight: 42)
+                    .foregroundStyle(selected ? Color.accentColor : .primary)
+                    .background {
+                        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        if selected {
+                            if reduceTransparency || contrast == .increased {
+                                shape.fill(Color(nsColor: .controlBackgroundColor))
+                            } else {
+                                shape.fill(.clear).glassEffect(.regular.tint(Color.accentColor.opacity(0.12)), in: shape)
+                            }
+                            shape.strokeBorder(Color.accentColor.opacity(contrast == .increased ? 1 : 0.45))
+                        } else {
+                            shape.fill(Color.secondary.opacity(0.055))
+                        }
+                    }
+                    .contentShape(.rect(cornerRadius: 14))
                 }
-                .accessibilityAddTraits(category == item ? .isSelected : [])
+                .buttonStyle(AppCardButtonStyle())
+                .accessibilityLabel(item.title)
+                .accessibilityValue("\(count) 个快捷入口")
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
-        .padding(5)
-        .glassEffect(.regular, in: .capsule)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("分类")
+    }
+}
+
+extension LaunchItemCategory {
+    var librarySymbol: String {
+        switch self {
+        case .application: "square.grid.2x2"
+        case .directory: "folder"
+        case .website: "safari"
+        }
     }
 }
 
@@ -331,21 +373,28 @@ struct RenameSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Text("重命名").font(.title2.weight(.semibold))
+            HStack(spacing: 12) {
+                AppIconTile(symbol: "pencil", size: 38)
+                AppFeatureTitle("重命名")
+            }
             TextField("名称", text: $name)
                 .textFieldStyle(.roundedBorder)
+                .controlSize(.large)
                 .onSubmit(save)
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
+                    .buttonStyle(.glass)
                     .keyboardShortcut(.cancelAction)
                 Button("保存", action: save)
+                    .buttonStyle(.glassProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .padding(24)
         .frame(width: 360)
+        .background(AppPageBackground())
     }
 
     private func save() {
@@ -383,14 +432,17 @@ struct WebsiteEditorSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text(item == nil ? "添加网站" : "编辑网站")
-                .font(.title2.weight(.semibold))
-            Form {
-                TextField("名称（可选）", text: $name, prompt: Text("留空则读取网页标题"))
-                TextField("网址", text: $address, prompt: Text("example.com"))
-                TextField("图标网址（可选）", text: $iconAddress)
+            HStack(spacing: 12) {
+                AppIconTile(symbol: "safari", size: 40)
+                AppFeatureTitle(item == nil ? "添加网站" : "编辑网站")
             }
-            .formStyle(.grouped)
+            VStack(alignment: .leading, spacing: 12) {
+                websiteField("网址", text: $address, prompt: "example.com")
+                websiteField("名称（可选）", text: $name, prompt: "留空则读取网页标题")
+                websiteField("图标网址（可选）", text: $iconAddress, prompt: "留空则使用网站图标")
+            }
+            .padding(16)
+            .appSurface(cornerRadius: 16)
 
             if let validationMessage {
                 Text(validationMessage)
@@ -408,14 +460,28 @@ struct WebsiteEditorSheet: View {
                 }
                 Spacer()
                 Button("取消") { dismiss() }
+                    .buttonStyle(.glass)
                     .keyboardShortcut(.cancelAction)
                 Button("保存", action: save)
+                    .buttonStyle(.glassProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(isResolving)
             }
         }
         .padding(24)
         .frame(width: 440)
+        .background(AppPageBackground())
+    }
+
+    private func websiteField(_ title: String, text: Binding<String>, prompt: String) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title)
+                .font(.callout.weight(.medium))
+                .accessibilityHidden(true)
+            TextField(title, text: text, prompt: Text(prompt))
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.large)
+        }
     }
 
     private func save() {

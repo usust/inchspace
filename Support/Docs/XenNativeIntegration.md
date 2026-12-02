@@ -84,7 +84,7 @@ Xen 集群位于「服务器」页面，不增加侧栏入口、二级菜单或�
 2026-11-09，在本机 Xcode 27.2 上完成：
 
 - 整应用 Debug 构建通过。最初构建曾临时排除重复文件 `AppRepairModels 2.swift`；后续编译错误修复中确认该副本完全包含于正式模型文件，将旧副本移出源码目录并备份，保留正式文件的全部新增验证逻辑。正常构建不再需要 `EXCLUDED_SOURCE_FILE_NAMES` 参数。
-- `Scripts/test-xen.sh` 通过 34 项测试。脚本复制实际 Xen 源码建立临时 Swift Package，同时检查项目采用的 MainActor 默认隔离与 MemberImportVisibility。
+- `Support/Scripts/test-xen.sh` 通过 34 项测试。脚本复制实际 Xen 源码建立临时 Swift Package，同时检查项目采用的 MainActor 默认隔离与 MemberImportVisibility。
 - 测试包含真实本机回环 HTTP/XML-RPC、CONNECT/RFB raw 帧和文件上传重定向拒绝；另覆盖 XML 安全解析、登录窄回退、主节点跳转、会话参数顺序、写响应丢失不重放、Task/postcondition、凭据回滚、资源域隔离、告警连续窗口/缺失采样、历史池隔离、旧配置兼容、XVA tar 元数据及损坏归档。
 - 独立原生预览程序使用临时配置和模拟资源生成深浅色的概览、VM 表格、VM 详情、添加表单和集群摘要截图，未连接真实服务器。
 - 未执行全仓库 XCTest 套件；未运行真实 Xen mutation、真实 RFB 桌面、真实 XVA 大文件、外部邮件/Webhook 接收、签名或发布验收。
@@ -92,7 +92,7 @@ Xen 集群位于「服务器」页面，不增加侧栏入口、二级菜单或�
 可复现本地 Xen 回归：
 
 ```sh
-Scripts/test-xen.sh
+Support/Scripts/test-xen.sh
 ```
 
 回环协议测试需要允许本机监听 127.0.0.1。脚本不会访问真实集群。

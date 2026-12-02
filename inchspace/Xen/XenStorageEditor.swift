@@ -15,8 +15,10 @@ struct XenStorageEditor: View {
     @State private var message: String?
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            Text("添加存储设备").font(.title2.weight(.semibold))
-            Picker("类型", selection: $mode) { Text("新建磁盘"); Text("现有磁盘"); Text("挂载 ISO") }.pickerStyle(.segmented)
+            AppFeatureTitle("添加存储设备", subtitle: vm.name, subtitleLineLimit: 1)
+            Picker("类型", selection: $mode) {
+                ForEach(["新建磁盘", "现有磁盘", "挂载 ISO"], id: \.self) { Text($0).tag($0) }
+            }.pickerStyle(.segmented).labelsHidden()
             Form {
                 if mode == "新建磁盘" {
                     TextField("名称", text: $name)
@@ -36,14 +38,15 @@ struct XenStorageEditor: View {
                         ForEach((store.state(cluster.id).records[.disk] ?? []).filter { $0["type"].string == "iso" || $0["read_only"].boolean }) { Text($0.name).tag($0.id) }
                     }
                 }
-            }.formStyle(.grouped).scrollDisabled(true)
+            }.formStyle(.grouped).scrollContentBackground(.hidden)
             if let message { XenInlineError(message: message) }
             HStack {
                 Spacer()
                 Button("取消", role: .cancel) { dismiss() }.disabled(saving)
-                Button("添加") { save() }.buttonStyle(.borderedProminent).disabled(saving)
+                Button("添加") { save() }.buttonStyle(.glassProminent).disabled(saving)
             }
-        }.padding(24).frame(width: 480).interactiveDismissDisabled(saving)
+        }.padding(24).frame(width: 480, height: 430).interactiveDismissDisabled(saving)
+        .background(AppPageBackground())
         .task {
             name = "\(vm.name) 磁盘"
             await store.refresh(cluster.id, kind: .storage)

@@ -3,6 +3,25 @@
     <channel>
         <title>inchspace</title>
         <item>
+            <title>0.0.20</title>
+            <pubDate>Sat, 12 Dec 2026 23:15:29 +0800</pubDate>
+            <link>https://github.com/usust/inchspace</link>
+            <sparkle:version>20</sparkle:version>
+            <sparkle:shortVersionString>0.0.20</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>26.5</sparkle:minimumSystemVersion>
+            <description sparkle:format="markdown"><![CDATA[# inchspace 0.0.20
+
+- 重新设计总览与启动台。可在总览查看服务器、同步状态和运行中的任务，固定常用工具，或在启动台分组整理收藏的应用、目录和网站。
+- 新增截图与划词翻译。框选屏幕、打开图片或粘贴英文，即可在本机翻译为简体中文。首次使用可能需要下载系统语言包。
+- 新增压缩包清理。可一次拖入多个 ZIP 文件，移除 `.DS_Store`、`__MACOSX` 等 macOS 元数据，选择修改原包或另存副本。
+- 新增 Codex 对话管理，可按标题、工作目录或对话 ID 搜索本机记录，按归档状态筛选，并在确认后批量删除。
+- 新增热点助手，可查看上网接口、可用共享端口和连接示意图，直接前往系统设置配置互联网共享。
+- 服务器、同步任务、Hosts、环境变量和应用语言等工具支持多选与批量操作。可粘贴 SSH 地址快速连接，也可从远程目录直接创建同步任务。
+- 运行中心支持按组管理命令任务，可从启动日志识别本地 Web 服务地址，在浏览器中直接打开。
+]]></description>
+            <enclosure url="https://github.com/usust/inchspace/releases/download/v0.0.20/inchspace-0.0.20.dmg" length="19000562" type="application/octet-stream" sparkle:edSignature="xGRnZYVqh7YiUA5m88VPzWQEm2o8UM5QAfiGHpZotL9erwmQkJeNyN9hVD0An13cAV8fHQUv0TGfKBC2yIwNBA=="/>
+        </item>
+        <item>
             <title>0.0.19</title>
             <pubDate>Wed, 02 Dec 2026 21:00:27 +0800</pubDate>
             <link>https://github.com/usust/inchspace</link>

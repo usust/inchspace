@@ -76,6 +76,7 @@ final class AppWindowPreferences: ObservableObject {
         static let showsMenuBarIcon = "window.showsMenuBarIcon"
         static let position = "window.position"
         static let shortcut = "window.globalShortcut"
+        static let shortcutOpensLaunchpad = "window.shortcutOpensLaunchpad"
     }
 
     @Published private(set) var hidesAfterOpen: Bool
@@ -83,6 +84,7 @@ final class AppWindowPreferences: ObservableObject {
     @Published private(set) var showsMenuBarIcon: Bool
     @Published private(set) var position: WindowPositionPreference
     @Published private(set) var shortcut: AppGlobalShortcut
+    @Published private(set) var shortcutOpensLaunchpad: Bool
 
     private let defaults: UserDefaults
 
@@ -92,13 +94,15 @@ final class AppWindowPreferences: ObservableObject {
             Key.hidesAfterOpen: true,
             Key.showsDockIcon: true,
             Key.showsMenuBarIcon: true,
-            Key.position: WindowPositionPreference.nearPointer.rawValue,
+            Key.position: WindowPositionPreference.lastPosition.rawValue,
+            Key.shortcutOpensLaunchpad: true,
         ])
         hidesAfterOpen = defaults.bool(forKey: Key.hidesAfterOpen)
         showsDockIcon = defaults.bool(forKey: Key.showsDockIcon)
         showsMenuBarIcon = defaults.bool(forKey: Key.showsMenuBarIcon)
+        shortcutOpensLaunchpad = defaults.bool(forKey: Key.shortcutOpensLaunchpad)
         position = WindowPositionPreference(rawValue: defaults.string(forKey: Key.position) ?? "")
-            ?? .nearPointer
+            ?? .lastPosition
         if let data = defaults.data(forKey: Key.shortcut),
            let stored = try? JSONDecoder().decode(AppGlobalShortcut.self, from: data) {
             shortcut = stored
@@ -143,6 +147,16 @@ final class AppWindowPreferences: ObservableObject {
         }
     }
 
+    func setShortcutOpensLaunchpad(_ value: Bool) {
+        shortcutOpensLaunchpad = value
+        defaults.set(value, forKey: Key.shortcutOpensLaunchpad)
+    }
+
+    /// 新建主窗口时导航视图还没有订阅通知，先让它从启动台开始显示。
+    func prepareLaunchpadForNewWindow() {
+        defaults.set(SidebarDestination.workspace.rawValue, forKey: "navigation.destination")
+    }
+
     /// 导入仅改变可迁移偏好，不触及当前设备的驻留方式和快捷键。
     func applyPortablePreferences(_ value: PortableAppPreferences) {
         hidesAfterOpen = value.hidesAfterOpen
@@ -166,10 +180,16 @@ final class AppVisibilityController: NSObject, ObservableObject {
 
     let preferences: AppWindowPreferences
 
+    /// 仅当应用收藏可直接打开时，再按全局快捷键才隐藏窗口。
+    var isLaunchpadActive = false
+
     private let hotKeyManager = GlobalHotKeyManager()
+    private var preferenceChanges: AnyCancellable?
     private weak var mainWindow: NSWindow?
+    var openSettingsWindow: (() -> Void)?
     private var openMainWindow: (() -> Void)?
     private var statusItem: NSStatusItem?
+    private lazy var statusMenu = makeStatusMenu()
     private let initializedWindows = NSHashTable<NSWindow>.weakObjects()
     private var hasStarted = false
     private var hasScheduledStateRefresh = false
@@ -177,6 +197,9 @@ final class AppVisibilityController: NSObject, ObservableObject {
     init(preferences: AppWindowPreferences) {
         self.preferences = preferences
         super.init()
+        preferenceChanges = preferences.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
         hotKeyManager.action = { [weak self] in
             self?.toggleFromGlobalShortcut()
         }
@@ -263,6 +286,20 @@ final class AppVisibilityController: NSObject, ObservableObject {
         state = .visible
     }
 
+    func showLaunchpad() {
+        // 模态面板和文件选择器可能持有未完成的编辑，保留当前页面与焦点。
+        if let panel = NSApp.modalWindow ?? (NSApp.keyWindow as? NSSavePanel) {
+            NSApp.unhide(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            panel.makeKeyAndOrderFront(nil)
+            return
+        }
+        if mainWindow == nil { preferences.prepareLaunchpadForNewWindow() }
+        showMainWindow()
+        guard mainWindow?.attachedSheet == nil else { return }
+        NotificationCenter.default.post(name: .inchspaceGoToTool, object: SidebarDestination.workspace)
+    }
+
     func hide() {
         guard !NSApp.isHidden else { return }
         NSApp.hide(nil)
@@ -271,28 +308,33 @@ final class AppVisibilityController: NSObject, ObservableObject {
 
     func minimizeAfterSuccessfulOpen(_ destination: LaunchpadOpenService.OpenedDestination) {
         guard preferences.hidesAfterOpen, !destination.isCurrentApplication,
-              let window = mainWindow, window.isVisible, !window.isMiniaturized else { return }
+              let window = mainWindow, window.isVisible, !window.isMiniaturized,
+              window.attachedSheet == nil, NSApp.modalWindow == nil else { return }
         window.miniaturize(nil)
         scheduleStateRefresh()
     }
 
     func openSettings() {
-        showMainWindow()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-            NotificationCenter.default.post(name: .inchspaceOpenSettings, object: nil)
-        }
+        NSApp.activate(ignoringOtherApps: true)
+        openSettingsWindow?()
     }
 
     func setHidesAfterOpen(_ value: Bool) {
         preferences.setHidesAfterOpen(value)
     }
 
+    var requiresVisibleIcon: Bool {
+        shortcutRegistrationError != nil && hotKeyManager.registeredShortcut == nil
+    }
+
     func setShowsDockIcon(_ value: Bool) {
+        guard value || !requiresVisibleIcon || preferences.showsMenuBarIcon else { return }
         preferences.setShowsDockIcon(value)
         applyActivationPolicy()
     }
 
     func setShowsMenuBarIcon(_ value: Bool) {
+        guard value || !requiresVisibleIcon || preferences.showsDockIcon else { return }
         preferences.setShowsMenuBarIcon(value)
         updateStatusItem()
     }
@@ -303,6 +345,11 @@ final class AppVisibilityController: NSObject, ObservableObject {
 
     @discardableResult
     func setGlobalShortcut(_ shortcut: AppGlobalShortcut) -> Bool {
+        // Recording suspends our other hotkeys, so Carbon alone cannot detect these conflicts.
+        if let conflict = shortcut.reservedAction {
+            shortcutRegistrationError = "该快捷键已用于\(conflict)，请选择其他组合"
+            return false
+        }
         guard hotKeyManager.register(shortcut) else {
             shortcutRegistrationError = "该快捷键可能已被系统或其他应用占用"
             return false
@@ -315,31 +362,51 @@ final class AppVisibilityController: NSObject, ObservableObject {
     func beginShortcutRecording() {
         // 防止录入当前组合时同时触发全局唤起动作。
         hotKeyManager.suspend()
+        ScreenTranslationController.shared.suspendShortcuts()
     }
 
     func endShortcutRecording() {
         registerStoredShortcut()
+        ScreenTranslationController.shared.registerShortcuts()
+    }
+
+    enum ShortcutAction { case hide, showWindow, showLaunchpad }
+
+    func shortcutAction(isMainWindowFrontmost: Bool) -> ShortcutAction {
+        if preferences.shortcutOpensLaunchpad {
+            return isMainWindowFrontmost && isLaunchpadActive ? .hide : .showLaunchpad
+        }
+        return isMainWindowFrontmost ? .hide : .showWindow
     }
 
     private func toggleFromGlobalShortcut() {
-        if mainWindow?.isVisible == true, NSApp.isActive, !NSApp.isHidden {
-            hide()
-        } else {
-            showMainWindow()
+        let frontmost = NSApp.isActive && !NSApp.isHidden && NSApp.modalWindow == nil
+            && mainWindow?.isVisible == true && mainWindow?.isMiniaturized == false
+            && mainWindow?.isKeyWindow == true && mainWindow?.attachedSheet == nil
+        switch shortcutAction(isMainWindowFrontmost: frontmost) {
+        case .hide: hide()
+        case .showWindow: showMainWindow()
+        case .showLaunchpad: showLaunchpad()
         }
     }
 
-    private func registerStoredShortcut() {
-        if hotKeyManager.register(preferences.shortcut) {
-            shortcutRegistrationError = nil
+    func registerStoredShortcut() {
+        // Apply the same conflict check on upgrade as when recording a new key.
+        let shortcut = preferences.shortcut
+        if let conflict = shortcut.reservedAction {
+            shortcutRegistrationError = "\(shortcut.displayName) 已用于\(conflict)，请修改全局快捷键"
+        } else if !hotKeyManager.register(shortcut) {
+            shortcutRegistrationError = "该快捷键可能已被系统或其他应用占用"
         } else {
+            shortcutRegistrationError = nil
+            return
+        }
+        if requiresVisibleIcon {
             if !preferences.showsDockIcon && !preferences.showsMenuBarIcon {
                 preferences.setShowsMenuBarIcon(true)
                 updateStatusItem()
-                shortcutRegistrationError = "快捷键注册失败，已自动显示菜单栏图标"
-            } else {
-                shortcutRegistrationError = "该快捷键可能已被系统或其他应用占用"
             }
+            shortcutRegistrationError?.append("。请保留 Dock 或菜单栏图标以便唤起窗口。")
         }
     }
 
@@ -366,27 +433,61 @@ final class AppVisibilityController: NSObject, ObservableObject {
             button.image = menuBarImage
             button.imageScaling = .scaleProportionallyDown
             button.imagePosition = .imageOnly
-            button.toolTip = applicationName
+            button.toolTip = "\(applicationName) · 单击打开启动台，右键显示菜单"
+            button.setAccessibilityLabel("\(applicationName) 启动台")
+            button.target = self
+            button.action = #selector(statusButtonPressed(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
+        return item
+    }
 
+    static func shouldShowStatusMenu(for event: NSEvent?) -> Bool {
+        event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true
+    }
+
+    @objc private func statusButtonPressed(_ button: NSStatusBarButton) {
+        if Self.shouldShowStatusMenu(for: NSApp.currentEvent) {
+            let bottom = button.isFlipped ? button.bounds.maxY : button.bounds.minY
+            statusMenu.popUp(positioning: nil, at: NSPoint(x: 0, y: bottom), in: button)
+        } else {
+            showLaunchpad()
+        }
+    }
+
+    private func makeStatusMenu() -> NSMenu {
         let menu = NSMenu()
         let title = NSMenuItem(title: applicationName, action: nil, keyEquivalent: "")
         title.isEnabled = false
         menu.addItem(title)
         menu.addItem(.separator())
+        menu.addItem(withTitle: "启动台", action: #selector(statusOpenLaunchpad), keyEquivalent: "")
         menu.addItem(withTitle: "打开窗口", action: #selector(statusOpenWindow), keyEquivalent: "")
+        menu.addItem(withTitle: "截图翻译…", action: #selector(statusTranslateScreen), keyEquivalent: "")
+        menu.addItem(withTitle: "翻译选中的英文", action: #selector(statusTranslateSelection), keyEquivalent: "")
         menu.addItem(withTitle: "设置…", action: #selector(statusOpenSettings), keyEquivalent: ",")
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出", action: #selector(statusQuit), keyEquivalent: "q")
         for menuItem in menu.items where menuItem.action != nil {
             menuItem.target = self
         }
-        item.menu = menu
-        return item
+        return menu
+    }
+
+    @objc private func statusOpenLaunchpad() {
+        showLaunchpad()
     }
 
     @objc private func statusOpenWindow() {
         showMainWindow()
+    }
+
+    @objc private func statusTranslateScreen() {
+        ScreenTranslationController.shared.capture()
+    }
+
+    @objc private func statusTranslateSelection() {
+        ScreenTranslationController.shared.readSelection()
     }
 
     @objc private func statusOpenSettings() {
@@ -565,6 +666,7 @@ final class MainWindowRegistrationView: NSView {
 
 /// 保存 SwiftUI 的 openWindow 动作，使关闭主窗口后仍可通过热键重新创建窗口。
 struct WindowOpeningBridge: View {
+    @Environment(\.openSettings) private var openSettings
     @Environment(\.openWindow) private var openWindow
     @ObservedObject var controller: AppVisibilityController
 
@@ -572,6 +674,7 @@ struct WindowOpeningBridge: View {
         Color.clear
             .frame(width: 0, height: 0)
             .onAppear {
+                controller.openSettingsWindow = { openSettings() }
                 controller.registerWindowOpeningAction {
                     openWindow(id: "main")
                 }
@@ -633,6 +736,9 @@ final class InchspaceApplicationDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard !isDuplicateInstance else { return }
         AppVisibilityController.shared.start()
+        if NSClassFromString("XCTestCase") == nil {
+            ScreenTranslationController.shared.start()
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

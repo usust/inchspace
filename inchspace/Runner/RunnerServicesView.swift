@@ -2,7 +2,7 @@ import SwiftUI
 
 struct RunnerLocalServicesView: View {
     @ObservedObject var store: RunnerStore
-    @State private var search = ""
+    @SceneStorage("runner.services.search") private var search = ""
     @State private var pendingAction: PendingServiceAction?
     @State private var logPresentation: ServiceLogPresentation?
     @Binding var showsAddService: Bool
@@ -17,39 +17,37 @@ struct RunnerLocalServicesView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                HStack {
-                    Text("服务清单").font(.title3.weight(.semibold))
-                    Text("\(services.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    Spacer()
-                    TextField("搜索服务", text: $search).textFieldStyle(.roundedBorder).frame(maxWidth: 220)
-                    Button("刷新", systemImage: "arrow.clockwise") { Task { await store.refreshLocalServices() } }
-                        .buttonStyle(.glass)
-                }
-
+        VStack(spacing: 0) {
+            HStack(spacing: AppTokens.rowGap) {
+                LocalToolSearchField(prompt: "搜索服务名称或标识", text: $search, findTitle: "搜索本机服务")
+                Button("刷新", systemImage: "arrow.clockwise") { Task { await store.refreshLocalServices() } }
+                    .buttonStyle(WorkspaceOutlineButtonStyle())
+                Spacer(minLength: 0)
+            }.padding(.vertical, AppTokens.rowGap)
+            List(services, selection: $selectedID) { service in
+                serviceRow(service).tag(service.id).contextMenu { serviceActions(service) }
+            }
+            .listStyle(.inset)
+            .scrollContentBackground(.hidden)
+            .overlay {
                 if services.isEmpty {
-                    ContentUnavailableView(
-                        search.isEmpty ? "没有发现可管理的服务" : "没有匹配的服务",
-                        systemImage: "server.rack"
-                    )
-                    .frame(maxWidth: .infinity, minHeight: 320)
-                    .runnerGlassCard()
-                } else {
-                    VStack(spacing: 0) {
-                        ForEach(Array(services.enumerated()), id: \.element.id) { index, service in
-                            serviceRow(service)
-                            if index < services.count - 1 { Divider().padding(.leading, 62) }
-                        }
+                    AppEmptyState(search.isEmpty ? "没有已添加的服务" : "没有匹配的服务", symbol: "gearshape.2", description: search.isEmpty ? "添加本机服务后可查看状态和日志。" : "调整搜索条件以查看其他服务。", actionTitle: search.isEmpty ? "添加服务" : "清除搜索") {
+                        if search.isEmpty { showsAddService = true } else { search = "" }
                     }
-                    .padding(.vertical, 5)
-                    .runnerGlassCard()
                 }
             }
-            .padding(AppLayout.pagePadding)
-            .frame(maxWidth: AppLayout.contentMaxWidth)
-            .frame(maxWidth: .infinity)
+            .onKeyPress(.return) {
+                guard let service = services.first(where: { $0.id == selectedID }) else { return .ignored }
+                openLogs(service)
+                return .handled
+            }
+            .appSurface(cornerRadius: AppTokens.radiusPanel)
         }
+        .padding(.horizontal, AppTokens.compactMargin).padding(.bottom, AppTokens.cardPadding)
+        .frame(maxWidth: AppTokens.browserWidth).frame(maxWidth: .infinity)
+        .confirmationDialog(pendingRemoval.map { "移除“\($0.serviceName)”？" } ?? "移除服务？", isPresented: Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }), titleVisibility: .visible) {
+            Button("移除登记", role: .destructive) { if let pendingRemoval { store.removeManagedService(pendingRemoval) } }
+        } message: { Text("只从运行中心移除登记，系统中的服务保持原状。") }
         .sheet(isPresented: $showsAddService) { RunnerAddServiceView(store: store) }
         .confirmationDialog(
             pendingAction?.title ?? "确认操作",
@@ -73,59 +71,42 @@ struct RunnerLocalServicesView: View {
         }
     }
 
+    @SceneStorage("runner.services.selection") private var selectedID: String?
+    @State private var pendingRemoval: RunnerService?
+
     private func serviceRow(_ service: RunnerService) -> some View {
-        HStack(spacing: 14) {
-            Image(systemName: service.kind == .homebrew ? "shippingbox" : "gearshape.2")
-                .font(.system(size: 17, weight: .medium))
-                .foregroundStyle(runnerStatusColor(service.state))
-                .frame(width: 38, height: 38)
-                .background(runnerStatusColor(service.state).opacity(0.11), in: RoundedRectangle(cornerRadius: 11))
-            VStack(alignment: .leading, spacing: 3) {
-                Text(service.serviceName)
-                    .font(.body.weight(.semibold))
-                    .lineLimit(1)
-                    .help(service.serviceName)
-                Text(service.identifier)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .textSelection(.enabled)
-                    .help(service.identifier)
-                Text(serviceMetadata(service))
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
+        HStack(spacing: AppTokens.rowGap) {
+            RunnerServiceIcon(service: service)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(service.serviceName).font(.system(size: 15, weight: .medium)).lineLimit(1)
+                Text(service.identifier).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).help(serviceMetadata(service))
             }
             Spacer()
-            StatusBadge(state: service.state)
-            if store.isManaged(service) {
-                Menu {
-                    Button("从运行中心移除", systemImage: "minus.circle") {
-                        store.removeManagedService(service)
-                    }
-                } label: { Image(systemName: "ellipsis.circle") }
-                .menuStyle(.borderlessButton)
-                .help("管理选项")
-            }
-            if store.busyServiceIDs.contains(service.id) {
-                ProgressView().controlSize(.small).frame(width: 70)
+            AppStatusBadge(service.state.title, severity: service.state.severity)
+            if store.busyServiceIDs.contains(service.id) { ProgressView().controlSize(.small).accessibilityLabel("正在执行服务操作") }
+            Menu("服务操作", systemImage: "ellipsis") { serviceActions(service) }
+                .labelStyle(.iconOnly).menuStyle(.borderlessButton).fixedSize().help("\(service.serviceName)的操作")
+        }.frame(minHeight: AppTokens.minRowHeight)
+    }
+
+    @ViewBuilder private func serviceActions(_ service: RunnerService) -> some View {
+        if !store.busyServiceIDs.contains(service.id) {
+            if service.state == .running {
+                Button("停止…") { pendingAction = PendingServiceAction(service: service, action: .stop) }
+                Button("重启…") { pendingAction = PendingServiceAction(service: service, action: .restart) }
             } else {
-                if service.state == .running {
-                    Button("停止") { pendingAction = PendingServiceAction(service: service, action: .stop) }.buttonStyle(.bordered)
-                    Button("重启") { pendingAction = PendingServiceAction(service: service, action: .restart) }.buttonStyle(.bordered)
-                } else {
-                    Button("启动") { Task { await store.operateLocalService(service, action: .start) } }.buttonStyle(.borderedProminent)
-                }
-                Button("日志") {
-                    Task {
-                        let text = await store.localServiceLogs(service)
-                        logPresentation = ServiceLogPresentation(title: "\(service.serviceName) 日志", text: text)
-                    }
-                }.buttonStyle(.bordered)
+                Button("启动") { Task { await store.operateLocalService(service, action: .start) } }
             }
         }
-        .controlSize(.small)
-        .padding(.horizontal, 18).frame(minHeight: 78)
+        Button("查看日志") { openLogs(service) }
+        if store.isManaged(service) { Button("移除登记…", role: .destructive) { pendingRemoval = service } }
+    }
+
+    private func openLogs(_ service: RunnerService) {
+        Task {
+            let text = await store.localServiceLogs(service)
+            logPresentation = ServiceLogPresentation(title: "\(service.serviceName) 日志", text: text)
+        }
     }
 
     private func serviceMetadata(_ service: RunnerService) -> String {
@@ -133,6 +114,20 @@ struct RunnerLocalServicesView: View {
         if let instanceName = service.instanceName { values.append("运行器：\(instanceName)") }
         if let detail = service.detail, !detail.isEmpty { values.append(detail) }
         return values.joined(separator: "  ·  ")
+    }
+}
+
+private struct RunnerServiceIcon: View {
+    let service: RunnerService
+
+    var body: some View {
+        let homebrew = service.kind == .homebrew
+        let tint: Color = homebrew ? .orange : .indigo
+        Image(systemName: homebrew ? "shippingbox" : "gearshape.2")
+            .font(.system(size: 16, weight: .medium)).foregroundStyle(tint)
+            .frame(width: 32, height: 32)
+            .background(tint.opacity(0.13), in: .rect(cornerRadius: AppTokens.radiusControl))
+            .accessibilityHidden(true)
     }
 }
 
@@ -145,7 +140,6 @@ private struct RunnerAddServiceView: View {
     @State private var isSystemService = false
     @State private var errorMessage: String?
     @State private var showsManualEntry = false
-    @FocusState private var isSearchFocused: Bool
 
     private var candidates: [RunnerService] {
         let keywords = search
@@ -171,30 +165,14 @@ private struct RunnerAddServiceView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("添加本机服务").font(.title2.weight(.bold))
+                AppFeatureTitle("添加本机服务", tool: .runner)
                 Spacer()
                 Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
             }
-            .padding(22)
-            Divider()
+            .padding(AppTokens.compactMargin)
 
             VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 10) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                    TextField("搜索服务，例如 runner、usust、672", text: $search)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 16))
-                        .focused($isSearchFocused)
-                    if !search.isEmpty {
-                        Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
-                            .buttonStyle(.plain).foregroundStyle(.secondary)
-                    }
-                }
-                .padding(.horizontal, 14).frame(height: 44)
-                .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-                .overlay { RoundedRectangle(cornerRadius: 13).strokeBorder(Color.accentColor.opacity(isSearchFocused ? 0.65 : 0.18)) }
+                LocalToolSearchField(prompt: "搜索服务名称或标识", text: $search, findTitle: "搜索可添加的服务")
 
                 ScrollView {
                     LazyVStack(spacing: 0) {
@@ -207,10 +185,9 @@ private struct RunnerAddServiceView: View {
                         }
                         ForEach(candidates) { service in
                             HStack(spacing: 12) {
-                                Image(systemName: service.kind == .homebrew ? "shippingbox" : "gearshape.2")
-                                    .foregroundStyle(runnerStatusColor(service.state)).frame(width: 28)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(service.serviceName).font(.subheadline.weight(.medium))
+                                RunnerServiceIcon(service: service)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(service.serviceName).font(.body.weight(.medium)).lineLimit(1)
                                     Text(service.identifier)
                                         .font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
                                     Text(service.kind.title
@@ -220,18 +197,19 @@ private struct RunnerAddServiceView: View {
                                         .font(.caption2).foregroundStyle(.tertiary)
                                 }
                                 Spacer()
-                                StatusBadge(state: service.state)
-                                Button("添加") { add(service) }.buttonStyle(.bordered).controlSize(.small)
+                                AppStatusBadge(service.state.title, severity: service.state.severity)
+                                Button("添加") { add(service) }.buttonStyle(WorkspaceOutlineButtonStyle())
+                                    .accessibilityLabel("添加 \(service.serviceName)")
                             }
-                            .padding(.horizontal, 10).frame(minHeight: 66)
-                            Divider().padding(.leading, 48)
+                            .padding(.horizontal, 12).frame(minHeight: 66)
+                            Divider().padding(.leading, 56)
                         }
                     }
                 }
-                .background(.quaternary.opacity(0.2), in: RoundedRectangle(cornerRadius: 12))
+                .appSurface(cornerRadius: AppTokens.radiusPanel)
 
                 DisclosureGroup("找不到服务？按标识高级添加", isExpanded: $showsManualEntry) {
-                    VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 12) {
                         HStack {
                             TextField("服务标识，例如 ddns-go 或 actions.runner.example", text: $manualEntry)
                                 .textFieldStyle(.roundedBorder)
@@ -251,17 +229,16 @@ private struct RunnerAddServiceView: View {
                                 .font(.caption).foregroundStyle(.red)
                         }
                     }
-                    .padding(.top, 10)
+                    .padding(.top, 12)
                 }
                 .font(.subheadline)
             }
-            .padding(20)
+            .padding(.horizontal, AppTokens.compactMargin).padding(.bottom, AppTokens.compactMargin)
         }
-        .frame(width: 700, height: 650)
-        .background(.regularMaterial)
+        .frame(width: 640, height: 520)
+
         .task {
             await store.refreshLocalServices()
-            isSearchFocused = true
         }
     }
 
@@ -291,33 +268,14 @@ private struct RunnerAddServiceView: View {
     }
 }
 
-struct StatusBadge: View {
-    let state: RunnerServiceState
-    var body: some View {
-        HStack(spacing: 5) {
-            Circle().fill(color).frame(width: 7, height: 7)
-            Text(state.title)
+private extension RunnerServiceState {
+    var severity: AppSeverity {
+        switch self {
+        case .running: .success
+        case .failed: .error
+        case .stopped: .neutral
+        case .unknown: .unknown
         }
-        .font(.caption.weight(.medium)).foregroundStyle(color)
-        .padding(.horizontal, 10).frame(height: 25)
-        .background(color.opacity(0.1), in: Capsule())
-    }
-    private var color: Color {
-        switch state {
-        case .running: .green
-        case .failed: .red
-        case .stopped: .secondary
-        case .unknown: .orange
-        }
-    }
-}
-
-func runnerStatusColor(_ state: RunnerServiceState) -> Color {
-    switch state {
-    case .running: .green
-    case .failed: .red
-    case .stopped: .secondary
-    case .unknown: .orange
     }
 }
 
@@ -344,16 +302,20 @@ struct ServiceTextLogView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack { Text(title).font(.headline); Spacer(); Button("完成") { dismiss() } }.padding(18)
+            HStack {
+                AppFeatureTitle(title, tool: .runner).help(title)
+                Spacer()
+                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
+            }.padding(AppTokens.compactMargin)
             Divider()
             ScrollView {
                 Text(text.isEmpty ? "暂无日志。" : text)
-                    .font(.system(size: 12, design: .monospaced))
+                    .font(.callout.monospaced())
                     .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .topLeading).padding(18)
+                    .frame(maxWidth: .infinity, alignment: .topLeading).padding(20)
             }
             .background(Color(nsColor: .textBackgroundColor).opacity(0.82))
         }
-        .frame(minWidth: 760, minHeight: 520).background(.regularMaterial)
+        .frame(minWidth: 760, minHeight: 520)
     }
 }

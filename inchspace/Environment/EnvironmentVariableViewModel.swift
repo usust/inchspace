@@ -82,7 +82,10 @@ final class EnvironmentVariableViewModel: ObservableObject {
         return variable.status
     }
 
+    @Published private(set) var hasLoaded = false
+
     func load() {
+        defer { hasLoaded = true }
         isLoading = true
         variables = service.reloadEnvironment()
         scanIssues = service.scanIssues
@@ -164,6 +167,53 @@ final class EnvironmentVariableViewModel: ObservableObject {
         } catch {
             presentedError = EnvironmentPresentedError(error)
         }
+    }
+
+    func definitions(for ids: Set<String>, change: EnvironmentBatchChange) -> [EnvironmentBatchDefinition] {
+        let definitions = filteredVariables.filter { ids.contains($0.name) }.flatMap { variable in
+            editableSources(for: variable).compactMap { source -> EnvironmentBatchDefinition? in
+                guard let file = source.fileURL, change == .delete || source.isEnabled == (change == .disable) else { return nil }
+                return EnvironmentBatchDefinition(name: variable.name, file: file)
+            }
+        }
+        return Array(Set(definitions)).sorted { ($0.file?.path ?? "", $0.name) < ($1.file?.path ?? "", $1.name) }
+    }
+
+    func change(_ action: EnvironmentBatchChange, definitions: [EnvironmentBatchDefinition]) async throws {
+        guard let file = definitions.first?.file, definitions.allSatisfy({ $0.file == file }) else { throw EnvironmentServiceError.sourceNotFound }
+        let worker = service.worker(), names = Set(definitions.map(\.name))
+        try await Task.detached { try worker().change(action, names: names, in: file) }.value
+    }
+
+    func copyDefinitions(for rows: [EnvironmentVariable]) -> [EnvironmentBatchDefinition] {
+        rows.flatMap { variable in
+            let files = Set(editableSources(for: variable).compactMap(\.fileURL))
+            if files.isEmpty { return [EnvironmentBatchDefinition(name: variable.name, file: nil)] }
+            return files.map { EnvironmentBatchDefinition(name: variable.name, file: $0) }
+        }
+    }
+
+    func duplicate(_ group: [EnvironmentBatchDefinition], names: [String: String]) async throws -> [EnvironmentBatchDefinition: AppBatchOutcome] {
+        guard let file = group.first?.file else {
+            return Dictionary(uniqueKeysWithValues: group.map { ($0, .skipped("\($0.name) 的当前 App 来源只读，已跳过。")) })
+        }
+        guard group.allSatisfy({ $0.file == file }) else { throw EnvironmentServiceError.sourceNotFound }
+        let requested = Set(group.map(\.name)), worker = service.worker()
+        let copies = names.filter { requested.contains($0.key) }
+        let skipped = try await Task.detached { try worker().duplicateDeclarations(copies, in: file) }.value
+        return Dictionary(uniqueKeysWithValues: group.compactMap { item in skipped[item.name].map { (item, .skipped($0)) } })
+    }
+
+    func export(_ variables: [EnvironmentVariable], shell: Bool) -> String {
+        variables.map { variable in
+            (shell ? "export " : "") + variable.name + "=" + ShellEnvironmentParser.escapeValue(displayedValue(for: variable))
+        }.joined(separator: "\n")
+    }
+
+    func importValues(_ declarations: [(name: String, value: String)], to url: URL) async throws {
+        let worker = service.worker()
+        try await Task.detached { try worker().importDeclarations(declarations, to: url) }.value
+        load()
     }
 
     func copy(_ value: String) {

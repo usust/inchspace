@@ -687,6 +687,26 @@ final class ArchiveAutopilotTests: XCTestCase {
         XCTAssertEqual(order, ["/w/A/Music/1.mp3", "/w/Docs/b.pdf", "/w/x.txt", "/w/A/Music/2.mp3", "/w/A/Music/3.mp3", "/w/Docs/a.pdf"])
     }
 
+    func testRetryReviewsOnlySelectedFileAndHonorsExplicitSkips() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let chosen = try fixture.file("chosen.txt"), kept = try fixture.file("other.txt"), ignored = try fixture.file("ignored.txt")
+        let service = try await fixture.service()
+        try await service.skipFile(ignored)
+        var reviewed: [String] = []
+        let autopilot = fixture.autopilot(service, planner: fixture.planner(review: { request in
+            reviewed.append(request.file.source.path)
+            return ArchiveFileDecision(proposedName: request.file.source.lastPathComponent, folder: request.folder)
+        }))
+        try await autopilot.retryFile(chosen.path)
+        XCTAssertEqual(reviewed, [chosen.path])
+        let state = await service.snapshot()
+        XCTAssertNil(state.files?[kept.path]); XCTAssertEqual(state.files?[ignored.path]?.resolution, .unrecognized)
+        let next = try await service.prepareAIContext()
+        XCTAssertFalse(next.files.contains { $0.source == ignored })
+        XCTAssertTrue(ArchiveFileSystem.exists(ignored))
+    }
+
     private struct Fixture {
         let root: URL
         let workspace: URL

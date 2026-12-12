@@ -16,6 +16,8 @@ struct LaunchpadGroupOverlay: View {
     let onRenameItem: (LaunchItem) -> Void
     let onDismiss: () -> Void
 
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @State private var pendingRemoval: LaunchItem?
     @State private var name: String
     @State private var itemFrames = LaunchpadFrameStore()
     @State private var dragSlots: LaunchpadDragSlotSnapshot?
@@ -51,20 +53,20 @@ struct LaunchpadGroupOverlay: View {
                 VStack(spacing: 16) {
                     HStack(spacing: 12) {
                         AppIconTile(symbol: "folder", size: 40)
-                        VStack(alignment: .leading, spacing: 3) {
+                        VStack(alignment: .leading, spacing: 4) {
                             TextField("分组名称", text: $name)
                                 .font(.title2.weight(.semibold))
                                 .textFieldStyle(.plain)
                                 .onSubmit(saveName)
                                 .help("编辑分组名称")
-                            Text("\(group.itemIDs.count) 个程序")
+                            Text("\(group.itemIDs.count) 个应用")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                         Button("关闭分组", systemImage: "xmark", action: close)
                             .labelStyle(.iconOnly)
                             .buttonStyle(.glass)
-                            .buttonBorderShape(.circle)
+                            .buttonBorderShape(.circle).help("关闭分组")
                     }
 
                     Divider()
@@ -76,12 +78,15 @@ struct LaunchpadGroupOverlay: View {
                     height: max(0, min(outerProxy.size.height - 32, max(outerProxy.size.height * 0.65, 360), 570)),
                     alignment: .top
                 )
-                .appSurface(cornerRadius: 26)
+                .background(reduceTransparency ? AnyShapeStyle(AppTokens.surfaceCard) : AnyShapeStyle(.regularMaterial), in: .rect(cornerRadius: AppTokens.radiusFloating))
                 .shadow(color: .black.opacity(0.14), radius: 28, y: 12)
-                .contentShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: AppTokens.radiusFloating, style: .continuous))
                 .onTapGesture { }
             }
         }
+        .confirmationDialog(pendingRemoval.map { "移除“\($0.name)”？" } ?? "移除入口？", isPresented: Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }), titleVisibility: .visible, presenting: pendingRemoval) { item in
+            Button("移除入口", role: .destructive) { removeGroupItem(item.id) }
+        } message: { _ in Text("将从收藏中移除此入口，应用仍保留在 Mac 上。") }
         .onExitCommand(perform: close)
         .onDisappear {
             if dragCoordinator.state.isDraggingFromGroup {
@@ -107,8 +112,8 @@ struct LaunchpadGroupOverlay: View {
                 } else {
                     ScrollView {
                         LazyVGrid(
-                            columns: Array(repeating: GridItem(.flexible(), spacing: 18), count: columns),
-                            spacing: 22
+                            columns: Array(repeating: GridItem(.flexible(), spacing: 16), count: columns),
+                            spacing: 20
                         ) {
                             ForEach(members) { item in
                                 groupItemCell(item, bounds: CGRect(origin: .zero, size: proxy.size))
@@ -151,14 +156,14 @@ struct LaunchpadGroupOverlay: View {
         let isDragged = dragCoordinator.state.isDraggingFromGroup
             && dragCoordinator.state.draggedEntryID == item.id
 
-        return VStack(spacing: 7) {
+        return VStack(spacing: 8) {
             LaunchpadIconImage(item: item, size: 58)
                 .overlay(alignment: .topTrailing) {
                     if dragCoordinator.state.isEditing && !isDragged {
                         LaunchpadRemoveButton(
-                            accessibilityLabel: "从启动台移除 \(item.name)",
-                            helpText: "从启动台移除快捷入口",
-                            action: { removeGroupItem(item.id) }
+                            accessibilityLabel: "从收藏移除 \(item.name)",
+                            helpText: "从收藏移除应用",
+                            action: { pendingRemoval = item }
                         )
                         .offset(LaunchpadRemoveControlLayout.badgeOffset)
                         .transition(.opacity.combined(with: .scale(scale: 0.8)))
@@ -168,11 +173,6 @@ struct LaunchpadGroupOverlay: View {
                 .animation(
                     reduceMotion ? nil : .easeOut(duration: 0.12),
                     value: dragCoordinator.state.isEditing && !isDragged
-                )
-                .launchpadJiggle(
-                    id: item.id,
-                    isActive: dragCoordinator.state.isEditing && !isDragged,
-                    reduceMotion: reduceMotion
                 )
 
             Text(item.name)
@@ -190,9 +190,11 @@ struct LaunchpadGroupOverlay: View {
             Button("移出分组", systemImage: "arrowshape.turn.up.right") {
                 moveOut(item.id)
             }
+            Button("向前移动") { move(item, by: -1) }
+            Button("向后移动") { move(item, by: 1) }
             Divider()
-            Button("从启动台移除", systemImage: "trash", role: .destructive) {
-                removeGroupItem(item.id)
+            Button("从收藏移除", systemImage: "trash", role: .destructive) {
+                pendingRemoval = item
             }
         }
         .onGeometryChange(for: CGRect.self) { proxy in
@@ -207,9 +209,13 @@ struct LaunchpadGroupOverlay: View {
                 }
                 .onEnded { _ in handlePointerEnded(item) }
         )
+        .allowsWindowActivationEvents(!dragCoordinator.state.isEditing)
         .focusable()
         .accessibilityElement(children: dragCoordinator.state.isEditing ? .contain : .combine)
         .accessibilityLabel(item.name)
+        .onDeleteCommand { pendingRemoval = item }
+        .accessibilityAction(named: Text("向前移动")) { move(item, by: -1) }
+        .accessibilityAction(named: Text("向后移动")) { move(item, by: 1) }
         .accessibilityAction { onOpenItem(item) }
         .onKeyPress(.return) {
             guard !dragCoordinator.state.isEditing else { return .ignored }
@@ -315,6 +321,13 @@ struct LaunchpadGroupOverlay: View {
         if repository.group(withID: group.id) == nil { onDismiss() }
     }
 
+    private func move(_ item: LaunchItem, by delta: Int) {
+        guard let index = group.itemIDs.firstIndex(of: item.id) else { return }
+        repository.beginInteractiveMutation()
+        repository.reorderItem(in: group.id, itemID: item.id, to: index + delta)
+        repository.commitInteractiveMutation(category: group.category, capacity: pageCapacity)
+    }
+
     private func moveOut(_ itemID: UUID) {
         let page = repository.selectedPage(for: group.category, capacity: pageCapacity)
         let insertionIndex = min(
@@ -370,7 +383,7 @@ private struct LaunchpadPositionedGroupPreview: View {
 
     var body: some View {
         if let location = dragPosition.location {
-            VStack(spacing: 6) {
+            VStack(spacing: 8) {
                 LaunchpadIconImage(item: item, size: 62)
                 Text(item.name).font(.caption).lineLimit(1)
             }

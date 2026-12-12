@@ -72,7 +72,7 @@ final class TerminalAISettings: ObservableObject {
         let storedPermission = TerminalAICommandPermission(rawValue: defaults.string(forKey: Key.permission) ?? "") ?? .askEveryTime
         permission = storedPermission == .autoApproveSession ? .askEveryTime : storedPermission
         let width = defaults.double(forKey: Key.width)
-        sidebarWidth = width == 0 ? 380 : min(max(width, 320), 520)
+        sidebarWidth = width == 0 ? 360 : min(max(width, 320), 520)
         isLoading = false
         refreshKeyStatus()
         save()

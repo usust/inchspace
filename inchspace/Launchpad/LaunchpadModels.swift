@@ -2,7 +2,7 @@
 //  LaunchpadModels.swift
 //  inchspace
 //
-//  工作台的可持久化领域模型。所有页面、排序和分组信息都以这里的数据为准。
+//  启动台的可持久化领域模型。所有页面、排序和分组信息都以这里的数据为准。
 //
 
 import CoreGraphics
@@ -17,15 +17,17 @@ enum LaunchItemCategory: String, Codable, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .application: "程序"
+        case .application: "应用"
         case .directory: "目录"
         case .website: "网站"
         }
     }
 
+    var sectionTitle: String { self == .application ? "应用收藏" : title }
+
     var addTitle: String {
         switch self {
-        case .application: "添加程序"
+        case .application: "添加应用"
         case .directory: "添加目录"
         case .website: "添加网站"
         }
@@ -33,8 +35,8 @@ enum LaunchItemCategory: String, Codable, CaseIterable, Identifiable {
 
     var emptyDescription: String {
         switch self {
-        case .application: "从“应用程序”文件夹选择常用程序"
-        case .directory: "添加常用目录，以便快速在 Finder 中打开"
+        case .application: "选择常用应用添加到启动台，支持一次选择多个。"
+        case .directory: "添加常用目录，以便快速在访达中打开"
         case .website: "保存经常访问的网站快捷方式"
         }
     }
@@ -46,7 +48,7 @@ enum LaunchTarget: Codable, Hashable {
     case website(url: String)
 
     /// 用于阻止重复快捷方式；文件路径采用标准化形式，网址忽略末尾斜杠。
-    var deduplicationKey: String {
+    nonisolated var deduplicationKey: String {
         switch self {
         case let .application(bundleIdentifier, path):
             if !bundleIdentifier.isEmpty {
@@ -60,7 +62,7 @@ enum LaunchTarget: Codable, Hashable {
         }
     }
 
-    private static func standardizedPath(_ path: String) -> String {
+    nonisolated private static func standardizedPath(_ path: String) -> String {
         URL(fileURLWithPath: path).standardizedFileURL.path
     }
 }
@@ -75,7 +77,7 @@ struct LaunchItem: Identifiable, Codable, Hashable {
     var orderIndex: Int
     var groupID: UUID?
     var isAvailable: Bool
-    /// 程序和目录由打开面板选择后保存的安全作用域书签。
+    /// 由用户收藏的应用和目录的安全作用域书签。
     var bookmarkData: Data?
 
     init(

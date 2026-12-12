@@ -240,6 +240,102 @@ final class EnvironmentVariableServiceTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: url), original)
     }
 
+    func testGroupedChangesPreserveOtherFilesAndSharedStandaloneExports() throws {
+        let selected = home.appending(path: ".zprofile"), other = home.appending(path: ".zshrc")
+        try "A=1\nB=2\nKEEP=3\nexport A B KEEP\n".write(to: selected, atomically: true, encoding: .utf8)
+        try "export A=other\n".write(to: other, atomically: true, encoding: .utf8)
+        let service = makeService()
+        try service.change(.disable, names: ["A", "B"], in: selected)
+        var content = try String(contentsOf: selected, encoding: .utf8)
+        XCTAssertTrue(content.contains("export KEEP")); XCTAssertEqual(content.components(separatedBy: ShellEnvironmentParser.disabledPrefix).count, 3)
+        try service.change(.enable, names: ["A", "B"], in: selected)
+        XCTAssertEqual(Set(ShellEnvironmentParser.parse(try String(contentsOf: selected, encoding: .utf8)).definitions.filter(\.isEnabled).map(\.name)), ["A","B","KEEP"])
+        try service.change(.delete, names: ["A", "B"], in: selected)
+        content = try String(contentsOf: selected, encoding: .utf8)
+        XCTAssertEqual(Set(ShellEnvironmentParser.parse(content).definitions.map(\.name)), ["KEEP"])
+        XCTAssertEqual(try String(contentsOf: other, encoding: .utf8), "export A=other\n")
+    }
+
+    func testDotEnvImportIsLiteralAndAtomicOnDisabledConflict() throws {
+        let source = "# imported\nexport MODE='dev # 1' # comment\nCHECK=\"$HOME\"\nNAME='O'\\''Brien'\n"
+        let declarations = try ShellEnvironmentParser.declarations(source)
+        XCTAssertEqual(declarations.map(\.value), ["dev # 1", "$HOME", "O'Brien"])
+        let url = home.appending(path: ".zprofile"), service = makeService()
+        try service.importDeclarations(declarations, to: url)
+        XCTAssertEqual(service.getEnvironmentVariable("CHECK")?.effectiveValue, "$HOME")
+        try service.disableEnvironmentVariable(name: "MODE", in: url)
+        let original = try Data(contentsOf: url)
+        XCTAssertThrowsError(try service.importDeclarations([("NEW", "one"), ("MODE", "two")], to: url))
+        XCTAssertEqual(try Data(contentsOf: url), original)
+        XCTAssertThrowsError(try ShellEnvironmentParser.declarations("A='unterminated"))
+        XCTAssertThrowsError(try ShellEnvironmentParser.declarations("KEY=one\nKEY=two"))
+        XCTAssertThrowsError(try service.change(.delete, names: ["MODE"], in: root.appending(path: ".profile")))
+    }
+
+    func testDuplicateDeclarationsPreservesValuesAndDisabledStateInSelectedSource() throws {
+        let source = home.appending(path: ".zshrc")
+        let other = home.appending(path: ".zprofile")
+        let inherited = "export PREFIX='project root'\n"
+        try inherited.write(to: other, atomically: true, encoding: .utf8)
+        let original = "export ACTIVE=\"$PREFIX/tool\"\n# [inchspace disabled] export PAUSED='$HOME literal'\n"
+        try original.write(to: source, atomically: true, encoding: .utf8)
+        let service = makeService()
+        _ = service.listEnvironmentVariables()
+        let copies = service.copyNames(for: ["ACTIVE", "PAUSED"])
+        XCTAssertEqual(copies, ["ACTIVE": "ACTIVE_COPY", "PAUSED": "PAUSED_COPY"])
+
+        XCTAssertTrue(try service.duplicateDeclarations(copies, in: source).isEmpty)
+
+        let updated = try String(contentsOf: source, encoding: .utf8)
+        XCTAssertTrue(updated.contains(original))
+        let definitions = ShellEnvironmentParser.parse(updated, inheritedEnvironment: ["PREFIX": "changed"]).definitions
+        let active = try XCTUnwrap(definitions.first { $0.name == "ACTIVE_COPY" })
+        XCTAssertEqual(active.value, "project root/tool")
+        XCTAssertTrue(active.isEnabled)
+        let paused = try XCTUnwrap(definitions.first { $0.name == "PAUSED_COPY" })
+        XCTAssertEqual(paused.value, "$HOME literal")
+        XCTAssertFalse(paused.isEnabled)
+        XCTAssertEqual(try String(contentsOf: other, encoding: .utf8), inherited)
+    }
+
+    func testCopyNamesAvoidsShellAndProcessBindingsAndRechecksDestinationBeforeWriting() throws {
+        let source = home.appending(path: ".zprofile")
+        let other = home.appending(path: ".bashrc")
+        let declarations = "export MODE='source'\nMODE_COPY='shell local'\nexport KEEP='unchanged'\n"
+        try declarations.write(to: source, atomically: true, encoding: .utf8)
+        try "export MODE_COPY_2='other profile'\n".write(to: other, atomically: true, encoding: .utf8)
+        let service = makeService(processEnvironment: ["MODE_COPY_3": "process"])
+        _ = service.listEnvironmentVariables()
+        let copies = service.copyNames(for: ["MODE", "KEEP"])
+        XCTAssertEqual(copies, ["MODE": "MODE_COPY_4", "KEEP": "KEEP_COPY"])
+
+        let intervening = declarations + "MODE_COPY_4='created after scan'\n"
+        try intervening.write(to: source, atomically: true, encoding: .utf8)
+        let skipped = try service.duplicateDeclarations(copies, in: source)
+
+        XCTAssertEqual(Set(skipped.keys), ["MODE"])
+        XCTAssertFalse(try XCTUnwrap(skipped["MODE"]).isEmpty)
+        let updated = try String(contentsOf: source, encoding: .utf8)
+        XCTAssertTrue(updated.contains(intervening))
+        let parsed = ShellEnvironmentParser.parse(updated, inheritedEnvironment: [:])
+        XCTAssertFalse(parsed.definitions.contains { $0.name == "MODE_COPY_4" })
+        XCTAssertEqual(parsed.definitions.filter { $0.name == "KEEP_COPY" }.map(\.value), ["unchanged"])
+    }
+
+    func testDuplicateDeclarationsRejectsOutsideDestinationAndEscapingSymlink() throws {
+        let outside = root.appending(path: ".zprofile")
+        let content = Data("export SAFE='preserve'\n".utf8)
+        try content.write(to: outside)
+        let link = home.appending(path: ".zprofile")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outside)
+        let service = makeService()
+
+        for destination in [outside, link] {
+            XCTAssertThrowsError(try service.duplicateDeclarations(["SAFE": "SAFE_COPY"], in: destination))
+            XCTAssertEqual(try Data(contentsOf: outside), content)
+        }
+    }
+
     private func makeService(processEnvironment: [String: String] = [:]) -> EnvironmentVariableService {
         EnvironmentVariableService(
             homeDirectory: home,

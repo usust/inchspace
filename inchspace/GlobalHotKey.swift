@@ -20,6 +20,13 @@ struct AppGlobalShortcut: Codable, Equatable {
         keyLabel: "Space"
     )
 
+    var reservedAction: String? {
+        if keyCode == UInt32(kVK_ANSI_L), modifiers == UInt32(cmdKey | shiftKey) { return "应用内打开启动台" }
+        let translation = [(ScreenTranslationController.captureShortcut, "截图翻译"),
+                           (ScreenTranslationController.selectionShortcut, "划词翻译")]
+        return translation.first { $0.0.keyCode == keyCode && $0.0.modifiers == modifiers }?.1
+    }
+
     var displayName: String {
         var symbols = ""
         if modifiers & UInt32(controlKey) != 0 { symbols += "⌃" }
@@ -86,14 +93,16 @@ struct AppGlobalShortcut: Codable, Equatable {
 /// 对 Carbon 热键注册做一个很薄的封装，并在新组合注册失败时恢复旧组合。
 final class GlobalHotKeyManager {
     private static let signature: OSType = 0x494E4348 // "INCH"
-    private static let identifier: UInt32 = 1
+    private let identifier: UInt32
 
     private var eventHandler: EventHandlerRef?
     private var hotKey: EventHotKeyRef?
     private(set) var registeredShortcut: AppGlobalShortcut?
     var action: (() -> Void)?
 
-    init() {}
+    init(identifier: UInt32 = 1) {
+        self.identifier = identifier
+    }
 
     private func installEventHandlerIfNeeded() -> Bool {
         if eventHandler != nil { return true }
@@ -104,7 +113,7 @@ final class GlobalHotKeyManager {
         let status = InstallEventHandler(
             GetApplicationEventTarget(),
             { _, event, userData in
-                guard let event, let userData else { return noErr }
+                guard let event, let userData else { return OSStatus(eventNotHandledErr) }
                 var hotKeyID = EventHotKeyID()
                 let status = GetEventParameter(
                     event,
@@ -115,13 +124,12 @@ final class GlobalHotKeyManager {
                     nil,
                     &hotKeyID
                 )
-                guard status == noErr,
-                      hotKeyID.signature == GlobalHotKeyManager.signature,
-                      hotKeyID.id == GlobalHotKeyManager.identifier else { return status }
-
                 let manager = Unmanaged<GlobalHotKeyManager>
                     .fromOpaque(userData)
                     .takeUnretainedValue()
+                guard status == noErr,
+                      hotKeyID.signature == GlobalHotKeyManager.signature,
+                      hotKeyID.id == manager.identifier else { return OSStatus(eventNotHandledErr) }
                 DispatchQueue.main.async { manager.action?() }
                 return noErr
             },
@@ -162,7 +170,7 @@ final class GlobalHotKeyManager {
         var reference: EventHotKeyRef?
         let hotKeyID = EventHotKeyID(
             signature: Self.signature,
-            id: Self.identifier
+            id: identifier
         )
         let status = RegisterEventHotKey(
             shortcut.keyCode,

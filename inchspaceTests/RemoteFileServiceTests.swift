@@ -3,6 +3,62 @@ import Testing
 @testable import inchspace
 
 struct RemoteFileServiceTests {
+    @Test func undoTrashUsesReturnedLocationAndNeverOverwrites() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? manager.removeItem(at: root) }
+        let trash = root.appendingPathComponent("trash")
+        try manager.createDirectory(at: trash, withIntermediateDirectories: true)
+        let original = root.appendingPathComponent("report.txt")
+        let moved = trash.appendingPathComponent("report 2.txt")
+        try Data("original".utf8).write(to: original)
+        let files = LocalFileService()
+        let receipt = try files.moveToTrash(files.item(at: original)) { url in
+            try manager.moveItem(at: url, to: moved)
+            return moved
+        }
+        #expect(receipt.trashed == moved)
+        try Data("replacement".utf8).write(to: original)
+        #expect(throws: (any Error).self) { try files.restore(receipt) }
+        #expect(try String(contentsOf: original, encoding: .utf8) == "replacement")
+        try manager.removeItem(at: original)
+        let elsewhere = root.appendingPathComponent("elsewhere")
+        try manager.moveItem(at: moved, to: elsewhere)
+        try Data("different".utf8).write(to: moved)
+        #expect(throws: (any Error).self) { try files.restore(receipt) }
+        #expect(!manager.fileExists(atPath: original.path))
+        try manager.removeItem(at: moved)
+        try manager.moveItem(at: elsewhere, to: moved)
+        try files.restore(receipt)
+        #expect(try String(contentsOf: original, encoding: .utf8) == "original")
+        #expect(!manager.fileExists(atPath: moved.path))
+    }
+
+    @Test func fileSymbolsFollowKindBeforeExtension() {
+        let examples = ["image.JPG": "photo", "clip.mp4": "film", "sound.mp3": "music.note", "notes.txt": "doc.text", "source.swift": "chevron.left.forwardslash.chevron.right", "data.csv": "tablecells", "disk.dmg": "externaldrive", "archive.tar.gz": "doc.zipper", "slides.key": "rectangle.on.rectangle", "invoice.pdf": "doc.richtext", "x.unregisteredfixture": "doc"]
+        for (name, symbol) in examples { #expect(FileItem(name: name, path: name, kind: .file).symbol == symbol) }
+        #expect(FileItem(name: "folder.png", path: "/folder.png", kind: .directory).symbol == "folder.fill")
+        #expect(FileItem(name: "link.pdf", path: "/link.pdf", kind: .symbolicLink).symbol == "link")
+    }
+
+    @Test func acceptsOnlyASinglePublicKeyAndPreservesItsBytes() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let key = directory.appending(path: "test key")
+        let generated = try await OpenSSHProcess.run(executable: "/usr/bin/ssh-keygen", arguments: ["-q", "-t", "ed25519", "-N", "", "-C", "测试 key", "-f", key.path])
+        try #require(generated.status == 0)
+        let publicKey = key.appendingPathExtension("pub")
+        let original = try Data(contentsOf: publicKey)
+        let service = LocalFileService()
+        #expect(try await service.readSSHPublicKey(at: publicKey) == original)
+        let invalidFiles = [try Data(contentsOf: key), original + original, Data("ssh-ed25519 AAAA\n".utf8)]
+        for contents in invalidFiles {
+            try contents.write(to: publicKey)
+            await #expect(throws: RemoteFileError.self) { try await service.readSSHPublicKey(at: publicKey) }
+        }
+    }
+
     @Test func readsDroppedFilesOutsideCurrentDirectory() throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

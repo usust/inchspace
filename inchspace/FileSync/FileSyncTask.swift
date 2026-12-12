@@ -33,6 +33,20 @@ struct FileSyncTask: Identifiable, Codable {
         set { realtime = newValue == .realtime ? (realtime ?? FileSyncRealtimeConfiguration()) : nil }
     }
 
+    var lastFailure: String? { log.hasPrefix("同步失败：") ? String(log.dropFirst("同步失败：".count)) : nil }
+
+    var duplicateDraft: FileSyncTask {
+        var draft = self
+        draft.id = UUID()
+        draft.name += " 副本"
+        draft.localPath = ""
+        draft.localBookmark = nil
+        draft.lastAttempt = nil
+        draft.lastSuccess = nil
+        draft.log = "尚未同步"
+        return draft
+    }
+
     var validationError: String? {
         if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "请输入任务名称。" }
         if !remotePath.hasPrefix("/") || remotePath.contains(where: { $0.isNewline || $0 == "\0" }) {
@@ -69,4 +83,9 @@ struct FileSyncTask: Identifiable, Codable {
 
 extension Notification.Name {
     static let inchspaceCreateFileSync = Notification.Name("inchspace.createFileSync")
+}
+
+struct FileSyncDraftRequest {
+    let serverID: UUID
+    let remotePath: String
 }

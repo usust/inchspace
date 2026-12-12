@@ -50,6 +50,34 @@ final class AppLanguageFilterTests: XCTestCase {
         XCTAssertEqual(AppLanguageFilter.user.title, "USER")
     }
 
+    func testBatchSetsOnlyDeclaredLanguagesAndRestoresFollowingSystem() async throws {
+        let domain = "org.inchspace.fixture.\(UUID().uuidString.lowercased())"
+        func fixture(_ name: String, _ languages: [String]) -> LanguageApplication {
+            LanguageApplication(url: FileManager.default.temporaryDirectory.appending(path: "\(name).app"), name: name,
+                                bundleIdentifier: "\(domain).\(name)", languages: languages)
+        }
+        let supported = fixture("Editor", ["en", "fr"]), unsupported = fixture("Notes", ["en"])
+        let service = AppLanguageService()
+        defer { try? service.setLanguage(nil, for: supported); try? service.setLanguage(nil, for: unsupported) }
+        let model = AppLanguageViewModel()
+        model.applications = [supported, unsupported]
+        model.selections = Set(model.applications.map(\.id))
+        let first = expectation(description: "设置完成")
+        model.apply("fr", to: model.applications) { first.fulfill() }
+        await fulfillment(of: [first], timeout: 10)
+        XCTAssertEqual(try service.overrideLanguages(for: domain + ".Editor"), ["fr"])
+        XCTAssertNil(try service.overrideLanguages(for: domain + ".Notes"))
+        XCTAssertEqual(model.selections, [unsupported.id])
+        XCTAssertEqual(model.batch.details, ["Notes · 未声明该语言"])
+        XCTAssertFalse(model.batch.canRetry)
+
+        let second = expectation(description: "恢复完成")
+        model.apply(nil, to: model.applications) { second.fulfill() }
+        await fulfillment(of: [second], timeout: 10)
+        XCTAssertNil(try service.overrideLanguages(for: domain + ".Editor"))
+        XCTAssertTrue(model.selections.isEmpty)
+    }
+
     func testLanguageActionsDoNotRunDuringScan() async {
         let model = AppLanguageViewModel()
         let app = application("/System/Library/ExampleBackground.app")
@@ -82,16 +110,18 @@ final class AppLanguageFilterTests: XCTestCase {
         XCTAssertEqual(model.filteredApplications.count, 2)
         model.filter = .user
         XCTAssertEqual(model.filteredApplications.map(\.id), [other.id])
-        XCTAssertEqual(model.selection, other.id)
+        XCTAssertNil(model.selection)
         model.search = "missing"
         XCTAssertTrue(model.filteredApplications.isEmpty)
         XCTAssertNil(model.selection)
         model.search = ""
-        XCTAssertEqual(model.selection, other.id)
+        XCTAssertNil(model.selection)
+        model.selection = other.id
         model.filter = .all
         XCTAssertEqual(model.selection, other.id)
         model.filter = .apple
-        XCTAssertEqual(model.selection, notes.id)
+        XCTAssertNil(model.selection)
+        model.selection = notes.id
         model.applications = [other]
         model.reconcileSelection()
         XCTAssertNil(model.selection)

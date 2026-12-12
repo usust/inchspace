@@ -7,13 +7,15 @@ enum RunnerTaskState: String, Codable, Sendable {
     case paused
     case failed
 
+    var isActive: Bool { self == .running || self == .paused || self == .starting }
+
     var title: String {
         switch self {
         case .stopped: "已停止"
         case .starting: "正在启动"
         case .running: "运行中"
         case .paused: "已暂停"
-        case .failed: "异常"
+        case .failed: "失败"
         }
     }
 }
@@ -48,6 +50,31 @@ struct RunnerEnvironmentVariable: Codable, Identifiable, Hashable, Sendable {
     var value = ""
 }
 
+struct RunnerTaskGroup: Codable, Identifiable, Hashable, Sendable {
+    static let ungroupedName = "未分组"
+
+    var id = UUID()
+    var name: String
+}
+
+struct RunnerGroupDraft: Identifiable {
+    let id = UUID()
+    var groupID: UUID?
+    var name = ""
+    var taskIDs: Set<UUID> = []
+
+    init(name: String = "", taskIDs: Set<UUID> = []) {
+        self.name = name
+        self.taskIDs = taskIDs
+    }
+
+    init(group: RunnerTaskGroup, tasks: [RunnerTask]) {
+        groupID = group.id
+        name = group.name
+        taskIDs = Set(tasks.filter { $0.groupID == group.id }.map(\.id))
+    }
+}
+
 struct RunnerTask: Codable, Identifiable, Hashable, Sendable {
     var id = UUID()
     var name: String
@@ -57,8 +84,17 @@ struct RunnerTask: Codable, Identifiable, Hashable, Sendable {
     var launchMode: RunnerLaunchMode
     var environment: [RunnerEnvironmentVariable]
     var port: Int? = nil
+    var webURL: URL? = nil
+    var groupID: UUID?
     var isFavorite = false
     var createdAt = Date()
+}
+
+struct RunnerTaskSection: Identifiable {
+    let group: RunnerTaskGroup?
+    let tasks: [RunnerTask]
+    var id: UUID? { group?.id }
+    var title: String { group?.name ?? RunnerTaskGroup.ungroupedName }
 }
 
 struct RunnerTaskSnapshot: Identifiable, Sendable {
@@ -70,6 +106,16 @@ struct RunnerTaskSnapshot: Identifiable, Sendable {
     var startedAt: Date?
     var lastExitCode: Int32?
     var logs: [RunnerLogEntry] = []
+    var detectedWebURL: URL?
+
+    func webURL(for task: RunnerTask) -> URL? {
+        guard state == .running else { return nil }
+        if let url = task.webURL { return RunnerWebAddress.httpURL(url.absoluteString) }
+        if let port = task.port, (1...65535).contains(port) {
+            return URL(string: "http://localhost:\(port)")
+        }
+        return detectedWebURL
+    }
 
     var uptime: TimeInterval {
         startedAt.map { Date().timeIntervalSince($0) } ?? 0
@@ -107,7 +153,7 @@ enum RunnerServiceState: String, Codable, Sendable {
         switch self {
         case .running: "运行中"
         case .stopped: "已停止"
-        case .failed: "异常"
+        case .failed: "失败"
         case .unknown: "未知"
         }
     }
@@ -244,27 +290,31 @@ struct RunnerDiscovery: Identifiable, Hashable, Sendable {
 struct RunnerLibrary: Codable, Sendable {
     var version = 1
     var tasks: [RunnerTask] = []
+    var taskGroups: [RunnerTaskGroup] = []
     var servers: [RunnerServer] = []
     var managedServices: [RunnerManagedService] = []
 
     init(
         version: Int = 1,
         tasks: [RunnerTask] = [],
+        taskGroups: [RunnerTaskGroup] = [],
         servers: [RunnerServer] = [],
         managedServices: [RunnerManagedService] = []
     ) {
         self.version = version
         self.tasks = tasks
+        self.taskGroups = taskGroups
         self.servers = servers
         self.managedServices = managedServices
     }
 
-    private enum CodingKeys: String, CodingKey { case version, tasks, servers, managedServices }
+    private enum CodingKeys: String, CodingKey { case version, tasks, taskGroups, servers, managedServices }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         version = try container.decodeIfPresent(Int.self, forKey: .version) ?? 1
         tasks = try container.decodeIfPresent([RunnerTask].self, forKey: .tasks) ?? []
+        taskGroups = try container.decodeIfPresent([RunnerTaskGroup].self, forKey: .taskGroups) ?? []
         servers = try container.decodeIfPresent([RunnerServer].self, forKey: .servers) ?? []
         managedServices = try container.decodeIfPresent([RunnerManagedService].self, forKey: .managedServices) ?? []
     }
@@ -272,6 +322,7 @@ struct RunnerLibrary: Codable, Sendable {
 
 enum RunnerError: LocalizedError {
     case invalidTask
+    case invalidGroup(String)
     case processFailed(String)
     case accessExpired
     case serverConfiguration
@@ -279,6 +330,7 @@ enum RunnerError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalidTask: "请填写任务名称、运行内容和工作目录。"
+        case let .invalidGroup(message): message
         case let .processFailed(message): message.isEmpty ? "操作没有成功完成。" : message
         case .accessExpired: "文件访问授权已失效，请重新选择位置。"
         case .serverConfiguration: "请填写服务器名称、地址、用户名和认证信息。"

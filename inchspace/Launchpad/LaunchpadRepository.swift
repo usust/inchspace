@@ -2,7 +2,7 @@
 //  LaunchpadRepository.swift
 //  inchspace
 //
-//  工作台唯一数据源：校验、修改、事务快照与合并持久化都集中在此处。
+//  启动台收藏库的校验、修改、事务快照与合并持久化。
 //
 
 import Combine
@@ -17,7 +17,7 @@ final class LaunchpadRepository: ObservableObject {
 
         var errorDescription: String? {
             switch self {
-            case .duplicateItem: "这个快捷方式已经在工作台中。"
+            case .duplicateItem: "这个快捷方式已经收藏。"
             case .itemNotFound: "快捷方式已不存在。"
             case .invalidGroupOperation: "当前项目无法完成分组操作。"
             }
@@ -50,7 +50,7 @@ final class LaunchpadRepository: ObservableObject {
         } catch {
             library = LaunchpadLibrary()
             hasReadableLocalData = false
-            persistenceError = "布局读取失败，已显示空白启动台：\(error.localizedDescription)"
+            persistenceError = "无法读取启动台收藏：\(error.localizedDescription)"
         }
     }
 
@@ -559,11 +559,7 @@ final class LaunchpadRepository: ObservableObject {
     }
 
     private func defaultGroupName(for category: LaunchItemCategory) -> String {
-        switch category {
-        case .application: "程序组"
-        case .directory: "目录组"
-        case .website: "网站组"
-        }
+        "\(category.title)组"
     }
 
     private static func entrySort(_ lhs: LaunchEntry, _ rhs: LaunchEntry) -> Bool {

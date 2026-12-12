@@ -2,106 +2,76 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct ServerDashboardView: View {
+struct ServerDashboardView: WorkspacePage {
     @ObservedObject var manager: ServerManager
     @ObservedObject var xenStore: XenStore
-    @State private var selectedClusterID: UUID?
+    @State private var openClusterID: UUID?
     @State private var showsXenEditor = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    @State private var scope: ServerScope = .all
-    @State private var selectedServerID: UUID?
-    @State private var serverSearch = ""
+    @SceneStorage("servers.scope") private var scope = "all"
+    @SceneSelection<String>("servers.selected") private var selection
+    @StateObject private var batch = AppBatchOperation<String>()
+    @SceneStorage("servers.search") private var serverSearch = ""
+    @SceneStorage("servers.inspector") private var showsInspector = false
+    @FocusState private var listFocused: Bool
+    @State private var searchRequest = 0
     @State private var editorPresentation: ServerEditorPresentation?
     @State private var showsQuickConnect = false
     @State private var showsSSHImporter = false
     @State private var groupPrompt: DashboardGroupPrompt?
-    @State private var pendingServerDeletion: Server?
+    @State private var deletingServers: [Server] = []
     @State private var pendingGroupDeletion: ServerGroup?
 
-    var body: some View {
+    var pageContent: some View {
         VStack(spacing: 0) {
-            if let cluster = xenStore.clusters.first(where: { $0.id == selectedClusterID }) {
-                XenClusterView(store: xenStore, cluster: cluster) { selectedClusterID = nil }
+            if let cluster = xenStore.clusters.first(where: { $0.id == openClusterID }) {
+                XenClusterView(store: xenStore, cluster: cluster) { openClusterID = nil }
             } else {
-                if selectedServer == nil { toolbar }
-
-                if manager.servers.isEmpty && xenStore.clusters.isEmpty {
-                    emptyState
-                } else if let selectedServer {
-                    ServerDetailPanel(
-                        server: selectedServer,
-                        credential: manager.credential(for: selectedServer),
-                        group: manager.group(for: selectedServer),
-                        tags: manager.tags(for: selectedServer),
-                        status: manager.statuses[selectedServer.id] ?? ServerStatus(),
-                        lastConnectedAt: manager.lastConnection(for: selectedServer),
-                        connect: { manager.connect(to: selectedServer) },
-                        refresh: { Task { await manager.refreshStatus(for: selectedServer) } },
-                        edit: { edit(selectedServer) },
-                        copyConfiguration: { manager.copyConfiguration(for: selectedServer) },
-                        delete: { pendingServerDeletion = selectedServer },
-                        back: { withAnimation(reduceMotion ? nil : AppMotion.transition) { selectedServerID = nil } }
-                    )
-                    .id(selectedServer.id)
-                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .trailing)))
-                } else {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 20) {
-                            if !manager.servers.isEmpty {
-                                ServerGroups(
-                                    groups: manager.groups,
-                                    servers: manager.servers,
-                                    selection: $scope,
-                                    createGroup: { groupPrompt = DashboardGroupPrompt() },
-                                    editGroup: { groupPrompt = DashboardGroupPrompt(group: $0) },
-                                    deleteGroup: { pendingGroupDeletion = $0 },
-                                    moveServer: manager.move
-                                )
-
-                                ServerCardGrid(
-                                    servers: matchingServers,
-                                    search: $serverSearch,
-                                    allGroups: manager.groups,
-                                    statusForServer: { manager.statuses[$0.id] ?? ServerStatus() },
-                                    isFavorite: manager.isFavorite,
-                                    select: { server in
-                                        withAnimation(reduceMotion ? nil : AppMotion.transition) { selectedServerID = server.id }
-                                    },
-                                    connect: manager.connect,
-                                    toggleFavorite: manager.toggleFavorite,
-                                    edit: edit,
-                                    duplicate: manager.duplicate,
-                                    delete: { pendingServerDeletion = $0 },
-                                    move: manager.move
-                                )
-                            }
-                            if !xenStore.clusters.isEmpty {
-                                XenClusterSection(store: xenStore) { cluster in selectedClusterID = cluster.id }
-                            }
-                        }
-                        .padding(AppLayout.pagePadding)
-                        .frame(maxWidth: AppLayout.contentMaxWidth, alignment: .leading)
-                        .frame(maxWidth: .infinity)
+                serverList
+                    .appInspector(isPresented: $showsInspector, storageKey: "servers.inspectorWidth", selectionKey: selection, width: 340) {
+                        inspectorContent
                     }
-                    .scrollContentBackground(.hidden)
-                    .scrollBounceBehavior(.basedOnSize)
-                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .leading)))
+            }
+        }
+        .appWindowToolbar(.servers, subtitle: "\(manager.servers.count) 台服务器 · \(xenStore.clusters.count) 个 Xen 集群") { toolbarActions }
+        .onChange(of: selection) { _, ids in if ids.isEmpty { showsInspector = false } }
+        .appCommands {
+            AppCommand("添加服务器…", key: "n") { editorPresentation = ServerEditorPresentation() }
+            AppCommand("添加 Xen 集群…") { showsXenEditor = true }
+            AppCommand("导入 SSH 配置…") { showsSSHImporter = true }
+            AppCommand("快速连接…") { showsQuickConnect = true }
+            AppCommand("定时检测服务器") { manager.periodicChecksEnabled.toggle() }
+            AppCommand("检测服务器状态", key: "r") { Task { await manager.refreshAllStatus() } }
+            if openClusterID == nil {
+                if !selectedServers.isEmpty && !batch.running {
+                    AppCommand("复制所选 \(selectedServers.count) 台服务器", key: "d") { run(.duplicate, on: selectedServers, title: "复制服务器") }
+                    AppCommand("检测所选 \(selectedServers.count) 台服务器") { run(.check, on: selectedServers, title: "检测状态") }
+                    AppCommand("收藏所选服务器") { run(.favorite(true), on: selectedServers, title: "收藏服务器") }
+                    AppCommand("取消收藏所选服务器") { run(.favorite(false), on: selectedServers, title: "取消收藏") }
+                    AppCommand("移到未分组") { run(.move(nil), on: selectedServers, title: "移动分组") }
+                    for group in manager.groups { AppCommand("移到“\(group.name)”") { run(.move(group.id), on: selectedServers, title: "移动分组") } }
+                    AppCommand("删除所选 \(selectedServers.count) 台服务器…") { deletingServers = selectedServers }
                 }
+                AppCommand("查找服务器", key: "f") { searchRequest += 1 }
+                AppCommand("显示或隐藏服务器检查器", key: "i", modifiers: [.command, .option]) { showsInspector.toggle() }
             }
         }
         .sheet(isPresented: $showsXenEditor) {
             XenClusterEditor(store: xenStore) { cluster in
-                selectedClusterID = cluster.id
+                selection = [cluster.id.uuidString]
+                openClusterID = cluster.id
                 Task { await xenStore.connect(cluster) }
             }
         }
-        .alert("Xen 集群", isPresented: Binding(get: { xenStore.error != nil }, set: { if !$0 { xenStore.error = nil } })) {
+        .alert("Xen 集群", isPresented: Binding(get: { openClusterID == nil && xenStore.error != nil }, set: { if !$0 { xenStore.error = nil } })) {
             Button("好", role: .cancel) { xenStore.error = nil }
         } message: { Text(xenStore.error ?? "") }
         .sheet(item: $editorPresentation) { presentation in
             ServerEditorView(manager: manager, server: presentation.server) { saved in
-                selectedServerID = saved.id
+                openClusterID = nil
+                scope = "all"
+                serverSearch = ""
+                selection = [saved.id.uuidString]
+                showsInspector = true
             }
         }
         .sheet(isPresented: $showsQuickConnect) { DashboardQuickConnectView(manager: manager) }
@@ -110,7 +80,7 @@ struct ServerDashboardView: View {
                 if let group = prompt.group {
                     manager.renameGroup(group, to: name)
                 } else if let group = manager.createGroup(named: name) {
-                    scope = .group(group.id)
+                    scope = group.id.uuidString
                 }
             }
         }
@@ -124,22 +94,10 @@ struct ServerDashboardView: View {
             defer { if access { url.stopAccessingSecurityScopedResource() } }
             manager.importSSHConfiguration(from: url)
         }
-        .confirmationDialog(
-            pendingServerDeletion.map { "删除“\($0.name)”？" } ?? "删除服务器？",
-            isPresented: Binding(
-                get: { pendingServerDeletion != nil },
-                set: { if !$0 { pendingServerDeletion = nil } }
-            )
-        ) {
-            Button("删除服务器", role: .destructive) {
-                if let server = pendingServerDeletion {
-                    manager.delete(server)
-                    if selectedServerID == server.id { selectedServerID = nil }
-                }
-                pendingServerDeletion = nil
-            }
-        } message: {
-            Text("服务器资产、连接历史与关联密码将从本机移除。")
+        .confirmationDialog("删除 \(deletingServers.count) 台服务器？", isPresented: Binding(get: { !deletingServers.isEmpty }, set: { if !$0 { deletingServers = [] } }), titleVisibility: .visible, presenting: deletingServers) { targets in
+            Button("删除服务器", role: .destructive) { run(.delete, on: targets, title: "删除服务器") }
+        } message: { targets in
+            Text(AppBatchConfirmation.message(names: targets.map(\.name), consequence: "服务器资产、连接历史和关联密码将从本机永久移除。"))
         }
         .confirmationDialog(
             pendingGroupDeletion.map { "删除分组“\($0.name)”？" } ?? "删除分组？",
@@ -151,7 +109,7 @@ struct ServerDashboardView: View {
             Button("删除分组", role: .destructive) {
                 if let group = pendingGroupDeletion {
                     manager.deleteGroup(group)
-                    if scope == .group(group.id) { scope = .all }
+                    if scope == group.id.uuidString { scope = "all" }
                 }
                 pendingGroupDeletion = nil
             }
@@ -164,101 +122,247 @@ struct ServerDashboardView: View {
         .task { await manager.bootstrap() }
     }
 
-    private var toolbar: some View {
-        HStack(spacing: AppLayout.featureHeaderSpacing) {
-            AppFeatureTitle("服务器", subtitle: "\(manager.servers.count) 台主机 · \(xenStore.clusters.count) 个 Xen 集群")
-
-            Spacer(minLength: 16)
-
-            Button("快速连接", systemImage: "bolt.fill") { showsQuickConnect = true }
-                .buttonStyle(.glass)
-                .buttonBorderShape(.capsule)
-
-            Menu {
-                Button("添加服务器…", systemImage: "server.rack") { editorPresentation = ServerEditorPresentation() }
-                Button("添加 Xen 集群…", systemImage: "square.stack.3d.up") { showsXenEditor = true }
+    private var serverList: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: AppTokens.rowGap) {
+                LocalToolSearchField(prompt: "搜索服务器或集群", text: $serverSearch, focusRequest: searchRequest)
+                Picker("分组", selection: $scope) {
+                    Text("全部连接").tag("all")
+                    Text("收藏").tag("favorites")
+                    ForEach(manager.groups.sorted { $0.order < $1.order }) { group in Text(group.name).tag(group.id.uuidString) }
+                }.labelsHidden().fixedSize()
+                Menu("管理分组", systemImage: "folder.badge.plus") {
+                    Button("新建分组…") { groupPrompt = DashboardGroupPrompt() }
+                    ForEach(manager.groups) { group in
+                        Menu(group.name) {
+                            Button("重命名…") { groupPrompt = DashboardGroupPrompt(group: group) }
+                            Button("删除分组…", role: .destructive) { pendingGroupDeletion = group }
+                        }
+                    }
+                }.labelStyle(.iconOnly).fixedSize().help("管理分组")
+                Spacer(minLength: 0)
+            }.padding(.vertical, AppTokens.rowGap)
+            List(selection: $selection) {
+                if !matchingServers.isEmpty {
+                    Section {
+                        ForEach(matchingServers) { server in serverRow(server).tag(server.id.uuidString) }
+                    } header: {
+                        Text("SSH 服务器").font(AppTokens.sectionTitle)
+                    }
+                }
+                if !matchingClusters.isEmpty {
+                    Section {
+                        ForEach(matchingClusters) { cluster in
+                            HStack(spacing: AppTokens.rowGap) {
+                                AppIconTile(symbol: "square.stack.3d.up", size: 32).frame(width: 54)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(cluster.name).font(.system(size: 15, weight: .medium)).lineLimit(1).help(cluster.name)
+                                    Text(cluster.address).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(cluster.address)
+                                }
+                                Spacer()
+                                let state = xenStore.state(cluster.id)
+                                if state.connecting { AppStatusBadge("正在连接", severity: .inProgress) }
+                                else if state.connected { AppStatusBadge("已连接", severity: .success) }
+                                else if state.connectionError != nil { AppStatusBadge("连接失败", severity: .error) }
+                                else { AppStatusBadge("未连接", severity: .neutral, symbol: "wifi.slash") }
+                            }.frame(minHeight: 52).tag(cluster.id.uuidString)
+                        }
+                    } header: {
+                        Text("Xen 集群").font(AppTokens.sectionTitle)
+                    }
+                }
+            }
+            .listStyle(.inset)
+            .scrollContentBackground(.hidden)
+            .focused($listFocused)
+            .overlay {
+                if matchingServers.isEmpty && matchingClusters.isEmpty {
+                    if manager.servers.isEmpty && xenStore.clusters.isEmpty {
+                        AppEmptyState("还没有服务器", symbol: "server.rack", description: "添加服务器或导入 SSH 配置，随后可检查状态、连接终端和同步文件。", actionTitle: "添加服务器") { editorPresentation = ServerEditorPresentation() }
+                    } else {
+                        AppEmptyState("没有匹配的连接", symbol: "magnifyingglass", description: "调整搜索条件或选择其他分组。", actionTitle: "显示全部") { serverSearch = ""; scope = "all" }
+                    }
+                }
+            }
+            .contextMenu(forSelectionType: String.self) { ids in
+                let targets = matchingServers.filter { ids.contains($0.id.uuidString) }
+                if ids.count == 1, let server = targets.first { actions(for: server) }
+                else if !targets.isEmpty { batchActions(targets) }
+                if ids.isEmpty { Button("添加服务器…") { editorPresentation = ServerEditorPresentation() } }
                 Divider()
-                Button("导入 SSH 配置…", systemImage: "square.and.arrow.down") { showsSSHImporter = true }
-            } label: {
-                Label("添加", systemImage: "plus")
+                Button("全选可见连接") { selection = Set(visibleIDs) }
+                Button("清除选择") { selection.removeAll() }.disabled(selection.isEmpty)
+            } primaryAction: { ids in open(ids) }
+            .onKeyPress(.return) {
+                guard selection.count == 1 else { return .ignored }
+                open(selection); return .handled
             }
-            .buttonStyle(.glassProminent)
-            .buttonBorderShape(.capsule)
-
-            Menu {
-                Toggle("定时检测（每 5 分钟）", isOn: $manager.periodicChecksEnabled)
-                Button("立即检测全部", systemImage: "arrow.clockwise") {
-                    Task { await manager.refreshAllStatus() }
-                }
-
-            } label: {
-                Image(systemName: "ellipsis.circle").frame(width: 18, height: 18)
-            }
-            .menuStyle(.borderlessButton)
-            .buttonStyle(.glass)
-            .buttonBorderShape(.circle)
-            .help("连接状态检测")
-            .accessibilityLabel("连接状态检测")
-        }
-        .appFeatureHeaderBackground()
-    }
-
-    private var emptyState: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                Text("添加连接").font(.title3.weight(.semibold))
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 12)], spacing: 12) {
-                    connectionEntry("SSH 主机", symbol: "server.rack", detail: "通过地址和凭据添加") {
-                        editorPresentation = ServerEditorPresentation()
-                    }
-                    connectionEntry("Xen 集群", symbol: "square.stack.3d.up", detail: "管理资源池和虚拟机") {
-                        showsXenEditor = true
-                    }
-                    connectionEntry("导入配置", symbol: "square.and.arrow.down", detail: "从 SSH 配置读取主机") {
-                        showsSSHImporter = true
-                    }
+            .appSelection($selection, visible: visibleIDs)
+            .onDeleteCommand { if !batch.running { deletingServers = selectedServers } }
+            .appSurface(cornerRadius: AppTokens.radiusPanel)
+            if !selection.isEmpty {
+                AppBatchBar(count: selection.count, clear: { selection.removeAll() }) {
+                    if !selectedServers.isEmpty {
+                        Button("检测状态") { run(.check, on: selectedServers, title: "检测状态") }.disabled(batch.running)
+                        groupMenu(selectedServers).disabled(batch.running)
+                        Menu("更多") { batchActions(selectedServers) }.disabled(batch.running)
+                    } else { Button("打开集群") { open(selection) }.disabled(selection.count != 1) }
                 }
             }
-            .padding(AppLayout.pagePadding)
-            .frame(maxWidth: AppLayout.contentMaxWidth, alignment: .leading)
-            .frame(maxWidth: .infinity)
+            AppBatchFeedback(operation: batch)
         }
+        .padding(.horizontal, AppTokens.compactMargin).padding(.bottom, AppTokens.cardPadding)
+        .frame(maxWidth: AppTokens.browserWidth).frame(maxWidth: .infinity)
     }
 
-    private func connectionEntry(_ title: String, symbol: String, detail: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    AppIconTile(symbol: symbol, size: 40)
-                    Spacer()
-                    Image(systemName: "arrow.up.right").font(.caption).foregroundStyle(.secondary)
+    private func serverRow(_ server: Server) -> some View {
+        let system = manager.detectedSystems[server.id]
+        return HStack(spacing: AppTokens.rowGap) {
+            OverviewServerIcon(isMac: system == .macOS || server.operatingSystem == .macOS)
+                .overlay(alignment: .bottomTrailing) {
+                    if let system, let asset = system.assetName {
+                        Image(asset).resizable().scaledToFit().frame(width: 16, height: 16)
+                            .padding(2).background(AppTokens.surfaceCard, in: Circle())
+                            .accessibilityLabel(system.title).help(system.title)
+                    }
                 }
-                .padding(.bottom, 8)
-                Text(title).font(.headline)
-                Text(detail).font(.caption).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(server.name).font(.system(size: 15, weight: .medium)).lineLimit(1).truncationMode(.middle).help(server.name)
+                Text(server.endpoint).font(.caption.monospaced()).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle).help(server.endpoint)
             }
-            .padding(16)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .appSurface()
+            Spacer(minLength: 0)
+            if manager.isFavorite(server) { Image(systemName: "star.fill").foregroundStyle(.orange).accessibilityLabel("已收藏") }
+            ServerStatusLabel(status: manager.statuses[server.id] ?? ServerStatus()).fixedSize()
+            Button("连接") { manager.connect(to: server) }
+                .buttonStyle(WorkspaceOutlineButtonStyle()).fixedSize()
+                .accessibilityLabel("连接到\(server.name)").help("在终端中连接到\(server.name)")
+            Menu("服务器操作", systemImage: "ellipsis") { actions(for: server) }
+                .labelStyle(.iconOnly).menuStyle(.borderlessButton).fixedSize().help("\(server.name)的操作")
+        }.frame(minHeight: 52)
+            .alignmentGuide(.listRowSeparatorLeading) { _ in 54 + AppTokens.rowGap }
+    }
+
+    @ViewBuilder private var inspectorContent: some View {
+        if let server = selectedServer {
+            ServerDetailPanel(server: server, credential: manager.credential(for: server), group: manager.group(for: server), tags: manager.tags(for: server),
+                              status: manager.statuses[server.id] ?? ServerStatus(), lastConnectedAt: manager.lastConnection(for: server),
+                              connect: { manager.connect(to: server) }, refresh: { Task { await manager.refreshStatus(for: server) } },
+                              edit: { edit(server) }, copyConfiguration: { manager.copyConfiguration(for: server) }, delete: { deletingServers = [server] })
+        } else if selection.count > 1 {
+            Form { Section("已选 \(selection.count) 个连接") { LabeledContent("SSH 服务器", value: "\(selectedServers.count)"); LabeledContent("Xen 集群", value: "\(selection.count - selectedServers.count)") } }.formStyle(.grouped)
+        } else if let cluster = selectedCluster {
+            Form {
+                Section(cluster.name) {
+                    LabeledContent("地址", value: cluster.address)
+                    LabeledContent("连接状态", value: xenStore.state(cluster.id).connected ? "已连接" : "未连接")
+                    Button("打开集群资源", systemImage: "square.stack.3d.up") { openClusterID = cluster.id }
+                }
+            }.formStyle(.grouped)
+        } else {
+            AppEmptyState("请选择服务器", symbol: "server.rack", description: "选择一个连接以查看状态和详细信息。")
         }
-        .buttonStyle(AppCardButtonStyle())
     }
 
-    private var selectedServer: Server? {
-        manager.servers.first { $0.id == selectedServerID }
+    @ViewBuilder private func actions(for server: Server) -> some View {
+        Button("查看详情", systemImage: "info.circle") { selection = [server.id.uuidString]; showsInspector = true }
+        Button("打开终端", systemImage: "terminal") { manager.connect(to: server) }
+        Button("创建同步任务", systemImage: "arrow.triangle.2.circlepath") {
+            NotificationCenter.default.post(name: .inchspaceCreateFileSync, object: server.id)
+        }
+        Button(manager.isFavorite(server) ? "取消收藏" : "收藏", systemImage: "star") { manager.toggleFavorite(server) }
+        Menu("移动到分组") {
+            Button("未分组") { manager.move(server, to: nil) }
+            ForEach(manager.groups) { group in Button(group.name) { manager.move(server, to: group.id) } }
+        }
+        Divider()
+        Button("编辑…", systemImage: "pencil") { edit(server) }
+        AppCopyButton("复制 SSH 命令") { manager.sshCommand(for: server) }
+        Button("在访达中显示配置文件") { NSWorkspace.shared.activateFileViewerSelecting([manager.configurationFileURL]) }
+        Button("复制 SSH 配置") { manager.copyConfiguration(for: server) }
+        Button("复制服务器") { run(.duplicate, on: [server], title: "复制服务器") }.disabled(batch.running)
+        Button("删除服务器…", role: .destructive) { deletingServers = [server] }
     }
 
+    @ViewBuilder
+    private var toolbarActions: some View {
+        Button("检查器", systemImage: "sidebar.right") { showsInspector.toggle() }.help("显示或隐藏服务器检查器")
+        Button("快速连接", systemImage: "bolt.fill") { showsQuickConnect = true }
+            .labelStyle(.iconOnly).help("快速连接")
+
+        Menu {
+            Toggle("定时检测（每 5 分钟）", isOn: $manager.periodicChecksEnabled)
+            Button("立即检测全部", systemImage: "arrow.clockwise") {
+                Task { await manager.refreshAllStatus() }
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle").frame(width: 18, height: 18)
+        }
+        .menuStyle(.button)
+        .help("连接状态检测")
+        .accessibilityLabel("连接状态检测")
+        Menu {
+            Button("添加服务器…", systemImage: "server.rack") { editorPresentation = ServerEditorPresentation() }
+            Button("添加 Xen 集群…", systemImage: "square.stack.3d.up") { showsXenEditor = true }
+            Divider()
+            Button("导入 SSH 配置…", systemImage: "square.and.arrow.down") { showsSSHImporter = true }
+        } label: {
+            Label("添加", systemImage: "plus")
+        }
+        .appPrimaryToolbarAction()
+        .help("添加服务器、Xen 集群或导入 SSH 配置")
+    }
+
+    private var visibleIDs: [String] { matchingServers.map { $0.id.uuidString } + matchingClusters.map { $0.id.uuidString } }
+    private var selectedServers: [Server] {
+        let ids = selection
+        return matchingServers.filter { ids.contains($0.id.uuidString) }
+    }
+    private var selectedServer: Server? { selection.count == 1 ? selectedServers.first : nil }
+    private var selectedCluster: XenCluster? { selection.count == 1 ? xenStore.clusters.first { selection.contains($0.id.uuidString) } : nil }
+
+    private func open(_ ids: Set<String>) {
+        guard ids.count == 1, let id = ids.first else { return }
+        if let server = manager.servers.first(where: { $0.id.uuidString == id }) { manager.connect(to: server) }
+        else if let cluster = xenStore.clusters.first(where: { $0.id.uuidString == id }) { openClusterID = cluster.id }
+    }
+
+    private func run(_ action: ServerManager.AssetAction, on targets: [Server], title: String) {
+        let byID = Dictionary(uniqueKeysWithValues: targets.map { ($0.id.uuidString, $0) })
+        batch.run(ids: targets.map { $0.id.uuidString }, title: title, operation: { id in
+            guard let server = byID[id] else { return }
+            try await manager.apply(action, to: server)
+        }, completion: { selection.subtract($0); listFocused = true })
+    }
+
+    private func groupMenu(_ targets: [Server]) -> some View {
+        Menu("移动到分组") {
+            Button("未分组") { run(.move(nil), on: targets, title: "移动分组") }
+            ForEach(manager.groups) { group in Button(group.name) { run(.move(group.id), on: targets, title: "移动到“\(group.name)”") } }
+        }
+    }
+
+    @ViewBuilder private func batchActions(_ targets: [Server]) -> some View {
+        Group {
+            Button("检测 \(targets.count) 台服务器") { run(.check, on: targets, title: "检测状态") }
+            Button("收藏 \(targets.count) 台服务器") { run(.favorite(true), on: targets, title: "收藏服务器") }
+            Button("取消收藏") { run(.favorite(false), on: targets, title: "取消收藏") }
+            groupMenu(targets)
+            Button("复制所选 \(targets.count) 台服务器") { run(.duplicate, on: targets, title: "复制服务器") }
+            AppCopyButton("复制 SSH 命令") { targets.map { manager.sshCommand(for: $0) }.joined(separator: "\n") }
+            Button("删除 \(targets.count) 台服务器…", role: .destructive) { deletingServers = targets }
+        }.disabled(batch.running)
+    }
+    private var query: String { serverSearch.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var matchingClusters: [XenCluster] {
+        guard scope == "all" else { return [] }
+        return xenStore.clusters.filter { query.isEmpty || $0.name.localizedStandardContains(query) || $0.address.localizedStandardContains(query) }
+    }
     private var matchingServers: [Server] {
-        let query = serverSearch.trimmingCharacters(in: .whitespacesAndNewlines)
-        return manager.servers.filter { server in
-            guard query.isEmpty || server.name.localizedStandardContains(query) || server.endpoint.localizedStandardContains(query) else { return false }
-            return switch scope {
-            case .all: true
-            case .favorites: manager.isFavorite(server)
-            case let .group(id): server.groupID == id
-            }
-        }
-        .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        manager.servers.filter { server in
+            (query.isEmpty || server.name.localizedStandardContains(query) || server.endpoint.localizedStandardContains(query)) &&
+            (scope == "all" || (scope == "favorites" && manager.isFavorite(server)) || scope == server.groupID?.uuidString)
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     private func edit(_ server: Server) {
@@ -271,405 +375,6 @@ struct ServerEditorPresentation: Identifiable {
     var server: Server?
 }
 
-enum ServerScope: Hashable {
-    case all
-    case favorites
-    case group(UUID)
-}
-
-struct ServerGroups: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    let groups: [ServerGroup]
-    let servers: [Server]
-    @Binding var selection: ServerScope
-    let createGroup: () -> Void
-    let editGroup: (ServerGroup) -> Void
-    let deleteGroup: (ServerGroup) -> Void
-    let moveServer: (Server, UUID?) -> Void
-
-    var body: some View {
-        HStack(spacing: 10) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    scopeButton(
-                        "全部主机",
-                        symbol: "square.grid.2x2",
-                        scope: .all
-                    )
-                    scopeButton(
-                        "收藏",
-                        symbol: "star.fill",
-                        scope: .favorites
-                    )
-
-                    ForEach(groups.sorted { $0.order < $1.order }) { group in
-                        scopeButton(
-                            group.name,
-                            symbol: "folder.fill",
-                            scope: .group(group.id)
-                        )
-                        .contextMenu {
-                            Button("重命名", systemImage: "pencil") { editGroup(group) }
-                            Button("删除分组", systemImage: "trash", role: .destructive) { deleteGroup(group) }
-                        }
-                    }
-                }
-                .padding(.vertical, 4)
-            }
-            Button("新建分组", systemImage: "folder.badge.plus", action: createGroup)
-                .buttonStyle(.glass)
-                .controlSize(.small)
-                .fixedSize()
-        }
-    }
-
-    private func scopeButton(
-        _ title: String,
-        symbol: String,
-        scope: ServerScope
-    ) -> some View {
-        Button {
-            withAnimation(reduceMotion ? nil : AppMotion.feedback) { selection = scope }
-        } label: {
-            Label(title, systemImage: symbol)
-                .font(.callout.weight(selection == scope ? .semibold : .regular))
-                .foregroundStyle(selection == scope ? Color.accentColor : .secondary)
-                .lineLimit(1)
-                .padding(.horizontal, 13)
-                .frame(height: 32)
-                .background(selection == scope ? Color.accentColor.opacity(0.13) : Color.secondary.opacity(0.06), in: Capsule())
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selection == scope ? .isSelected : [])
-        .dropDestination(for: String.self) { values, _ in
-            guard case let .group(groupID) = scope,
-                  let value = values.first,
-                  let serverID = UUID(uuidString: value),
-                  let server = servers.first(where: { $0.id == serverID }) else { return false }
-            moveServer(server, groupID)
-            return true
-        }
-    }
-}
-
-struct ServerCardGrid: View {
-    let servers: [Server]
-    @Binding var search: String
-    let allGroups: [ServerGroup]
-    let statusForServer: (Server) -> ServerStatus
-    let isFavorite: (Server) -> Bool
-    let select: (Server) -> Void
-    let connect: (Server) -> Void
-    let toggleFavorite: (Server) -> Void
-    let edit: (Server) -> Void
-    let duplicate: (Server) -> Void
-    let delete: (Server) -> Void
-    let move: (Server, UUID?) -> Void
-
-    @State private var revealedServerID: UUID?
-
-    private let columns = [GridItem(.adaptive(minimum: 205, maximum: 360), spacing: 14)]
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("主机").font(.title3.weight(.semibold))
-                Text("\(servers.count)").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
-                Spacer()
-                TextField("搜索名称或地址", text: $search)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(maxWidth: 210)
-            }
-
-            if servers.isEmpty {
-                ContentUnavailableView(
-                    "没有匹配的主机",
-                    systemImage: "magnifyingglass",
-                    description: Text("尝试调整搜索内容或选择其他分组。")
-                )
-                .frame(maxWidth: .infinity, minHeight: 260)
-            } else {
-                LazyVGrid(columns: columns, alignment: .leading, spacing: 14) {
-                    ForEach(servers) { server in
-                        ServerCard(
-                            server: server,
-                            status: statusForServer(server),
-                            favorite: isFavorite(server),
-                            actionsRevealed: Binding(
-                                get: { revealedServerID == server.id },
-                                set: { revealedServerID = $0 ? server.id : nil }
-                            ),
-                            select: { select(server) },
-                            toggleFavorite: { toggleFavorite(server) }
-                        )
-                        .contextMenu {
-                            Button("打开终端", systemImage: "terminal") { connect(server) }
-                            Button("创建同步任务", systemImage: "arrow.triangle.2.circlepath") {
-                                NotificationCenter.default.post(name: .inchspaceCreateFileSync, object: server.id)
-                            }
-                            Button(isFavorite(server) ? "取消收藏" : "收藏", systemImage: isFavorite(server) ? "star.slash" : "star") {
-                                toggleFavorite(server)
-                            }
-                            Divider()
-                            Menu("移动到分组", systemImage: "folder") {
-                                Button("未分组") { move(server, nil) }
-                                ForEach(allGroups.sorted { $0.order < $1.order }) { group in
-                                    Button(group.name) { move(server, group.id) }
-                                }
-                            }
-                            Button("编辑", systemImage: "pencil") { edit(server) }
-                            Button("复制服务器", systemImage: "plus.square.on.square") { duplicate(server) }
-                            Divider()
-                            Button("删除", systemImage: "trash", role: .destructive) { delete(server) }
-                        }
-                        .draggable(server.id.uuidString)
-                    }
-                }
-                .transition(.opacity.combined(with: .move(edge: .top)))
-            }
-        }
-
-    }
-}
-
-struct ServerCard: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    let server: Server
-    let status: ServerStatus
-    let favorite: Bool
-    @Binding var actionsRevealed: Bool
-    let select: () -> Void
-    let toggleFavorite: () -> Void
-
-    @State private var hovering = false
-    @State private var swipeOffset: CGFloat = 0
-    @State private var swipeStartOffset: CGFloat = 0
-    @State private var swipeTravel: CGFloat = 0
-    @State private var swipeInProgress = false
-
-    private let actionWidth: CGFloat = 52
-
-    var body: some View {
-        ZStack(alignment: .trailing) {
-            Button {
-                toggleFavorite()
-                closeActions()
-            } label: {
-                ZStack {
-                    Image(systemName: favorite ? "star.fill" : "star")
-                        .font(.system(size: 16))
-                        .foregroundStyle(favorite ? Color.yellow : Color.secondary)
-                }
-                .frame(width: 36, height: 36)
-                .glassEffect(
-                    .regular.tint(favorite ? Color.yellow.opacity(0.16) : nil).interactive(),
-                    in: .circle
-                )
-            }
-            .buttonStyle(.plain)
-            .padding(.trailing, 8)
-            .help(favorite ? "取消收藏" : "收藏")
-
-            cardContent
-                .offset(x: swipeOffset)
-        }
-        .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
-        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 15, style: .continuous)
-                .strokeBorder(
-                    hovering ? Color.accentColor.opacity(0.6) : Color(nsColor: .separatorColor).opacity(0.5),
-                    lineWidth: 1
-                )
-                .allowsHitTesting(false)
-        }
-        .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-        .onHover { hovering = $0 }
-        .animation(reduceMotion ? nil : AppMotion.feedback, value: hovering)
-        .background {
-            TrackpadHorizontalSwipeObserver(handle: handleTrackpadSwipe)
-        }
-        .onAppear { swipeOffset = actionsRevealed ? -actionWidth : 0 }
-        .onChange(of: actionsRevealed) { _, revealed in
-            guard !swipeInProgress else { return }
-            withAnimation(reduceMotion ? nil : AppMotion.transition) {
-                swipeOffset = revealed ? -actionWidth : 0
-            }
-        }
-    }
-
-    private var cardContent: some View {
-        Button {
-            if actionsRevealed { closeActions() }
-            else { select() }
-        } label: {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 12) {
-                    ServerSystemIcon(
-                        system: status.detectedSystem ?? .unknown,
-                        color: isOnline ? Color.accentColor : Color.secondary
-                    )
-                    .frame(width: 40, height: 40)
-                    .background(
-                        isOnline ? Color.accentColor.opacity(0.11) : Color.primary.opacity(0.045),
-                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    )
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(server.name).font(.headline).lineLimit(1)
-                        Text(server.host).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                    Spacer(minLength: 0)
-                    if favorite {
-                        Image(systemName: "star.fill").font(.caption).foregroundStyle(.secondary)
-                            .accessibilityLabel("已收藏")
-                    }
-                }
-                Divider().opacity(0.5)
-                HStack(spacing: 8) {
-                    Label(status.availability.title, systemImage: isOnline ? "checkmark.circle.fill" : "circle.dashed")
-                    Spacer(minLength: 0)
-                    Text("\(server.user) · :\(server.port)").lineLimit(1)
-                }
-                .font(.caption).foregroundStyle(.secondary)
-            }
-            .padding(16)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-            .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .help("查看 \(server.name) 的连接与状态")
-    }
-
-    private func handleTrackpadSwipe(deltaX: CGFloat, phase: NSEvent.Phase) {
-        if phase.contains(.began) || !swipeInProgress {
-            swipeInProgress = true
-            swipeStartOffset = actionsRevealed ? -actionWidth : 0
-            swipeTravel = 0
-        }
-
-        if phase.contains(.changed) || phase.contains(.began) {
-            swipeTravel += abs(deltaX)
-            let direction: CGFloat = actionsRevealed ? 1 : -1
-            swipeOffset = min(0, max(-actionWidth, swipeStartOffset + direction * swipeTravel))
-        }
-
-        if phase.contains(.ended) || phase.contains(.cancelled) {
-            swipeInProgress = false
-            let reveal = swipeOffset < -actionWidth * 0.45
-            actionsRevealed = reveal
-            withAnimation(reduceMotion ? nil : AppMotion.transition) {
-                swipeOffset = reveal ? -actionWidth : 0
-            }
-        }
-    }
-
-    private func closeActions() {
-        actionsRevealed = false
-        withAnimation(reduceMotion ? nil : AppMotion.transition) {
-            swipeOffset = 0
-        }
-    }
-
-    private var isOnline: Bool {
-        status.availability == .online
-    }
-}
-
-private struct TrackpadHorizontalSwipeObserver: NSViewRepresentable {
-    let handle: (CGFloat, NSEvent.Phase) -> Void
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(handle: handle)
-    }
-
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView()
-        context.coordinator.observedView = view
-        context.coordinator.startMonitoring()
-        return view
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {
-        context.coordinator.handle = handle
-    }
-
-    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
-        coordinator.stopMonitoring()
-    }
-
-    final class Coordinator {
-        weak var observedView: NSView?
-        var handle: (CGFloat, NSEvent.Phase) -> Void
-        private var monitor: Any?
-
-        init(handle: @escaping (CGFloat, NSEvent.Phase) -> Void) {
-            self.handle = handle
-        }
-
-        func startMonitoring() {
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
-                guard let self,
-                      event.hasPreciseScrollingDeltas,
-                      let view = observedView,
-                      event.window === view.window else { return event }
-
-                let location = view.convert(event.locationInWindow, from: nil)
-                guard view.bounds.contains(location) else { return event }
-
-                let finishesGesture = event.phase.contains(.ended) || event.phase.contains(.cancelled)
-                let isHorizontalSwipe = abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY)
-                    && abs(event.scrollingDeltaX) > 0.1
-                guard finishesGesture || isHorizontalSwipe else { return event }
-
-                handle(event.scrollingDeltaX, event.phase)
-                return nil
-            }
-        }
-
-        func stopMonitoring() {
-            if let monitor { NSEvent.removeMonitor(monitor) }
-            monitor = nil
-        }
-
-        deinit { stopMonitoring() }
-    }
-}
-
-struct ServerSystemIcon: View {
-    let system: ServerSystemIdentity
-    let color: Color
-
-    var body: some View {
-        Group {
-            if let assetName = system.assetName {
-                Image(assetName)
-                    .renderingMode(.template)
-                    .resizable()
-                    .scaledToFit()
-                    .foregroundStyle(color)
-                    .padding(9)
-            } else {
-                Image(systemName: fallbackSymbol)
-                    .font(.system(size: 18, weight: .medium))
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(color)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .accessibilityLabel(system.title)
-    }
-
-    private var fallbackSymbol: String {
-        switch system {
-        case .macOS: "apple.logo"
-        case .windows: "square.grid.2x2.fill"
-        default: "desktopcomputer"
-        }
-    }
-}
-
 private struct DashboardQuickConnectView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var manager: ServerManager
@@ -679,20 +384,21 @@ private struct DashboardQuickConnectView: View {
     @State private var errorMessage: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            Label("快速连接", systemImage: "bolt.fill")
-                .font(.title2.weight(.bold))
-                .foregroundStyle(Color.accentColor)
+        VStack(alignment: .leading, spacing: 20) {
+            AppFeatureTitle("快速连接", tool: .servers)
 
-            VStack(spacing: 13) {
+            VStack(spacing: 12) {
                 quickField("IP 地址或域名") { TextField("192.168.1.100", text: $host) }
                 HStack(spacing: 12) {
                     quickField("用户名") { TextField("root", text: $user) }
                     quickField("端口") { TextField("22", value: $port, format: .number.grouping(.never)).frame(width: 90) }
                 }
             }
+            .onChange(of: host) { previous, text in
+                if text.count > previous.count + 1, text.contains("@") || text.hasPrefix("ssh ") || text.hasPrefix("ssh://"), let address = QuickSSHAddress(text) { fill(address) }
+            }
             .padding(16)
-            .serverGlassCard(cornerRadius: 16)
+            .appSurface()
 
             if let errorMessage {
                 Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
@@ -700,6 +406,12 @@ private struct DashboardQuickConnectView: View {
             }
 
             HStack {
+                Button("粘贴 SSH 地址", systemImage: "doc.on.clipboard") {
+                    guard let text = NSPasteboard.general.string(forType: .string), let address = QuickSSHAddress(text) else {
+                        errorMessage = "请粘贴 SSH 命令、user@host 或 ssh:// 地址。"; return
+                    }
+                    fill(address)
+                }
                 Spacer()
                 Button("取消") { dismiss() }
                 Button("连接", action: connect)
@@ -707,17 +419,20 @@ private struct DashboardQuickConnectView: View {
                     .keyboardShortcut(.defaultAction)
             }
         }
-        .padding(24)
-        .frame(width: 480)
-        .background(.regularMaterial)
+        .padding(AppTokens.compactMargin)
+        .frame(width: AppTokens.sheetCompact)
     }
 
     private func quickField<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title).font(.caption).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.body.weight(.medium))
             content().textFieldStyle(.roundedBorder)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func fill(_ address: QuickSSHAddress) {
+        host = address.host; user = address.user ?? NSUserName(); port = address.port; errorMessage = nil
     }
 
     private func connect() {
@@ -752,7 +467,7 @@ private struct DashboardGroupEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text(prompt.group == nil ? "新建分组" : "重命名分组").font(.title2.weight(.bold))
+            AppFeatureTitle(prompt.group == nil ? "新建分组" : "重命名分组", tool: .servers)
             TextField("分组名称", text: $name).textFieldStyle(.roundedBorder).onSubmit(save)
             HStack {
                 Spacer()
@@ -761,9 +476,8 @@ private struct DashboardGroupEditor: View {
                     .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
-        .padding(24)
-        .frame(width: 420)
-        .background(.regularMaterial)
+        .padding(AppTokens.compactMargin)
+        .frame(width: AppTokens.sheetCompact)
     }
 
     private func save() {

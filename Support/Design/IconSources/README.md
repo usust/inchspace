@@ -1,6 +1,6 @@
 # InchSpace App Icon 源文件
 
-`AppIconMaster.png` 是通过内置图像生成工具制作并接入传统 `AppIcon.appiconset` 的 1024×1024 母版。生成提示的核心约束是：三层圆润模块组成工具工作台，前层带克制的标尺刻度；蓝靛色、青色高光、2–4 层、正面构图、充足留白、16 px 可辨；无文字、无 Apple/第三方标志、无预制最终圆角蒙版、无厚重玻璃反射。
+`AppIconMaster.png` 是 `AppIcon.appiconset` 使用的 1024 × 1024 图标母版。
 
 四个编号 SVG 是供 Icon Composer 使用的可编辑、无版权依赖分层版本，Z 轴顺序如下：
 

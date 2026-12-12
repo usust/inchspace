@@ -3,6 +3,98 @@ import XCTest
 
 @MainActor
 final class ServerManagerTests: XCTestCase {
+    func testQuickConnectParsesCommandsAndAddressesWithoutExecutingShellText() throws {
+        for input in ["ssh admin@example.test -p 2222", "ssh -p2222 admin@example.test", "ssh://admin@example.test:2222"] {
+            let address = try XCTUnwrap(QuickSSHAddress(input))
+            XCTAssertEqual(address.host, "example.test")
+            XCTAssertEqual(address.user, "admin")
+            XCTAssertEqual(address.port, 2222)
+        }
+        XCTAssertEqual(QuickSSHAddress("admin@example.test")?.port, 22)
+        XCTAssertEqual(QuickSSHAddress("ssh://dev@[2001:db8::1]:2022")?.host, "2001:db8::1")
+        for input in ["ssh host whoami", "ssh -p 0 host", "ssh://user:secret@host", "ssh -o ProxyCommand=abc host", "ssh host;ls", "https://host/path"] {
+            XCTAssertNil(QuickSSHAddress(input), input)
+        }
+    }
+
+    func testAssetChangesPersistAndFailedWriteKeepsOriginalSelectionTargets() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let persistence = ServerPersistence(fileURL: root.appendingPathComponent("servers.json"))
+        let group = ServerGroup(name: "归档", order: 0)
+        let servers = ["主机 A", "主机 B"].map { Server(name: $0, host: "example.test", user: "user", credentialID: UUID()) }
+        try persistence.save(ServerLibrary(servers: servers, groups: [group]))
+        let manager = ServerManager(persistence: persistence)
+        for server in servers {
+            try await manager.apply(.move(group.id), to: server)
+            try await manager.apply(.favorite(true), to: server)
+        }
+        let saved = try persistence.loadOrMigrate()
+        XCTAssertTrue(saved.servers.allSatisfy { $0.groupID == group.id })
+        XCTAssertEqual(Set(saved.favoriteServerIDs), Set(servers.map(\.id)))
+        try FileManager.default.removeItem(at: persistence.fileURL)
+        try FileManager.default.createDirectory(at: persistence.fileURL, withIntermediateDirectories: false)
+        do { try await manager.apply(.delete, to: servers[0]); XCTFail("Expected failure") } catch { }
+        XCTAssertEqual(manager.servers.map(\.id), servers.map(\.id))
+        XCTAssertTrue(manager.isFavorite(servers[0]))
+    }
+
+    func testBatchDuplicateRetriesOnlyFailedServerAndRollsBackItsCredential() async throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let persistence = ServerPersistence(fileURL: root.appendingPathComponent("servers.json"))
+        let backup = root.appendingPathComponent("saved.json")
+        let key = SSHCredential(serverID: UUID(), authentication: .sshKey, keyPath: "test-key", keyBookmark: Data([1, 2]))
+        let secret = SSHCredential(serverID: UUID(), authentication: .password)
+        let first = Server(id: key.serverID, name: "主机 A", host: "a.example.test", user: "test", port: 2201, credentialID: key.id)
+        let second = Server(id: secret.serverID, name: "主机 B", host: "b.example.test", user: "test", credentialID: secret.id, jumpHostID: first.id)
+        try persistence.save(ServerLibrary(servers: [first, second], credentials: [key, secret]))
+        var passwords = [second.id: ""]
+        var removed: [UUID] = []
+        let credentials = SSHCredentialStore(storedPassword: { passwords[$0] }, savePassword: { passwords[$1] = $0 }, deletePassword: {
+            removed.append($0)
+            passwords.removeValue(forKey: $0)
+        })
+        let manager = ServerManager(persistence: persistence, credentialStore: credentials)
+        let batch = AppBatchOperation<UUID>()
+        var blockSecondWrite = true
+        var completed = Set<UUID>()
+        batch.run(ids: [first.id, second.id], title: "复制服务器", operation: { id in
+            if id == second.id && blockSecondWrite {
+                try files.moveItem(at: persistence.fileURL, to: backup)
+                try files.createDirectory(at: persistence.fileURL, withIntermediateDirectories: false)
+            }
+            try await manager.apply(.duplicate, to: id == first.id ? first : second)
+        }, completion: { completed = $0 })
+        while batch.running { await Task.yield() }
+        XCTAssertEqual(completed, [first.id])
+        XCTAssertTrue(batch.canRetry)
+        XCTAssertEqual(manager.servers.map(\.name), [first.name, second.name, "主机 A 副本"])
+        XCTAssertEqual(manager.credentials.count, 3)
+        XCTAssertEqual(passwords, [second.id: ""])
+        XCTAssertEqual(removed.count, 1)
+        XCTAssertFalse(manager.servers.contains { removed.contains($0.id) })
+
+        try files.removeItem(at: persistence.fileURL)
+        try files.moveItem(at: backup, to: persistence.fileURL)
+        blockSecondWrite = false
+        batch.retry()
+        while batch.running { await Task.yield() }
+        XCTAssertEqual(completed, [second.id])
+        XCTAssertFalse(batch.canRetry)
+        let saved = try persistence.loadOrMigrate()
+        XCTAssertEqual(saved.servers.map(\.name), [first.name, second.name, "主机 A 副本", "主机 B 副本"])
+        XCTAssertEqual(Set(saved.servers.map(\.id)).count, 4)
+        XCTAssertEqual(Set(saved.credentials.map(\.id)).count, 4)
+        let keyCopy = try XCTUnwrap(saved.servers.first { $0.name == "主机 A 副本" })
+        let secretCopy = try XCTUnwrap(saved.servers.first { $0.name == "主机 B 副本" })
+        XCTAssertEqual(keyCopy.port, first.port)
+        XCTAssertEqual(secretCopy.jumpHostID, first.id)
+        XCTAssertEqual(manager.credential(for: keyCopy)?.keyBookmark, key.keyBookmark)
+        XCTAssertEqual(passwords, [second.id: "", secretCopy.id: ""])
+    }
+
     func testEditorPresentationKeepsExistingServer() {
         let server = Server(name: "Production", host: "192.0.2.10", user: "deploy", credentialID: UUID())
         let presentation = ServerEditorPresentation(server: server)

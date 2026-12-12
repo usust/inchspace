@@ -6,10 +6,12 @@ nonisolated final class EnvironmentVariableService {
     static let supportedFileNames = [".profile", ".bash_profile", ".bashrc", ".zprofile", ".zshrc"]
 
     let homeDirectory: URL
+    private static let writeLock = NSLock()
     private let fileManager: FileManager
     private let processEnvironment: [String: String]
     private let updatesEnvironmentStore: Bool
     private(set) var scanIssues: [EnvironmentScanIssue] = []
+    private var declaredNames = Set<String>()
 
     init(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
@@ -23,6 +25,12 @@ nonisolated final class EnvironmentVariableService {
         self.updatesEnvironmentStore = updatesEnvironmentStore
     }
 
+    /// An independent instance can write a batch off the UI actor without mutating the active scanner.
+    func worker() -> @Sendable () -> EnvironmentVariableService {
+        let home = homeDirectory, environment = processEnvironment, updates = updatesEnvironmentStore
+        return { EnvironmentVariableService(homeDirectory: home, processEnvironment: environment, updatesEnvironmentStore: updates) }
+    }
+
     static func isValidVariableName(_ name: String) -> Bool {
         guard let first = name.unicodeScalars.first,
               CharacterSet.letters.union(CharacterSet(charactersIn: "_")).contains(first) else { return false }
@@ -33,6 +41,7 @@ nonisolated final class EnvironmentVariableService {
 
     func listEnvironmentVariables() -> [EnvironmentVariable] {
         scanIssues = []
+        declaredNames = Set(processEnvironment.keys)
         var grouped: [String: [EnvironmentVariableSource]] = [:]
         for (name, value) in processEnvironment {
             grouped[name, default: []].append(EnvironmentVariableSource(
@@ -54,6 +63,7 @@ nonisolated final class EnvironmentVariableService {
                 continue
             }
             let parsed = ShellEnvironmentParser.parse(content, inheritedEnvironment: inherited)
+            declaredNames.formUnion(parsed.declaredNames)
             for definition in parsed.definitions {
                 let source = EnvironmentVariableSource(
                     fileURL: url,
@@ -65,11 +75,8 @@ nonisolated final class EnvironmentVariableService {
                     isExportedToPath: definition.isExportedToPath
                 )
                 grouped[definition.name, default: []].append(source)
-                if definition.isEnabled { inherited[definition.name] = definition.value }
             }
-            for definition in parsed.definitions where definition.isEnabled && definition.isExportedToPath {
-                inherited["PATH"] = prependingPath(definition.value, to: inherited["PATH"] ?? "")
-            }
+            inherit(parsed, into: &inherited)
         }
 
         let values = grouped.map { name, sources -> EnvironmentVariable in
@@ -104,6 +111,76 @@ nonisolated final class EnvironmentVariableService {
         listEnvironmentVariables().first { $0.name == name }
     }
 
+    private func inherit(_ parsed: ParsedShellEnvironment, into environment: inout [String: String]) {
+        for definition in parsed.definitions where definition.isEnabled { environment[definition.name] = definition.value }
+        for definition in parsed.definitions where definition.isEnabled && definition.isExportedToPath {
+            environment["PATH"] = prependingPath(definition.value, to: environment["PATH"] ?? "")
+        }
+    }
+
+    func copyNames(for names: Set<String>) -> [String: String] {
+        var reserved = declaredNames.union(names)
+        var copies: [String: String] = [:]
+        for name in names.sorted() {
+            let base = name + "_COPY"
+            var candidate = base, suffix = 2
+            while !reserved.insert(candidate).inserted {
+                candidate = "\(base)_\(suffix)"
+                suffix += 1
+            }
+            copies[name] = candidate
+        }
+        return copies
+    }
+
+    /// Copy the values as literals into the same source. Only names appear in batch feedback.
+    func duplicateDeclarations(_ copies: [String: String], in requestedURL: URL) throws -> [String: String] {
+        try Self.writeLock.withLock {
+            let url = try validatedWritableURL(requestedURL)
+            var environment = processEnvironment
+            for source in shellConfigURLs.prefix(while: { $0.standardizedFileURL != requestedURL.standardizedFileURL }) {
+                if let text = try? read(source) {
+                    let parsed = ShellEnvironmentParser.parse(text, inheritedEnvironment: environment)
+                    inherit(parsed, into: &environment)
+                }
+            }
+            let parsed = ShellEnvironmentParser.parse(try read(url), inheritedEnvironment: environment)
+            let byName = Dictionary(grouping: parsed.definitions, by: \.name)
+            var occupied = parsed.declaredNames.union(processEnvironment.keys)
+            var additions: [String] = [], skipped: [String: String] = [:]
+            var pathExports: [(name: String, enabled: Bool)] = []
+            for (name, copy) in copies.sorted(by: { $0.key < $1.key }) {
+                guard Self.isValidVariableName(copy) else { throw EnvironmentServiceError.invalidVariableName }
+                guard let definitions = byName[name] else {
+                    skipped[name] = "\(name) 在 ~/\(requestedURL.lastPathComponent) 中的声明已移除。"
+                    continue
+                }
+                guard occupied.insert(copy).inserted else {
+                    skipped[name] = "\(copy) 已存在，已跳过 ~/\(requestedURL.lastPathComponent) 中的 \(name)。"
+                    continue
+                }
+                var copiedLines = Set<Int>()
+                for definition in definitions where copiedLines.insert(definition.assignmentLineIndex).inserted {
+                    let prefix = definition.isEnabled ? "" : ShellEnvironmentParser.disabledPrefix
+                    additions.append("\(prefix)export \(copy)=\(ShellEnvironmentParser.escapeValue(definition.value))")
+                }
+                if definitions.contains(where: \.isExportedToPath) {
+                    pathExports.append((copy, definitions.contains(where: \.isEnabled)))
+                }
+            }
+            guard !additions.isEmpty else { return skipped }
+            var lines = updatingManagedBlock(in: parsed.lines, adding: additions)
+            for path in pathExports {
+                lines = updatingPathExport(in: lines, name: path.name, enabled: path.enabled, remembersDisabledState: !path.enabled)
+            }
+            try write(lines.joined(separator: parsed.newline), to: url)
+            if updatesEnvironmentStore {
+                for (name, copy) in copies where skipped[name] == nil { AppEnvironmentStore.shared.restore(copy) }
+            }
+            return skipped
+        }
+    }
+
     @discardableResult
     func createEnvironmentVariable(
         name: String,
@@ -125,8 +202,18 @@ nonisolated final class EnvironmentVariableService {
         let existing = getEnvironmentVariable(name)
         let existingSource = existing?.sources.last(where: { !$0.isProcessEnvironment && $0.isEnabled })
         let requestedTarget = destination ?? existingSource?.fileURL ?? homeDirectory.appending(path: ".zprofile")
-        let target = try validatedWritableURL(requestedTarget)
-        let content = try readIfPresent(target)
+        let target = try Self.writeLock.withLock {
+            let target = try validatedWritableURL(requestedTarget)
+            let content = try readIfPresent(target)
+            try write(upserting(name: name, value: value, exportToPath: exportToPath, in: content), to: target)
+            return target
+        }
+        if updatesEnvironmentStore { AppEnvironmentStore.shared.restore(name) }
+        guard let variable = getEnvironmentVariable(name) else { throw EnvironmentServiceError.invalidConfiguration(target) }
+        return variable
+    }
+
+    private func upserting(name: String, value: String, exportToPath: Bool?, in content: String) throws -> String {
         let parsed = ShellEnvironmentParser.parse(content, inheritedEnvironment: processEnvironment)
         var lines = parsed.lines
         let matches = parsed.definitions.filter { $0.name == name && $0.isEnabled }
@@ -138,80 +225,96 @@ nonisolated final class EnvironmentVariableService {
 
         if let first = matches.first {
             lines[first.assignmentLineIndex] = "export \(name)=\(ShellEnvironmentParser.escapeValue(value))"
-            for duplicate in matches.dropFirst().sorted(by: { $0.assignmentLineIndex > $1.assignmentLineIndex }) {
-                lines.remove(at: duplicate.assignmentLineIndex)
+            for index in Set(matches.map(\.assignmentLineIndex)).subtracting([first.assignmentLineIndex]).sorted(by: >) {
+                lines.remove(at: index)
             }
         } else {
-            lines = updatingManagedBlock(in: lines, name: name, value: value)
+            lines = updatingManagedBlock(in: lines, adding: ["export \(name)=\(ShellEnvironmentParser.escapeValue(value))"])
         }
         lines = updatingPathExport(in: lines, name: name, enabled: keepsPathExport)
 
-        try write(lines.joined(separator: parsed.newline), to: target)
-        if updatesEnvironmentStore { AppEnvironmentStore.shared.restore(name) }
-        guard let variable = getEnvironmentVariable(name) else { throw EnvironmentServiceError.invalidConfiguration(target) }
-        return variable
+        return lines.joined(separator: parsed.newline)
+    }
+
+    /// One validation and atomic replacement per source, shared by the single and multiple selection commands.
+    func change(_ change: EnvironmentBatchChange, names: Set<String>, in requestedURL: URL) throws {
+        Self.writeLock.lock()
+        defer { Self.writeLock.unlock() }
+        let url = try validatedWritableURL(requestedURL)
+        let original = try read(url)
+        let parsed = ShellEnvironmentParser.parse(original, inheritedEnvironment: processEnvironment)
+        let matches = parsed.definitions.filter { names.contains($0.name) && (change == .delete || $0.isEnabled == (change == .disable)) }
+        var lines = parsed.lines
+        var removals = Set<Int>()
+        var assignments = Set<Int>()
+        for definition in matches {
+            let index = definition.assignmentLineIndex
+            if assignments.insert(index).inserted {
+                switch change {
+                case .delete: removals.insert(index)
+                case .disable: lines[index] = ShellEnvironmentParser.disabledPrefix + lines[index]
+                case .enable: lines[index] = restoringDisabledLine(lines[index])
+                }
+            }
+            if change != .enable, let export = definition.exportLineIndex {
+                lines[export] = removingName(definition.name, fromStandaloneExport: lines[export])
+            }
+        }
+        for index in removals.sorted(by: >) { lines.remove(at: index) }
+        let paths = Set(matches.filter(\.isExportedToPath).map(\.name))
+        for name in paths.sorted() {
+            lines = updatingPathExport(in: lines, name: name, enabled: change == .enable, remembersDisabledState: change == .disable)
+        }
+        if change == .delete { lines = removingEmptyManagedBlock(from: lines) }
+        let updated = lines.joined(separator: parsed.newline)
+        if updated != original { try write(updated, to: url) }
+        if change == .enable, updatesEnvironmentStore { names.forEach(AppEnvironmentStore.shared.restore) }
+    }
+
+    func importDeclarations(_ declarations: [(name: String, value: String)], to requestedURL: URL) throws {
+        Self.writeLock.lock()
+        defer { Self.writeLock.unlock() }
+        let url = try validatedWritableURL(requestedURL)
+        let parsed = ShellEnvironmentParser.parse(try readIfPresent(url), inheritedEnvironment: processEnvironment)
+        let existing = Dictionary(grouping: parsed.definitions, by: \.name)
+        var lines = parsed.lines
+        var redundant = Set<Int>(), seen = Set<String>(), newLines: [String] = []
+        for (name, value) in declarations {
+            guard Self.isValidVariableName(name), seen.insert(name).inserted else { throw EnvironmentServiceError.invalidVariableName }
+            let definition = "export \(name)=\(ShellEnvironmentParser.escapeValue(value))"
+            if let entries = existing[name] {
+                let active = Set(entries.filter(\.isEnabled).map(\.assignmentLineIndex)).sorted()
+                guard let first = active.first else { throw EnvironmentServiceError.disabledSource }
+                lines[first] = definition
+                redundant.formUnion(active.dropFirst())
+            } else { newLines.append(definition) }
+        }
+        lines = lines.enumerated().compactMap { redundant.contains($0.offset) ? nil : $0.element }
+        if !newLines.isEmpty { lines = updatingManagedBlock(in: lines, adding: newLines) }
+        try write(lines.joined(separator: parsed.newline), to: url)
+        if updatesEnvironmentStore { seen.forEach(AppEnvironmentStore.shared.restore) }
     }
 
     func deleteEnvironmentVariable(name: String, from sourceURLs: [URL]? = nil) throws {
-        let variable = getEnvironmentVariable(name)
-        let urls = sourceURLs ?? variable?.sources.compactMap(\.fileURL) ?? []
+        let urls = sourceURLs ?? getEnvironmentVariable(name)?.sources.compactMap(\.fileURL) ?? []
         guard !urls.isEmpty else { throw EnvironmentServiceError.sourceNotFound }
-        for requestedURL in Array(Set(urls)) {
-            let url = try validatedWritableURL(requestedURL)
-            let content = try read(url)
-            let parsed = ShellEnvironmentParser.parse(content, inheritedEnvironment: processEnvironment)
-            let matches = parsed.definitions.filter { $0.name == name }
-            guard !matches.isEmpty else { continue }
-            var lines = parsed.lines
-            let removedIndexes = Set(matches.map(\.assignmentLineIndex))
-            for definition in matches {
-                if let exportIndex = definition.exportLineIndex {
-                    lines[exportIndex] = removingName(name, fromStandaloneExport: lines[exportIndex])
-                }
-            }
-            for index in removedIndexes.sorted(by: >) { lines.remove(at: index) }
-            lines = updatingPathExport(in: lines, name: name, enabled: false)
-            lines = removingEmptyManagedBlock(from: lines)
-            try write(lines.joined(separator: parsed.newline), to: url)
-        }
-        _ = listEnvironmentVariables()
-    }
-
-    func disableEnvironmentVariable(name: String, in requestedURL: URL) throws {
-        let url = try validatedWritableURL(requestedURL)
-        let content = try read(url)
-        let parsed = ShellEnvironmentParser.parse(content, inheritedEnvironment: processEnvironment)
-        let matches = parsed.definitions.filter { $0.name == name && $0.isEnabled }
-        guard !matches.isEmpty else { throw EnvironmentServiceError.sourceNotFound }
-        var lines = parsed.lines
-        for definition in matches {
-            lines[definition.assignmentLineIndex] = ShellEnvironmentParser.disabledPrefix + lines[definition.assignmentLineIndex]
-            if let exportIndex = definition.exportLineIndex {
-                lines[exportIndex] = removingName(name, fromStandaloneExport: lines[exportIndex])
-            }
-        }
-        if matches.contains(where: \.isExportedToPath) {
-            lines = updatingPathExport(in: lines, name: name, enabled: false, remembersDisabledState: true)
-        }
-        try write(lines.joined(separator: parsed.newline), to: url)
+        for url in Set(urls) { try change(.delete, names: [name], in: url) }
         _ = reloadEnvironment()
     }
 
-    func enableEnvironmentVariable(name: String, in requestedURL: URL) throws {
-        let url = try validatedWritableURL(requestedURL)
-        let content = try read(url)
-        let parsed = ShellEnvironmentParser.parse(content, inheritedEnvironment: processEnvironment)
-        let matches = parsed.definitions.filter { $0.name == name && !$0.isEnabled }
-        guard !matches.isEmpty else { throw EnvironmentServiceError.sourceNotFound }
-        var lines = parsed.lines
-        for definition in matches {
-            lines[definition.assignmentLineIndex] = restoringDisabledLine(lines[definition.assignmentLineIndex])
+    func disableEnvironmentVariable(name: String, in url: URL) throws {
+        guard getEnvironmentVariable(name)?.sources.contains(where: { $0.fileURL == url && $0.isEnabled }) == true else {
+            _ = try validatedWritableURL(url); throw EnvironmentServiceError.sourceNotFound
         }
-        if matches.contains(where: \.isExportedToPath) {
-            lines = updatingPathExport(in: lines, name: name, enabled: true)
+        try change(.disable, names: [name], in: url)
+        _ = reloadEnvironment()
+    }
+
+    func enableEnvironmentVariable(name: String, in url: URL) throws {
+        guard getEnvironmentVariable(name)?.sources.contains(where: { $0.fileURL == url && !$0.isEnabled }) == true else {
+            _ = try validatedWritableURL(url); throw EnvironmentServiceError.sourceNotFound
         }
-        try write(lines.joined(separator: parsed.newline), to: url)
-        if updatesEnvironmentStore { AppEnvironmentStore.shared.restore(name) }
+        try change(.enable, names: [name], in: url)
         _ = reloadEnvironment()
     }
 
@@ -285,16 +388,15 @@ nonisolated final class EnvironmentVariableService {
         try data.write(to: url, options: .atomic)
     }
 
-    private func updatingManagedBlock(in originalLines: [String], name: String, value: String) -> [String] {
+    private func updatingManagedBlock(in originalLines: [String], adding definitions: [String]) -> [String] {
         var lines = originalLines
         if lines.count == 1, lines[0].isEmpty { lines = [] }
-        let line = "export \(name)=\(ShellEnvironmentParser.escapeValue(value))"
         if let start = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == Self.managedStartMarker }),
            let end = lines[(start + 1)...].firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == Self.managedEndMarker }) {
-            lines.insert(line, at: end)
+            lines.insert(contentsOf: definitions, at: end)
         } else {
             if let last = lines.last, !last.isEmpty { lines.append("") }
-            lines += [Self.managedStartMarker, line, Self.managedEndMarker, ""]
+            lines += [Self.managedStartMarker] + definitions + [Self.managedEndMarker, ""]
         }
         return lines
     }

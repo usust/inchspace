@@ -33,11 +33,14 @@ enum HostsFilter: String, CaseIterable, Identifiable {
 }
 
 enum HostsError: LocalizedError {
+    case invalidLine(Int), changedOnDisk
     case invalidAddress, invalidHostname(String), protectedSystemEntry, entryNotFound
     case fileTooLarge, invalidContent, authorizationCancelled, writeFailed(String), backupNotFound
 
     var errorDescription: String? {
         switch self {
+        case .invalidLine(let number): "第 \(number) 行不是有效的 Hosts 映射。"
+        case .changedOnDisk: "Hosts 在其他位置被修改，请刷新后重试。"
         case .invalidAddress: "请输入有效的 IPv4 或 IPv6 地址。"
         case .invalidHostname(let name): "Hostname“\(name)”格式无效。"
         case .protectedSystemEntry: "这是 macOS 系统 Hosts 项，不能删除或停用。"

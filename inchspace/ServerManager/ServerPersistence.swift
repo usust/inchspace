@@ -59,12 +59,8 @@ struct ServerPersistence {
     }
 }
 
-enum SSHCredentialStore {
-    static func savePassword(_ password: String, for serverID: UUID) throws {
-        try RunnerServerCredentialStore.savePassword(password, for: serverID)
-    }
-
-    static func deletePassword(for serverID: UUID) {
-        RunnerServerCredentialStore.deletePassword(for: serverID)
-    }
+struct SSHCredentialStore {
+    var storedPassword: @MainActor (UUID) -> String? = { try? RunnerServerCredentialStore.password(for: $0) }
+    var savePassword: @MainActor (String, UUID) throws -> Void = { try RunnerServerCredentialStore.savePassword($0, for: $1) }
+    var deletePassword: @MainActor (UUID) -> Void = { RunnerServerCredentialStore.deletePassword(for: $0) }
 }

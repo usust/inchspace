@@ -203,11 +203,11 @@ final class RemoteFileService {
     }
 
     func exists(_ path: String) async -> Bool {
-        (try? await runSFTP("ls -ld \(quote(path))\n").status) == 0
+        (try? await runSFTP("ls -1 \(quote(path))\n").status) == 0
     }
 
     func remoteSize(_ path: String) async -> Int64 {
-        guard let line = try? await runSFTP("ls -ld \(quote(path))\n").output.split(separator: "\n").last,
+        guard let line = try? await runSFTP("ls -l \(quote(path))\n").output.split(separator: "\n").last,
               let item = Self.parseListingLine(String(line), parent: parent(of: path)) else { return 0 }
         return item.size
     }
@@ -223,13 +223,21 @@ final class RemoteFileService {
         return total
     }
 
-    func upload(localPath: String, remotePath: String, cancellation: CancellableProcess) async throws {
+    func upload(localPath: String, remotePath: String, uploadID: UUID = UUID(), cancellation: CancellableProcess) async throws {
         let isDirectory = (try? URL(fileURLWithPath: localPath).resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
-        let temporary = join(parent(of: remotePath), ".\(URL(fileURLWithPath: remotePath).lastPathComponent).inchspace-transfer")
-        if let staleItem = try? await item(at: temporary) { try? await removeRemoteItem(staleItem) }
+        let temporary = stagingPath(for: remotePath, uploadID: uploadID)
         let command = "put \(isDirectory ? "-r " : "")\(quote(localPath)) \(quote(temporary))\nrename \(quote(temporary)) \(quote(remotePath))\n"
-        let result = try await runSFTP(command, cancellation: cancellation)
-        guard result.status == 0 else { throw classify(result.output) }
+        do {
+            let result = try await runSFTP(command, cancellation: cancellation)
+            guard result.status == 0 else { throw classify(result.output) }
+        } catch {
+            if let partial = try? await existingItem(at: temporary) { try? await removeRemoteItem(partial) }
+            throw error
+        }
+    }
+
+    func stagingPath(for remotePath: String, uploadID: UUID) -> String {
+        join(parent(of: remotePath), ".inchspace-transfer-\(uploadID.uuidString)")
     }
 
     func download(remotePath: String, localPath: String, isDirectory: Bool, cancellation: CancellableProcess) async throws {
@@ -246,23 +254,10 @@ final class RemoteFileService {
         guard result.status == 0 else { throw classify(result.output) }
     }
 
-    private func item(at path: String) async throws -> FileItem {
-        let result = try await runSFTP("ls -ld \(quote(path))\n")
-        guard result.status == 0 else { throw classify(result.output) }
-        guard let parsed = result.output.split(separator: "\n")
-            .compactMap({ Self.parseListingLine(String($0), parent: parent(of: path)) })
-            .last else {
-            throw RemoteFileError.processFailed("无法读取远程项目：\(path)")
-        }
-        return FileItem(
-            name: (path as NSString).lastPathComponent,
-            path: path,
-            kind: parsed.kind,
-            size: parsed.size,
-            modifiedAt: parsed.modifiedAt,
-            permissions: parsed.permissions,
-            linkTarget: parsed.linkTarget
-        )
+    func existingItem(at path: String) async throws -> FileItem? {
+        // OpenSSH SFTP lists a directory's children and has no `ls -d` option.
+        let name = (path as NSString).lastPathComponent
+        return try await list(parent(of: path), showsHiddenFiles: true).first { $0.name == name }
     }
 
     private func removeRemoteItem(_ item: FileItem) async throws {

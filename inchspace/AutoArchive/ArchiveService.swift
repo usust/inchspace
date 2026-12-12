@@ -164,6 +164,35 @@ actor ArchiveService {
         try commit(next)
     }
 
+    /// Uses the same fingerprinted skip record the normal scanner already honors.
+    func skipFile(_ url: URL) throws {
+        try withAccess(state.configuration) { config in
+            try ArchiveFileSystem.check(url, role: .inbox, config: config)
+            let fingerprint = try ArchiveFileSystem.fingerprint(url)
+            var next = state
+            guard !next.operations.contains(where: { $0.source == url && [.planned, .undoPlanned, .needsReview].contains($0.status) }) else {
+                throw ArchiveError("此文件有待核对的操作。")
+            }
+            if let index = next.suggestions.firstIndex(where: { $0.source == url && $0.fingerprint == fingerprint && [.pending, .skipped].contains($0.status) }) {
+                next.suggestions[index].status = .skipped
+            } else {
+                next.suggestions.append(ArchiveSuggestion(source: url, fingerprint: fingerprint, directory: nil,
+                    proposedName: url.lastPathComponent, reason: "已按用户要求跳过", executable: false,
+                    extractionNote: nil, version: next.version, status: .skipped))
+            }
+            var records = next.files ?? [:]
+            var record = records[url.path] ?? ArchiveFileRecord(path: url.path, fingerprint: fingerprint, originalName: url.lastPathComponent,
+                                                                 topic: "", renamed: false, reason: "", stage: .named)
+            record.fingerprint = fingerprint
+            record.processedAt = Date()
+            record.resolution = .unrecognized
+            record.reason = "已按用户要求跳过"
+            records[url.path] = record
+            next.files = records
+            try commit(next)
+        }
+    }
+
     func skip(_ ids: Set<UUID>) throws {
         var next = state
         for index in next.suggestions.indices where ids.contains(next.suggestions[index].id) && next.suggestions[index].status == .pending {

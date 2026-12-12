@@ -5,7 +5,12 @@ import UniformTypeIdentifiers
 @MainActor
 final class AppLanguageViewModel: ObservableObject {
     @Published var applications: [LanguageApplication] = []
-    @Published var selection: String?
+    @Published var selections: Set<String> = []
+    var selection: String? {
+        get { selections.count == 1 ? selections.first : nil }
+        set { selections = newValue.map { [$0] } ?? [] }
+    }
+    let batch = AppBatchOperation<String>()
     @Published var search = "" { didSet { reconcileSelection() } }
     @Published var filter: AppLanguageFilter = .all { didSet { reconcileSelection() } }
     @Published var selectedLanguage = ""
@@ -14,7 +19,7 @@ final class AppLanguageViewModel: ObservableObject {
     @Published var isSaving = false
     @Published var isRestarting = false
 
-    var isBusy: Bool { isSaving || isRestarting }
+    var isBusy: Bool { isSaving || isRestarting || batch.running }
     @Published var preferenceReadable = false
     @Published var warnings: [String] = []
     @Published var error: String?
@@ -34,9 +39,7 @@ final class AppLanguageViewModel: ObservableObject {
 
     func reconcileSelection() {
         let visible = filteredApplications
-        if !visible.contains(where: { $0.id == selection }) {
-            selection = visible.first?.id
-        }
+        selections.formIntersection(visible.map(\.id))
     }
 
     var selectedApp: LanguageApplication? { applications.first { $0.id == selection } }
@@ -67,6 +70,22 @@ final class AppLanguageViewModel: ObservableObject {
             selectedLanguage = savedLanguage
             preferenceReadable = true
         } catch { self.error = error.localizedDescription }
+    }
+
+    func apply(_ language: String?, to apps: [LanguageApplication], completion: @escaping () -> Void = {}) {
+        guard !isBusy, !isScanning else { return }
+        let byID = Dictionary(uniqueKeysWithValues: apps.map { ($0.id, $0) })
+        let service = service
+        batch.run(ids: apps.map(\.id), title: language == nil ? "恢复跟随系统" : "设置应用语言", operation: { id in
+            guard let app = byID[id] else { return }
+            if let language, !app.languages.contains(language) { throw AppBatchSkip("\(app.name) · 未声明该语言") }
+            do { try await Task.detached { try service.setLanguage(language, for: app) }.value }
+            catch { throw SystemToolError(message: "\(app.name) · \(error.localizedDescription)") }
+        }, completion: { [weak self] succeeded in
+            self?.selections.subtract(succeeded)
+            self?.loadPreference()
+            completion()
+        })
     }
 
     func save(restart: Bool = false) async {

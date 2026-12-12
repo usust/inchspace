@@ -49,18 +49,51 @@ nonisolated struct HostsService: Sendable {
         reindex(&document)
     }
 
-    func save(_ document: HostsDocument) throws {
+    enum BatchChange: Sendable { case enable, disable, delete }
+
+    /// Transform the selected mappings in one pass, retaining every unrelated line verbatim.
+    func change(_ action: BatchChange, ids: Set<UUID>, in document: inout HostsDocument) -> [HostEntry] {
+        var protected: [HostEntry] = []
+        document.lines = document.lines.compactMap { line in
+            guard var entry = line.entry, ids.contains(entry.id) else { return line }
+            guard !entry.isSystem else { protected.append(entry); return line }
+            if action == .delete { return nil }
+            let enabled = action == .enable
+            guard entry.enabled != enabled else { return line }
+            entry.enabled = enabled
+            return HostsLine(id: line.id, raw: parser.line(address: entry.address, hostnames: entry.hostnames, comment: entry.comment, enabled: enabled), entry: entry)
+        }
+        reindex(&document)
+        return protected
+    }
+
+    func appendImported(_ entries: [HostEntry], to document: inout HostsDocument) {
+        guard entries.contains(where: { !$0.isSystem }) else { return }
+        for entry in entries where !entry.isSystem {
+            let id = UUID()
+            let raw = parser.line(address: entry.address, hostnames: entry.hostnames, comment: entry.comment, enabled: entry.enabled)
+            let item = HostEntry(id: id, address: entry.address, hostnames: entry.hostnames, comment: entry.comment,
+                                 enabled: entry.enabled, isSystem: false, lineIndex: document.lines.count)
+            document.lines.append(HostsLine(id: id, raw: raw, entry: item))
+        }
+        document.endsWithNewline = true
+    }
+
+    func save(_ document: HostsDocument, replacing expected: String? = nil) throws {
+        if let expected, try load().rendered != expected { throw HostsError.changedOnDisk }
         let content = document.rendered
         try validateGenerated(content)
-        _ = try backupCurrent()
+        let original = try backupCurrent()
+        if let expected, try String(contentsOf: original, encoding: .utf8) != expected { throw HostsError.changedOnDisk }
         let stagingDirectory = FileManager.default.temporaryDirectory.appending(path: "inchspace-hosts-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: stagingDirectory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: stagingDirectory) }
         let staged = stagingDirectory.appending(path: "hosts")
         try Data(content.utf8).write(to: staged, options: [.atomic, .completeFileProtection])
         try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: staged.path)
-        let result = installWithAdministratorPrivileges(staged)
+        let result = installWithAdministratorPrivileges(staged, original: original)
         guard result.status == 0 else {
+            if result.output.contains("HostsChangedDuringAuthorization") { throw HostsError.changedOnDisk }
             if result.output.lowercased().contains("user canceled") || result.output.contains("-128") { throw HostsError.authorizationCancelled }
             throw HostsError.writeFailed(result.output.trimmingCharacters(in: .whitespacesAndNewlines))
         }
@@ -106,16 +139,17 @@ nonisolated struct HostsService: Sendable {
         for url in try backups().dropFirst(10) { try FileManager.default.removeItem(at: url) }
     }
 
-    private func installWithAdministratorPrivileges(_ staged: URL) -> (status: Int32, output: String) {
+    private func installWithAdministratorPrivileges(_ staged: URL, original: URL) -> (status: Int32, output: String) {
         // The script is constant and receives only an app-created temporary path. Hosts content
         // never enters AppleScript or a shell command, and the destination cannot be supplied by UI.
         let script = """
         on run argv
             set sourcePath to item 1 of argv
-            do shell script ("/usr/bin/install -o root -g wheel -m 0644 " & quoted form of sourcePath & " /private/etc/hosts") with administrator privileges
+            set originalPath to item 2 of argv
+            do shell script ("/usr/bin/cmp -s " & quoted form of originalPath & " /private/etc/hosts || { echo HostsChangedDuringAuthorization >&2; exit 1; }; /usr/bin/install -o root -g wheel -m 0644 " & quoted form of sourcePath & " /private/etc/hosts") with administrator privileges
         end run
         """
-        return run("/usr/bin/osascript", ["-e", script, staged.path])
+        return run("/usr/bin/osascript", ["-e", script, staged.path, original.path])
     }
 
     private func run(_ executable: String, _ arguments: [String]) -> (status: Int32, output: String) {

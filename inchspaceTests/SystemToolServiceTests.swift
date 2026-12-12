@@ -45,6 +45,18 @@ struct SystemToolServiceTests {
         #expect(result.last?.transport == "TCP")
     }
 
+    @Test func groupsTerminationByPIDButConfirmsAllItsPorts() {
+        let web = OccupiedPort(pid: 111, process: "Web", transport: "TCP", address: "*:8080")
+        let tls = OccupiedPort(pid: 111, process: "Web", transport: "TCP", address: "*:8443")
+        let ipv6 = OccupiedPort(pid: 111, process: "Web", transport: "TCP", address: "[::1]:8080")
+        let dns = OccupiedPort(pid: 222, process: "DNS", transport: "UDP", address: "127.0.0.1:5353")
+        let targets = PortProcessTarget.targets(for: [ipv6, dns, web], all: [web, tls, dns, ipv6])
+        #expect(targets.map(\.id) == [111, 222])
+        #expect(targets.first?.port == ipv6)
+        #expect(targets.first?.name == "Web（PID 111，2 个端口）")
+        #expect(Set(targets.first?.occupied ?? []) == [web, tls, ipv6])
+    }
+
     @Test func rejectsInvalidSleepTimesBeforeAuthorization() {
         var settings = SleepConfiguration()
         settings.batterySleep = -1

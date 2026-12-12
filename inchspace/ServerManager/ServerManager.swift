@@ -24,11 +24,13 @@ final class ServerManager: ObservableObject {
 
     private static let periodicChecksKey = "serverManager.periodicChecksEnabled"
     private let persistence: ServerPersistence
+    private let credentialStore: SSHCredentialStore
     private var periodicTask: Task<Void, Never>?
     private var didBootstrap = false
 
-    init(persistence: ServerPersistence = ServerPersistence()) {
+    init(persistence: ServerPersistence = ServerPersistence(), credentialStore: SSHCredentialStore? = nil) {
         self.persistence = persistence
+        self.credentialStore = credentialStore ?? SSHCredentialStore()
         periodicChecksEnabled = UserDefaults.standard.bool(forKey: Self.periodicChecksKey)
         do {
             let library = try persistence.loadOrMigrate()
@@ -73,7 +75,7 @@ final class ServerManager: ObservableObject {
     func add(_ server: Server, credential: SSHCredential, password: String?) {
         do {
             if credential.authentication == .password, let password {
-                try SSHCredentialStore.savePassword(password, for: server.id)
+                try credentialStore.savePassword(password, server.id)
             }
             servers.append(server)
             credentials.append(credential)
@@ -91,62 +93,96 @@ final class ServerManager: ObservableObject {
                 credentials.append(credential)
             }
             if credential.authentication == .password, let password {
-                try SSHCredentialStore.savePassword(password, for: server.id)
+                try credentialStore.savePassword(password, server.id)
             }
             try save()
         } catch { presentedError = ServerPresentedError(error) }
     }
 
-    func duplicate(_ source: Server) {
-        let id = UUID()
+    private func persistDuplicate(of source: Server) throws {
         var copy = source
-        copy.id = id
+        copy.id = UUID()
         copy.name += " 副本"
         copy.createdAt = Date()
-        copy.updatedAt = Date()
+        copy.updatedAt = copy.createdAt
         var credential = self.credential(for: source) ?? SSHCredential(serverID: source.id, authentication: .agent)
         credential.id = UUID()
-        credential.serverID = id
+        credential.serverID = copy.id
         copy.credentialID = credential.id
-        if credential.authentication == .password,
-           let password = try? RunnerServerCredentialStore.password(for: source.id) {
-            try? SSHCredentialStore.savePassword(password, for: id)
+        var updated = library
+        updated.servers.append(copy)
+        updated.credentials.append(credential)
+        let password = credential.authentication == .password ? credentialStore.storedPassword(source.id) : nil
+        do {
+            if let password { try credentialStore.savePassword(password, copy.id) }
+            try persistence.save(updated)
+        } catch {
+            if password != nil { credentialStore.deletePassword(copy.id) }
+            throw ServerPresentedError("\(source.name) · \(error.localizedDescription)")
         }
-        servers.append(copy)
-        credentials.append(credential)
-        persist()
+        credentials = updated.credentials
+        servers = updated.servers
     }
 
-    func delete(_ server: Server) {
-        SSHCredentialStore.deletePassword(for: server.id)
-        servers.removeAll { $0.id == server.id }
-        credentials.removeAll { $0.serverID == server.id }
-        history.removeAll { $0.serverID == server.id }
-        statuses[server.id] = nil
-        detectedSystems[server.id] = nil
-        favoriteServerIDs.remove(server.id)
-        persist()
+    var configurationFileURL: URL { persistence.fileURL }
+
+    enum AssetAction {
+        case duplicate, delete, favorite(Bool), move(UUID?), check
     }
 
-    func isFavorite(_ server: Server) -> Bool {
-        favoriteServerIDs.contains(server.id)
-    }
-
-    func toggleFavorite(_ server: Server) {
-        if favoriteServerIDs.contains(server.id) {
-            favoriteServerIDs.remove(server.id)
+    func apply(_ action: AssetAction, to server: Server) async throws {
+        if case .check = action {
+            await refreshStatus(for: server)
+            if statuses[server.id]?.availability == .error { throw ServerPresentedError("\(server.name) · 检测失败") }
         } else {
-            favoriteServerIDs.insert(server.id)
+            try editAsset(action, server: server)
         }
-        persist()
     }
 
-    func move(_ server: Server, to groupID: UUID?) {
-        guard let index = servers.firstIndex(where: { $0.id == server.id }) else { return }
-        servers[index].groupID = groupID
-        servers[index].updatedAt = Date()
-        persist()
+    private func editAsset(_ action: AssetAction, server: Server) throws {
+        guard let index = servers.firstIndex(where: { $0.id == server.id }) else { throw AppBatchSkip("\(server.name) · 服务器已移除") }
+        var updated = library
+        switch action {
+        case .duplicate: return try persistDuplicate(of: servers[index])
+        case .delete:
+            updated.servers.remove(at: index)
+            updated.credentials.removeAll { $0.serverID == server.id }
+            updated.history.removeAll { $0.serverID == server.id }
+            updated.favoriteServerIDs.removeAll { $0 == server.id }
+            updated.detectedSystems[server.id] = nil
+        case .favorite(let enabled):
+            guard isFavorite(server) != enabled else { return }
+            updated.favoriteServerIDs.removeAll { $0 == server.id }
+            if enabled { updated.favoriteServerIDs.append(server.id) }
+        case .move(let groupID):
+            guard groupID == nil || groups.contains(where: { $0.id == groupID }) else { throw ServerPresentedError("目标分组已移除") }
+            updated.servers[index].groupID = groupID
+            updated.servers[index].updatedAt = Date()
+        case .check: return
+        }
+        do { try persistence.save(updated) }
+        catch { throw ServerPresentedError("\(server.name) · \(error.localizedDescription)") }
+        servers = updated.servers
+        favoriteServerIDs = Set(updated.favoriteServerIDs)
+        if case .delete = action {
+            credentials = updated.credentials
+            history = updated.history
+            detectedSystems = updated.detectedSystems
+            statuses[server.id] = nil
+            credentialStore.deletePassword(server.id)
+        }
     }
+
+    private func applySingle(_ action: AssetAction, server: Server) {
+        do { try editAsset(action, server: server) }
+        catch { presentedError = ServerPresentedError(error) }
+    }
+
+    func duplicate(_ server: Server) { applySingle(.duplicate, server: server) }
+    func delete(_ server: Server) { applySingle(.delete, server: server) }
+    func isFavorite(_ server: Server) -> Bool { favoriteServerIDs.contains(server.id) }
+    func toggleFavorite(_ server: Server) { applySingle(.favorite(!isFavorite(server)), server: server) }
+    func move(_ server: Server, to groupID: UUID?) { applySingle(.move(groupID), server: server) }
 
     @discardableResult
     func createGroup(named rawName: String, parentID: UUID? = nil) -> ServerGroup? {
@@ -233,6 +269,7 @@ final class ServerManager: ObservableObject {
     }
 
     private func apply(_ status: ServerStatus, to serverID: UUID) {
+        guard servers.contains(where: { $0.id == serverID }) else { return }
         var resolved = status
         if let detectedSystem = status.detectedSystem {
             if detectedSystems[serverID] != detectedSystem {
@@ -544,23 +581,23 @@ final class ServerManager: ObservableObject {
         }
     }
 
-    private func sshCommand(for server: Server) -> String {
+    func sshCommand(for server: Server) -> String {
+        Self.sshCommand(server: server, credential: credential(for: server), jumpHost: servers.first { $0.id == server.jumpHostID })
+    }
+
+    static func sshCommand(server: Server, credential: SSHCredential?, jumpHost: Server?) -> String {
         var arguments = ["ssh"]
         if server.port != 22 { arguments += ["-p", String(server.port)] }
         if server.connectionTimeout > 0 { arguments += ["-o", "ConnectTimeout=\(server.connectionTimeout)"] }
         if server.keepAliveInterval > 0 { arguments += ["-o", "ServerAliveInterval=\(server.keepAliveInterval)"] }
-        if let credential = credential(for: server), credential.authentication == .sshKey, !credential.keyPath.isEmpty {
-            arguments += ["-i", shellQuote(credential.keyPath)]
+        if let credential, credential.authentication == .sshKey, !credential.keyPath.isEmpty {
+            arguments += ["-i", FileSyncTask.shellQuote(credential.keyPath)]
         }
-        if let jumpHostID = server.jumpHostID, let jump = servers.first(where: { $0.id == jumpHostID }) {
-            arguments += ["-J", shellQuote("\(jump.user)@\(jump.host):\(jump.port)")]
+        if let jump = jumpHost {
+            arguments += ["-J", FileSyncTask.shellQuote("\(jump.user)@\(jump.host):\(jump.port)")]
         }
-        arguments.append(shellQuote("\(server.user)@\(server.host)"))
+        arguments.append(FileSyncTask.shellQuote("\(server.user)@\(server.host)"))
         return arguments.joined(separator: " ")
-    }
-
-    private func shellQuote(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     private func recordConnection(_ serverID: UUID, result: ConnectionHistory.Result) {
@@ -574,8 +611,10 @@ final class ServerManager: ObservableObject {
         catch { presentedError = ServerPresentedError(error) }
     }
 
-    private func save() throws {
-        try persistence.save(ServerLibrary(
+    private func save() throws { try persistence.save(library) }
+
+    private var library: ServerLibrary {
+        ServerLibrary(
             servers: servers,
             groups: groups,
             tags: tags,
@@ -583,7 +622,7 @@ final class ServerManager: ObservableObject {
             history: history,
             favoriteServerIDs: Array(favoriteServerIDs),
             detectedSystems: detectedSystems
-        ))
+        )
     }
 }
 

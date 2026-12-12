@@ -160,9 +160,11 @@ final class TerminalContainerView: NSView {
 
     private func installMouseMonitor() {
         mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-            guard let self, event.window === self.window else { return event }
-            let point = self.convert(event.locationInWindow, from: nil)
-            if self.bounds.contains(point) { self.onActivate?() }
+            guard let self, let content = self.window?.contentView, event.window === self.window else { return event }
+            let point = content.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow
+            if let target = content.hitTest(point), target === self || target.isDescendant(of: self) {
+                self.onActivate?()
+            }
             return event
         }
     }
@@ -198,18 +200,4 @@ final class TerminalContainerView: NSView {
     private func ownsMount(for terminalView: LocalProcessTerminalView) -> Bool {
         Self.mountRecords[ObjectIdentifier(terminalView)]?.container === self
     }
-}
-
-/// Only the header's unoccupied background participates in window dragging.
-/// Interactive SwiftUI controls remain above this view and receive their own events.
-struct TerminalWindowDragRegion: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSView {
-        TerminalWindowDragRegionView(frame: .zero)
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {}
-}
-
-private final class TerminalWindowDragRegionView: NSView {
-    override var mouseDownCanMoveWindow: Bool { true }
 }

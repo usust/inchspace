@@ -54,6 +54,12 @@ final class LaunchpadDragCoordinator: ObservableObject {
         )
     }
 
+    func enterEditing() {
+        guard state.phase == .idle || state.phase == .pressing else { return }
+        cancelPress()
+        state = LaunchDragState(phase: .editing)
+    }
+
     func beginPress(entryID: UUID, location: CGPoint) {
         guard state.phase == .idle else { return }
         longPressTask?.cancel()

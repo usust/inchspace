@@ -50,42 +50,45 @@ struct XenAdvancedEditor: View {
     @State private var message: String?
     private struct Entry: Identifiable { let id = UUID(); var key: String; var value: String }
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            AppFeatureTitle("高级配置", subtitle: vm.name, subtitleLineLimit: 1)
-            Picker("配置类型", selection: $field) {
-                Text("平台").tag("platform"); Text("启动参数").tag("HVM_boot_params"); Text("其他配置").tag("other_config"); Text("主机与标签").tag("placement")
-            }.pickerStyle(.segmented).labelsHidden().disabled(saving)
-            if field == "placement" {
-                Form {
-                    Picker("首选主机", selection: $hostID) {
-                        Text("自动选择").tag("OpaqueRef:NULL")
-                        ForEach(store.state(cluster.id).records[.host] ?? []) { Text($0.name).tag($0.id) }
-                    }
-                    TextField("启动延迟（秒）", value: $delay, format: .number)
-                    TextField("标签（以逗号分隔）", text: $tags)
-                }.formStyle(.grouped).scrollContentBackground(.hidden)
-            } else {
-                Text("平台与启动参数仅在虚拟机关机后修改。").font(.caption).foregroundStyle(.secondary)
-                ScrollView {
-                    VStack(spacing: 10) {
-                        ForEach($rows) { $row in
-                            HStack {
-                                TextField("键", text: $row.key).frame(maxWidth: 180)
-                                TextField("值", text: $row.value)
-                                Button(role: .destructive) { rows.removeAll { $0.id == row.id } } label: { Image(systemName: "minus.circle") }
+        AppEditorSheet("高级配置", subtitle: vm.name, width: AppTokens.sheetWide) {
+            VStack(alignment: .leading, spacing: AppTokens.rowGap) {
+                Picker("配置类型", selection: $field) {
+                    Text("平台").tag("platform"); Text("启动参数").tag("HVM_boot_params"); Text("其他配置").tag("other_config"); Text("主机与标签").tag("placement")
+                }.pickerStyle(.segmented).labelsHidden().disabled(saving)
+                if field == "placement" {
+                    Form {
+                        Picker("首选主机", selection: $hostID) {
+                            Text("自动选择").tag("OpaqueRef:NULL")
+                            ForEach(store.state(cluster.id).records[.host] ?? []) { Text($0.name).tag($0.id) }
+                        }
+                        TextField("启动延迟（秒）", value: $delay, format: .number)
+                        TextField("标签（以逗号分隔）", text: $tags)
+                    }.formStyle(.grouped).scrollContentBackground(.hidden)
+                } else {
+                    Text("平台与启动参数仅在虚拟机关机后修改。").font(.caption).foregroundStyle(.secondary)
+                    ScrollView {
+                        VStack(spacing: 12) {
+                            ForEach($rows) { $row in
+                                HStack {
+                                    TextField("键", text: $row.key).frame(maxWidth: 180)
+                                    TextField("值", text: $row.value)
+                                    Button(role: .destructive) { rows.removeAll { $0.id == row.id } } label: { Image(systemName: "minus.circle") }
+                                        .accessibilityLabel("移除字段\(row.key)").help("移除此字段")
+                                }
                             }
                         }
                     }
+                    Button("添加字段", systemImage: "plus") { rows.append(Entry(key: "", value: "")) }.disabled(saving)
                 }
-                Button("添加字段", systemImage: "plus") { rows.append(Entry(key: "", value: "")) }.disabled(saving)
+                if let message { AppBanner(message, severity: .error) }
             }
-            if let message { XenInlineError(message: message) }
-            HStack {
-                Spacer(); Button("取消", role: .cancel) { dismiss() }.disabled(saving)
-                Button(saving ? "正在保存…" : "保存") { save() }.buttonStyle(.glassProminent).disabled(saving || (field != "placement" && vm.state != "Halted"))
-            }
-        }.padding(24).frame(width: 640, height: 460).interactiveDismissDisabled(saving)
-        .background(AppPageBackground())
+            .frame(minHeight: 285)
+            .padding([.horizontal, .bottom], AppTokens.compactMargin)
+        } footer: {
+            Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
+            Button(saving ? "正在保存…" : "保存") { save() }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(saving || (field != "placement" && vm.state != "Halted"))
+        }.interactiveDismissDisabled(saving)
+
         .onAppear {
             populate(); hostID = vm["affinity"].string.isEmpty ? "OpaqueRef:NULL" : vm["affinity"].string
             delay = Int(vm["start_delay"].string) ?? 0; tags = vm["tags"].array.map(\.string).joined(separator: ", ")

@@ -13,6 +13,7 @@ struct ParsedEnvironmentDefinition: Hashable, Sendable {
 
 struct ParsedShellEnvironment: Sendable {
     let definitions: [ParsedEnvironmentDefinition]
+    let declaredNames: Set<String>
     let newline: String
     let lines: [String]
 }
@@ -31,6 +32,7 @@ nonisolated enum ShellEnvironmentParser {
         let newline = content.contains("\r\n") ? "\r\n" : "\n"
         let lines = content.components(separatedBy: newline)
         var definitions: [ParsedEnvironmentDefinition] = []
+        var declaredNames = Set<String>()
         var pending: [String: (rawValue: String, line: Int, managed: Bool)] = [:]
         var values = inheritedEnvironment
         var insideManagedBlock = false
@@ -62,6 +64,7 @@ nonisolated enum ShellEnvironmentParser {
             if trimmed.hasPrefix(disabledPrefix) {
                 let original = String(trimmed.dropFirst(disabledPrefix.count))
                 if let assignment = assignment(in: original) {
+                    declaredNames.insert(assignment.name)
                     definitions.append(ParsedEnvironmentDefinition(
                         name: assignment.name,
                         value: decode(assignment.rawValue, environment: values),
@@ -78,6 +81,7 @@ nonisolated enum ShellEnvironmentParser {
             guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { continue }
 
             if let assignment = assignment(in: line) {
+                declaredNames.insert(assignment.name)
                 let value = decode(assignment.rawValue, environment: values)
                 values[assignment.name] = value
                 if assignment.exported {
@@ -98,6 +102,7 @@ nonisolated enum ShellEnvironmentParser {
             }
 
             if let names = standaloneExportNames(in: line) {
+                declaredNames.formUnion(names)
                 for name in names {
                     guard let assignment = pending[name] else { continue }
                     definitions.append(ParsedEnvironmentDefinition(
@@ -113,11 +118,34 @@ nonisolated enum ShellEnvironmentParser {
                 }
             }
         }
-        return ParsedShellEnvironment(definitions: definitions, newline: newline, lines: lines)
+        return ParsedShellEnvironment(definitions: definitions, declaredNames: declaredNames, newline: newline, lines: lines)
     }
 
     static func escapeValue(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// Read .env as literal data. Imported shell expressions are never evaluated or sourced.
+    static func declarations(_ text: String) throws -> [(name: String, value: String)] {
+        var result: [(name: String, value: String)] = []
+        var seen = Set<String>()
+        guard text.utf8.count <= 2 * 1_024 * 1_024, !text.contains("\0") else { throw EnvironmentServiceError.invalidImport(1) }
+        for (offset, line) in text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n").enumerated() {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+            guard let parsed = assignment(in: trimmed), seen.insert(parsed.name).inserted else { throw EnvironmentServiceError.invalidImport(offset + 1) }
+            var quote: Character?
+            var escaped = false
+            for character in parsed.rawValue {
+                if escaped { escaped = false; continue }
+                if character == "\\", quote != "'" { escaped = true }
+                else if character == "'" || character == "\"" { quote = quote == character ? nil : (quote ?? character) }
+            }
+            guard quote == nil, !escaped else { throw EnvironmentServiceError.invalidImport(offset + 1) }
+            result.append((parsed.name, decode(parsed.rawValue, environment: [:], expandsVariables: false)))
+        }
+        guard !result.isEmpty else { throw EnvironmentServiceError.invalidImport(1) }
+        return result
     }
 
     private static func assignment(in line: String) -> (name: String, rawValue: String, exported: Bool)? {
@@ -157,7 +185,7 @@ nonisolated enum ShellEnvironmentParser {
         return line
     }
 
-    private static func decode(_ rawValue: String, environment: [String: String]) -> String {
+    private static func decode(_ rawValue: String, environment: [String: String], expandsVariables: Bool = true) -> String {
         let input = rawValue.trimmingCharacters(in: .whitespaces)
         var value = ""
         var index = input.startIndex
@@ -180,7 +208,7 @@ nonisolated enum ShellEnvironmentParser {
                 else { value.append(character); index = next }
                 continue
             }
-            if character == "$", quote != "'" {
+            if character == "$", quote != "'", expandsVariables {
                 let next = input.index(after: index)
                 if next < input.endIndex, input[next] == "{" {
                     let nameStart = input.index(after: next)
@@ -204,6 +232,7 @@ nonisolated enum ShellEnvironmentParser {
             value.append(character)
             index = input.index(after: index)
         }
+        guard expandsVariables else { return value }
         if value == "~" { return environment["HOME"] ?? NSHomeDirectory() }
         if value.hasPrefix("~/") {
             return (environment["HOME"] ?? NSHomeDirectory()) + String(value.dropFirst())

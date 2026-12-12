@@ -387,6 +387,7 @@ final class LaunchpadLayoutEngineTests: XCTestCase {
         )
 
         let group = try XCTUnwrap(repository.groups(in: .application).first)
+        XCTAssertEqual(group.name, "应用组")
         XCTAssertEqual(group.itemIDs, [items[1].id, items[0].id])
         XCTAssertEqual(repository.rootEntries(in: .application).count, 3)
         XCTAssertEqual(
@@ -582,12 +583,13 @@ final class LaunchpadLayoutEngineTests: XCTestCase {
         XCTAssertEqual(remainingItems.map(\.orderIndex), [0, 1])
     }
 
-    func testJiggleProfileIsStableAndVariesByIdentifier() throws {
-        let firstID = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000001"))
-        let secondID = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000002"))
-
-        XCTAssertEqual(LaunchpadJiggleProfile(id: firstID), LaunchpadJiggleProfile(id: firstID))
-        XCTAssertNotEqual(LaunchpadJiggleProfile(id: firstID), LaunchpadJiggleProfile(id: secondID))
+    func testKeyboardCanEnterAndExitEditingWithoutHoldingPointer() {
+        let coordinator = LaunchpadDragCoordinator()
+        coordinator.enterEditing()
+        XCTAssertTrue(coordinator.state.isEditing)
+        XCTAssertFalse(coordinator.state.isDragging)
+        coordinator.reset()
+        XCTAssertEqual(coordinator.state.phase, .idle)
     }
 
     func testCancelRestoresOriginalSnapshot() throws {

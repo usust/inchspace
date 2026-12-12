@@ -5,26 +5,6 @@ import XCTest
 
 @MainActor
 final class AppLanguageLayoutTests: XCTestCase {
-    func testWideBreakpointBudgetsTheMaximumListWidth() {
-        let threshold = AppLanguageLayout.wideMinimumWidth
-        XCTAssertFalse(AppLanguageLayout.isWide(width: 619))
-        XCTAssertFalse(AppLanguageLayout.isWide(width: 699))
-        XCTAssertFalse(AppLanguageLayout.isWide(width: threshold - 1))
-        XCTAssertTrue(AppLanguageLayout.isWide(width: threshold))
-        XCTAssertGreaterThanOrEqual(threshold - AppLanguageLayout.listMaximumWidth - 1,
-                                    AppLanguageLayout.detailMinimumWidth)
-    }
-
-    func testCompactListLeavesSpaceForDetail() {
-        for height: CGFloat in [0, 100, 300, 440, 560, 800, 2000] {
-            let listHeight = AppLanguageLayout.listHeight(availableHeight: height)
-            XCTAssertTrue(listHeight.isFinite)
-            XCTAssertGreaterThanOrEqual(listHeight, 0)
-            XCTAssertLessThanOrEqual(listHeight, 280)
-            XCTAssertLessThanOrEqual(listHeight, height * 0.42)
-        }
-    }
-
     func testWorkbenchFitsNarrowAndWideViewportsWithoutScanning() {
         for populated in [false, true] {
             let model = makeModel(populated: populated)
@@ -32,8 +12,8 @@ final class AppLanguageLayoutTests: XCTestCase {
             let window = makeWindow(host: host)
             defer { window.close() }
 
-            for width: CGFloat in [619, 660, 699, AppLanguageLayout.wideMinimumWidth - 1,
-                                   AppLanguageLayout.wideMinimumWidth, 956, 1280, 619] {
+            for width: CGFloat in [619, 660, 699, AppTokens.inspectorBreakpoint - 1,
+                                   AppTokens.inspectorBreakpoint, 956, 1280, 619] {
                 window.setContentSize(NSSize(width: width, height: 560))
                 layout(host)
                 XCTAssertEqual(host.bounds.width, width, accuracy: 1)
@@ -100,7 +80,7 @@ final class AppLanguageLayoutTests: XCTestCase {
 
     private func assertScrollViewsFit(_ host: NSView, file: StaticString = #filePath, line: UInt = #line) {
         let scrollViews = descendants(of: host).compactMap { $0 as? NSScrollView }
-        XCTAssertGreaterThanOrEqual(scrollViews.count, 2, file: file, line: line)
+        XCTAssertGreaterThanOrEqual(scrollViews.count, 1, file: file, line: line)
         for scrollView in scrollViews {
             let rect = scrollView.convert(scrollView.bounds, to: host)
             XCTAssertGreaterThanOrEqual(rect.minX, -1, file: file, line: line)

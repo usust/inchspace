@@ -12,7 +12,7 @@ struct PythonScriptSheet: View {
     @State private var errorMessage: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 20) {
             AppFeatureTitle("运行 Python 脚本")
             Text("使用“\(environment.name)”环境，在其工作目录中运行，结束后保留终端和输出。")
                 .foregroundStyle(.secondary)
@@ -29,7 +29,7 @@ struct PythonScriptSheet: View {
             TextEditor(text: $arguments).font(.body.monospaced())
                 .scrollContentBackground(.hidden)
                 .frame(height: 88).padding(8)
-                .appSurface(cornerRadius: 10)
+                .appSurface(cornerRadius: AppTokens.radiusControl)
                 .accessibilityLabel("脚本参数")
             Picker("运行终端", selection: $target) {
                 ForEach(PythonTerminalTarget.allCases) { Text($0.title).tag($0) }
@@ -39,10 +39,10 @@ struct PythonScriptSheet: View {
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("运行", systemImage: "play") { run() }
-                    .buttonStyle(.glassProminent).keyboardShortcut(.defaultAction).disabled(scriptPath.isEmpty)
+                    .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(scriptPath.isEmpty)
             }
         }.padding(24).frame(minWidth: 460, idealWidth: 560)
-            .background(AppPageBackground())
+
             .onAppear { target = environment.terminalTarget }
     }
 

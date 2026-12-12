@@ -17,84 +17,47 @@ struct XenClusterEditor: View {
         self.saved = saved
     }
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            AppFeatureTitle(isEditing ? "编辑 Xen 集群" : "添加 Xen 集群", subtitle: "XCP-ng / XenServer")
-            Form {
-                TextField("名称", text: $cluster.name)
-                TextField("管理地址", text: $cluster.address, prompt: Text("https://192.168.1.10"))
-                    .autocorrectionDisabled()
-                TextField("用户名", text: $cluster.username)
-                SecureField(isEditing ? "密码（留空保留）" : "密码", text: $password)
-                DisclosureGroup("高级选项", isExpanded: $advanced) {
-                    Toggle("启动 inchspace 时连接", isOn: $cluster.connectsOnLaunch)
-                    Toggle("断线后尝试重新连接", isOn: $cluster.reconnectsAutomatically)
-                    Toggle("允许不受信任的服务器证书", isOn: $cluster.allowsUntrustedCertificate)
-                    if cluster.allowsUntrustedCertificate {
-                        Text("仅对此连接生效。请确认管理地址来自可信网络。")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                if cluster.address.lowercased().hasPrefix("http:") {
-                    Text("HTTP 会以明文传输管理凭据。建议使用 HTTPS。")
-                        .font(.caption).foregroundStyle(.orange)
-                }
-            }
-            .formStyle(.grouped)
-            .scrollContentBackground(.hidden)
-            if let message { Text(message).font(.callout).foregroundStyle(.red).textSelection(.enabled) }
-            HStack {
-                Spacer()
-                Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(isEditing ? "保存" : "添加并连接") {
-                    do {
-                        try store.save(cluster, password: isEditing && password.isEmpty ? nil : password)
-                        saved(cluster)
-                        dismiss()
-                    } catch { message = error.localizedDescription }
-                }
-                .buttonStyle(.glassProminent)
-                .keyboardShortcut(.defaultAction)
-                .disabled(cluster.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (!isEditing && password.isEmpty))
-            }
-        }
-        .padding(24)
-        .frame(width: 500, height: 480)
-        .background(AppPageBackground())
-    }
-}
-
-struct XenClusterSection: View {
-    @ObservedObject var store: XenStore
-    let open: (XenCluster) -> Void
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Xen 集群").font(.headline)
-            ForEach(store.clusters) { cluster in
-                Button { open(cluster) } label: {
-                    HStack(spacing: 14) {
-                        AppIconTile(symbol: "square.stack.3d.up", size: 42)
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(cluster.name).font(.headline).foregroundStyle(.primary)
-                            Text(cluster.address).font(.callout).foregroundStyle(.secondary)
-                            if store.state(cluster.id).updatedAt != nil {
-                                let state = store.state(cluster.id)
-                                Text("\(state.records[.host]?.count ?? 0) 台主机 · \(state.records[.vm]?.count ?? 0) 台虚拟机\(state.connected ? "" : " · 上次连接数据")")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
+        AppEditorSheet(isEditing ? "编辑 Xen 集群" : "添加 Xen 集群", subtitle: "XCP-ng / XenServer", width: AppTokens.sheetCompact) {
+            VStack(alignment: .leading, spacing: AppTokens.rowGap) {
+                Form {
+                    TextField("名称", text: $cluster.name)
+                    TextField("管理地址", text: $cluster.address, prompt: Text("https://192.168.1.10"))
+                        .autocorrectionDisabled()
+                    TextField("用户名", text: $cluster.username)
+                    SecureField(isEditing ? "密码（留空保留）" : "密码", text: $password)
+                    DisclosureGroup("高级选项", isExpanded: $advanced) {
+                        Toggle("启动 inchspace 时连接", isOn: $cluster.connectsOnLaunch)
+                        Toggle("断线后尝试重新连接", isOn: $cluster.reconnectsAutomatically)
+                        Toggle("允许不受信任的服务器证书", isOn: $cluster.allowsUntrustedCertificate)
+                        if cluster.allowsUntrustedCertificate {
+                            Text("仅对此连接生效。请确认管理地址来自可信网络。")
+                                .font(.caption).foregroundStyle(.secondary)
                         }
-                        Spacer()
-                        Label(store.state(cluster.id).connected ? "已连接" : "未连接", systemImage: "circle.fill")
-                            .font(.caption).foregroundStyle(store.state(cluster.id).connected ? .green : .secondary)
-                        Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
                     }
-                    .padding(18)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .appSurface()
-                    .contentShape(RoundedRectangle(cornerRadius: 16))
+                    if cluster.address.lowercased().hasPrefix("http:") {
+                        Text("HTTP 会以明文传输管理凭据。建议使用 HTTPS。")
+                            .font(.caption).foregroundStyle(.orange)
+                    }
                 }
-                .buttonStyle(AppCardButtonStyle())
-                .accessibilityLabel("\(cluster.name)，Xen 集群，\(store.state(cluster.id).connected ? "已连接" : "未连接")")
+                .formStyle(.grouped)
+                .scrollContentBackground(.hidden)
+                if let message { AppBanner(message, severity: .error) }
             }
+            .frame(minHeight: 290)
+            .padding([.horizontal, .bottom], AppTokens.compactMargin)
+        } footer: {
+            Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+            Button(isEditing ? "保存" : "添加并连接") {
+                do {
+                    try store.save(cluster, password: isEditing && password.isEmpty ? nil : password)
+                    saved(cluster)
+                    dismiss()
+                } catch { message = error.localizedDescription }
+            }
+            .buttonStyle(.borderedProminent)
+            .keyboardShortcut(.defaultAction)
+            .disabled(cluster.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (!isEditing && password.isEmpty))
         }
+
     }
 }

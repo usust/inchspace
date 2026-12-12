@@ -5,14 +5,10 @@ struct TerminalAISettingsSection: View {
     @State private var editor: ProviderEditorRequest?
     @State private var providerMessage: ModelMessage?
 
-    var isVisible = true
-
     var body: some View {
         Group {
-            if isVisible {
-                providerSettings
-                safetySettings
-            }
+            providerSettings
+            safetySettings
         }
         .sheet(item: $editor) { request in
             TerminalAIProviderEditor(settings: settings, provider: request.provider, isNew: request.isNew)
@@ -21,31 +17,9 @@ struct TerminalAISettingsSection: View {
 
     private var providerSettings: some View {
         Section("AI 服务") {
-            VStack(alignment: .leading, spacing: 12) {
-                ViewThatFits(in: .horizontal) {
-                    HStack {
-                        Text("选择 AI 提供商").font(.headline)
-                        Spacer(minLength: 12)
-                        addProviderButton
-                    }
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("选择 AI 提供商").font(.headline)
-                        addProviderButton
-                    }
-                }
-
-                VStack(spacing: 8) {
-                    ForEach(settings.providerProfiles) { provider in providerCard(provider) }
-                }
-
-                if let providerMessage {
-                    Label(providerMessage.text, systemImage: "exclamationmark.triangle")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .padding(.vertical, 6)
+            ForEach(settings.providerProfiles) { provider in providerCard(provider) }
+            addProviderButton
+            if let providerMessage { AppBanner(providerMessage.text, severity: .error) }
         }
     }
 
@@ -69,7 +43,7 @@ struct TerminalAISettingsSection: View {
         let service = provider.configuration.service
         let isSelected = settings.activeProviderID == provider.id
         let isConfigured = (try? provider.configuration.validated()) != nil
-        return HStack(spacing: 10) {
+        return HStack(spacing: 12) {
             Button {
                 do {
                     try settings.activateProvider(id: provider.id)
@@ -79,7 +53,7 @@ struct TerminalAISettingsSection: View {
                 }
             } label: {
                 HStack(spacing: 12) {
-                    AppIconTile(symbol: service.cardSymbol, color: isSelected ? AppPalette.pine : AppPalette.slate, size: 34)
+                    AppIconTile(symbol: service.cardSymbol, size: 32)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(provider.name).font(.body.weight(.semibold)).lineLimit(1)
                         Text(provider.configuration.model.isEmpty ? service.cardDescription : provider.configuration.model)
@@ -89,7 +63,7 @@ struct TerminalAISettingsSection: View {
                     if isSelected || !isConfigured {
                         Text(isConfigured ? "已启用" : "未配置")
                             .font(.caption.weight(.medium))
-                            .foregroundStyle(isConfigured ? AppPalette.pine : .secondary)
+                            .foregroundStyle(isConfigured ? Color.accentColor : .secondary)
                     }
                 }
                 .contentShape(Rectangle())
@@ -102,18 +76,11 @@ struct TerminalAISettingsSection: View {
                 providerMessage = nil
                 editor = ProviderEditorRequest(provider: provider, isNew: false)
             }
-            .buttonStyle(.glass)
+            .buttonStyle(.bordered)
             .accessibilityLabel("\(provider.name) 详情")
             .accessibilityIdentifier("ai.providerDetails.\(provider.id)")
         }
-        .padding(12)
-        .appSurface(cornerRadius: 12)
-        .overlay {
-            if isSelected {
-                RoundedRectangle(cornerRadius: 12).strokeBorder(AppPalette.pine.opacity(0.60), lineWidth: 1)
-                    .allowsHitTesting(false)
-            }
-        }
+        .padding(.vertical, 4)
     }
 
     private var safetySettings: some View {
@@ -134,6 +101,7 @@ struct TerminalAISettingsSection: View {
                 )
             }
             .disabled(!settings.terminalContextEnabled)
+            .help("启用终端上下文后可附带最近输出")
 
             Toggle(isOn: $settings.secretRedactionEnabled) {
                 SettingsPreferenceLabel(
@@ -180,6 +148,7 @@ private struct TerminalAIProviderEditor: View {
     @State private var models: [String] = []
     @State private var isFetchingModels = false
     @State private var modelMessage: ModelMessage?
+    @State private var confirmsKeyRemoval = false
     @State private var modelFetchTask: Task<Void, Never>?
 
     init(settings: TerminalAISettings, provider: TerminalAIProviderProfile, isNew: Bool) {
@@ -191,17 +160,10 @@ private struct TerminalAIProviderEditor: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                AppIconTile(symbol: draft.service.cardSymbol, size: 36)
-                AppFeatureTitle(isNew ? "新增提供商" : "提供商详情", subtitle: isNew ? nil : name, subtitleLineLimit: 1)
-                Spacer()
-            }
-            .appFeatureHeaderBackground()
-
+        AppEditorSheet(isNew ? "新增提供商" : "提供商详情") {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    VStack(alignment: .leading, spacing: 7) {
+                    VStack(alignment: .leading, spacing: 8) {
                         Label("名称", systemImage: "tag")
                             .font(.system(.subheadline, weight: .medium))
                         TextField("提供商名称", text: $name, prompt: Text("例如：工作用 AI"))
@@ -217,7 +179,7 @@ private struct TerminalAIProviderEditor: View {
                         }
                     }
 
-                    VStack(alignment: .leading, spacing: 7) {
+                    VStack(alignment: .leading, spacing: 8) {
                         Label("Base URL", systemImage: "globe")
                             .font(.system(.subheadline, weight: .medium))
                         TextField("Base URL", text: $draft.baseURL, prompt: Text("https://api.example.com/v1"))
@@ -244,27 +206,23 @@ private struct TerminalAIProviderEditor: View {
                 }
                 .padding(24)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .disabled(isFetchingModels)
             }
-
-            Divider()
-
-            HStack {
-                Text("保存后将启用此提供商")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("取消") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Button(isNew ? "添加并启用" : "保存配置", action: saveConfiguration)
-                    .buttonStyle(.glassProminent)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(isFetchingModels || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (try? draft.validated()) == nil)
-            }
-            .padding(20)
+        } footer: {
+            Text("保存后将启用此提供商")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Button("取消") { dismiss() }
+                .keyboardShortcut(.cancelAction)
+            Button(isNew ? "添加并启用" : "保存配置", action: saveConfiguration)
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(isFetchingModels || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (try? draft.validated()) == nil)
         }
-        .frame(minWidth: 460, idealWidth: 580, minHeight: 370, idealHeight: 490)
-        .background(AppPageBackground())
+        .frame(height: 480)
+        .confirmationDialog("移除“\(name)”的 API Key？", isPresented: $confirmsKeyRemoval) {
+            Button("移除密钥", role: .destructive, action: removeKey)
+        } message: { Text("将从本机钥匙串移除此服务地址的密钥。共用该地址的提供商需要重新填写密钥。") }
         .onAppear(perform: resetEndpointState)
         .onChange(of: draft.service) { oldService, service in
             if name.isEmpty || name == oldService.cardTitle { name = service.cardTitle }
@@ -277,7 +235,7 @@ private struct TerminalAIProviderEditor: View {
     }
 
     private var apiKeyField: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Label("API Key", systemImage: "key")
                     .font(.system(.subheadline, weight: .medium))
@@ -288,7 +246,7 @@ private struct TerminalAIProviderEditor: View {
                             .font(.caption)
                             .foregroundStyle(.green)
                     }
-                    Button("移除", action: removeKey)
+                    Button("移除密钥…") { confirmsKeyRemoval = true }
                         .buttonStyle(.borderless)
                         .font(.caption)
                 }
@@ -306,7 +264,7 @@ private struct TerminalAIProviderEditor: View {
     }
 
     private var modelField: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 8) {
             Label("模型", systemImage: "cpu")
                 .font(.system(.subheadline, weight: .medium))
             ViewThatFits(in: .horizontal) {
@@ -352,7 +310,7 @@ private struct TerminalAIProviderEditor: View {
             modelFetchTask = Task { await fetchModels() }
         } label: {
             if isFetchingModels {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text("获取中…")
                 }
@@ -365,6 +323,7 @@ private struct TerminalAIProviderEditor: View {
     }
 
     private func resetEndpointState() {
+        modelFetchTask?.cancel()
         apiKeyDraft = ""
         models = []
         modelMessage = nil

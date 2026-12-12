@@ -330,6 +330,17 @@ final class XenHTTPProtocolTests: XCTestCase {
 
 @MainActor
 final class XenStoreTests: XCTestCase {
+    func testBatchPowerRejectsDisconnectedClusterBeforeSubmission() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = XenStore(persistence: XenPersistence(url: root.appendingPathComponent("xen.json")), credentials: XenMemoryCredentials(), alerts: XenAlertCenter(url: root.appendingPathComponent("alerts.json")), observesEvents: false, transportFactory: { _ in XCTFail("Unexpected transport"); return XenScriptedTransport([]) })
+        do {
+            try await store.batchPower(UUID(), pool: "originalPool", record: vmRecord(state: "Halted", allowed: ["start"]), action: .start)
+            XCTFail("A disconnected cluster cannot submit VM operations")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("集群连接已改变")) }
+        XCTAssertTrue(store.activities.isEmpty)
+    }
+
     func testSavingClusterDoesNotConnectAndUsesSeparateCredentialStore() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }

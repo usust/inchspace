@@ -6,12 +6,10 @@ struct AICopilotSidebar: View {
     @ObservedObject var conversation: TerminalAIConversation
     @ObservedObject var settings: TerminalAISettings
     let session: TerminalSession
-    @State private var draft = ""
     @State private var followsLatest = true
     @State private var isUserScrolling = false
     @FocusState private var composerFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     init(controller: TerminalAICopilotController, session: TerminalSession) {
         self.controller = controller
@@ -30,22 +28,14 @@ struct AICopilotSidebar: View {
             conversationContent
             composer
         }
-        .frame(minWidth: 320, idealWidth: settings.sidebarWidth, maxWidth: 520)
-        .background {
-            if reduceTransparency { Color(nsColor: .windowBackgroundColor) }
-            else { Rectangle().fill(.regularMaterial) }
-        }
-        .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { width in
-            guard width >= 320, width <= 520, abs(settings.sidebarWidth - width) > 1 else { return }
-            settings.sidebarWidth = width
-        }
+        .frame(maxWidth: .infinity)
     }
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 10) {
-                AppIconTile(symbol: "sparkles", size: 34)
-                VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 12) {
+                AppIconTile(symbol: "sparkles", size: 32)
+                VStack(alignment: .leading, spacing: 4) {
                     Text("AI 助手").font(.headline)
                     if conversation.isStreaming {
                         Text("正在回答…").font(.caption).foregroundStyle(.secondary)
@@ -57,17 +47,10 @@ struct AICopilotSidebar: View {
                     followsLatest = true
                     composerFocused = true
                 } label: { Image(systemName: "square.and.pencil") }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
                     .buttonBorderShape(.circle)
                     .help("新对话")
                     .accessibilityLabel("新对话")
-                Button {
-                    controller.isSidebarVisible = false
-                } label: { Image(systemName: "xmark") }
-                    .buttonStyle(.glass)
-                    .buttonBorderShape(.circle)
-                    .help("关闭 AI 助手")
-                    .accessibilityLabel("关闭 AI 助手")
             }
             HStack(spacing: 8) {
                 Label(session.kind.isRemote ? remoteLabel : "本地终端", systemImage: session.kind.symbol)
@@ -100,7 +83,7 @@ struct AICopilotSidebar: View {
                     if let error = conversation.errorMessage { errorView(error) }
                     Color.clear.frame(height: 1).id("conversation-bottom")
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 16)
                 .padding(.vertical, 8)
                 .padding(.bottom, followsLatest ? 0 : 40)
             }
@@ -127,7 +110,7 @@ struct AICopilotSidebar: View {
                             proxy.scrollTo("conversation-bottom", anchor: .bottom)
                         }
                     }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
                     .buttonBorderShape(.capsule)
                     .padding(.bottom, 8)
                 }
@@ -148,18 +131,18 @@ struct AICopilotSidebar: View {
 
     private func suggestion(_ title: String, symbol: String) -> some View {
         Button {
-            draft = title
+            conversation.draft = title
             composerFocused = true
         } label: {
-            HStack(spacing: 10) {
+            HStack(spacing: 12) {
                 Image(systemName: symbol).frame(width: 18).foregroundStyle(Color.accentColor)
                 Text(title).font(.callout.weight(.medium))
                 Spacer(minLength: 0)
                 Image(systemName: "arrow.up.left").font(.caption).foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 16)
             .frame(height: 40)
-            .appSurface(cornerRadius: 12)
+            .appSurface(cornerRadius: AppTokens.radiusCard)
         }
         .buttonStyle(AppCardButtonStyle())
     }
@@ -178,19 +161,19 @@ struct AICopilotSidebar: View {
                         .disabled(isBusy)
                 }
             }
-            .buttonStyle(.glass).controlSize(.small)
+            .buttonStyle(.bordered).controlSize(.small)
         }
-        .padding(14)
+        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .appSurface()
     }
 
     private var composer: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 8) {
                 contextChip
                 if let selection = conversation.attachedSelection {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         Label("已附加选区 · \(max(1, selection.split(separator: "\n").count)) 行", systemImage: "text.quote")
                             .lineLimit(1)
                         Spacer(minLength: 0)
@@ -200,24 +183,24 @@ struct AICopilotSidebar: View {
                     }
                     .font(.caption)
                     .padding(8)
-                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: AppTokens.radiusControl))
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom)))
                 }
             }
-            TextField("描述你想完成的事…", text: $draft, axis: .vertical)
+            TextField("描述你想完成的事…", text: $conversation.draft, axis: .vertical)
                 .textFieldStyle(.plain)
                 .font(.callout)
                 .lineLimit(2...6)
                 .focused($composerFocused)
                 .onKeyPress(phases: .down) { press in
                     guard press.key == .return else { return .ignored }
-                    if press.modifiers.contains(.shift) { draft.append("\n") }
+                    if press.modifiers.contains(.shift) { conversation.draft.append("\n") }
                     else { submit() }
                     return .handled
                 }
                 .accessibilityLabel("询问 AI")
             HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text(settings.model.isEmpty ? "尚未选择模型" : settings.model)
                         .lineLimit(1).truncationMode(.middle)
                         .help(settings.model.isEmpty ? "在 AI 设置中选择模型" : settings.model)
@@ -227,23 +210,23 @@ struct AICopilotSidebar: View {
                 Spacer(minLength: 0)
                 if isBusy {
                     Button { controller.stop(sessionID: session.id) } label: { Image(systemName: "stop.fill") }
-                        .buttonStyle(.glassProminent).buttonBorderShape(.circle)
+                        .buttonStyle(.bordered).buttonBorderShape(.circle)
                         .keyboardShortcut(.escape, modifiers: [])
                         .help("停止生成或运行")
                         .accessibilityLabel("停止生成或运行")
                 } else {
                     Button { submit() } label: { Image(systemName: "arrow.up") }
-                        .buttonStyle(.glassProminent).buttonBorderShape(.circle)
-                        .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .buttonStyle(.bordered).buttonBorderShape(.circle)
+                        .disabled(conversation.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         .help("发送")
                         .accessibilityLabel("发送消息")
                 }
             }
         }
-        .padding(14)
+        .padding(16)
         .appSurface()
         .overlay {
-            RoundedRectangle(cornerRadius: AppLayout.cardRadius)
+            RoundedRectangle(cornerRadius: AppTokens.radiusCard)
                 .strokeBorder(Color.accentColor.opacity(composerFocused ? 0.6 : 0), lineWidth: 1.5)
                 .allowsHitTesting(false)
         }
@@ -259,7 +242,7 @@ struct AICopilotSidebar: View {
                 .font(.caption)
                 .foregroundStyle(settings.terminalContextEnabled ? Color.accentColor : .secondary)
         }
-        .buttonStyle(.glass)
+        .buttonStyle(.bordered)
         .buttonBorderShape(.capsule)
         .controlSize(.small)
         .accessibilityValue(settings.terminalContextEnabled ? "已开启" : "已关闭")
@@ -281,9 +264,9 @@ struct AICopilotSidebar: View {
     }
 
     private func submit() {
-        let question = draft
+        let question = conversation.draft
         guard !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !isBusy else { return }
-        draft = ""
+        conversation.draft = ""
         followsLatest = true
         Task { await controller.send(question, sessionID: session.id) }
     }
@@ -325,13 +308,13 @@ private struct AIMessageView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
-        .padding(14)
+        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .appSurface()
         .overlay(alignment: .leading) {
             if message.role == .user {
                 Capsule().fill(Color.accentColor.opacity(0.65))
-                    .frame(width: 3, height: 22).padding(.leading, 1)
+                    .frame(width: 3, height: 22)
                     .accessibilityHidden(true)
             }
         }
@@ -351,7 +334,7 @@ private struct AIMessageView: View {
             }
         }
         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: AppTokens.radiusCard, style: .continuous))
     }
 }
 
@@ -375,17 +358,17 @@ private struct AICommandCard: View {
             }
             Text(command).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(10)
-                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+                .padding(12)
+                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: AppTokens.radiusControl))
             if state == .awaitingApproval {
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 12) {
                     Label(TerminalAICommandPolicy.isHighRisk(command) ? "这是高风险命令，请确认后运行" : "AI 请求运行此命令", systemImage: "exclamationmark.shield")
                         .font(.caption).foregroundStyle(TerminalAICommandPolicy.isHighRisk(command) ? .orange : .secondary)
                     HStack {
                         Button("取消") { controller.cancelRun(command, sessionID: sessionID) }
                         Spacer()
                         Button("运行命令") { controller.runApproved(command, sessionID: sessionID) }
-                            .buttonStyle(.glassProminent)
+                            .buttonStyle(.bordered)
                     }
                 }
                 .transition(.opacity)
@@ -408,9 +391,9 @@ private struct AICommandCard: View {
         }
         .controlSize(.small)
         .padding(12)
-        .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
+        .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: AppTokens.radiusCard))
         .overlay {
-            RoundedRectangle(cornerRadius: 12).strokeBorder(.separator.opacity(0.5))
+            RoundedRectangle(cornerRadius: AppTokens.radiusCard).strokeBorder(.separator.opacity(0.5))
                 .allowsHitTesting(false)
         }
         .animation(reduceMotion ? nil : AppMotion.transition, value: state)
@@ -431,17 +414,17 @@ private struct AICommandCard: View {
 
     private var runButton: some View {
         Button("运行", systemImage: "play.fill") { controller.requestRun(command, sessionID: sessionID) }
-            .buttonStyle(.glass)
+            .buttonStyle(.bordered)
             .disabled(state == .running)
     }
 
     @ViewBuilder private var status: some View {
         switch state {
         case .idle: EmptyView()
-        case .awaitingApproval: Label("待确认", systemImage: "hand.raised").font(.caption).foregroundStyle(.secondary)
-        case .running: Label("运行中", systemImage: "hourglass").font(.caption).foregroundStyle(.secondary)
-        case .finished(let code): Label("退出码 \(code)", systemImage: code == 0 ? "checkmark.circle.fill" : "xmark.circle.fill").font(.caption).foregroundStyle(code == 0 ? .green : .red)
-        case .failed: Label("未完成", systemImage: "exclamationmark.circle.fill").font(.caption).foregroundStyle(.red)
+        case .awaitingApproval: AppStatusBadge("待确认", severity: .pending)
+        case .running: AppStatusBadge("运行中", severity: .inProgress)
+        case .finished(let code): AppStatusBadge("退出码 \(code)", severity: code == 0 ? .success : .error)
+        case .failed: AppStatusBadge("执行失败", severity: .error)
         }
     }
 

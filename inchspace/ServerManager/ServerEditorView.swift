@@ -18,6 +18,7 @@ struct ServerEditorView: View {
     }
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var manager: ServerManager
     let originalServer: Server?
     let onSave: (Server) -> Void
@@ -47,14 +48,13 @@ struct ServerEditorView: View {
             Divider().opacity(0.5)
             footer
         }
-        .frame(width: 610, height: 515)
-        .background(AppPageBackground())
+        .frame(width: AppTokens.sheetWide, height: 515)
         .onAppear { credential.serverID = server.id }
     }
 
     private var header: some View {
         HStack {
-            AppFeatureTitle(originalServer == nil ? "添加服务器" : "编辑服务器")
+            AppFeatureTitle(originalServer == nil ? "添加服务器" : "编辑服务器", tool: .servers)
             Spacer(minLength: 12)
             Picker("设置步骤", selection: Binding(
                 get: { step },
@@ -66,37 +66,33 @@ struct ServerEditorView: View {
             }
             .pickerStyle(.segmented).labelsHidden().fixedSize()
         }
-        .padding(.horizontal, 24).padding(.top, 22)
+        .padding(.horizontal, AppTokens.compactMargin).padding(.top, AppTokens.compactMargin)
     }
 
     @ViewBuilder
     private var formContent: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 20) {
                 switch step {
                 case .basic: basicForm
                 case .authentication: authenticationForm
                 case .advanced: advancedForm
                 }
                 if let errorMessage {
-                    Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption).foregroundStyle(.red)
-                        .padding(11)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                    AppBanner(errorMessage, severity: .error)
                 }
             }
-            .padding(24)
+            .padding(AppTokens.compactMargin)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var basicForm: some View {
-        VStack(alignment: .leading, spacing: 15) {
+        VStack(alignment: .leading, spacing: 16) {
             editorTitle("基础信息", detail: "用于识别和连接这台远程服务器。")
             field("名称") { TextField("例如：Ubuntu Server", text: $server.name) }
             field("服务器地址") { TextField("IP 地址或域名", text: $server.host) }
-            HStack(spacing: 14) {
+            HStack(spacing: 16) {
                 field("用户名") { TextField("root", text: $server.user) }
                 field("端口") { TextField("22", value: $server.port, format: .number.grouping(.never)).frame(width: 90) }
             }
@@ -104,7 +100,7 @@ struct ServerEditorView: View {
     }
 
     private var authenticationForm: some View {
-        VStack(alignment: .leading, spacing: 15) {
+        VStack(alignment: .leading, spacing: 16) {
             editorTitle("认证方式", detail: "密码安全存入 macOS 钥匙串，私钥仅保存访问授权。")
             Picker("认证方式", selection: $credential.authentication) {
                 ForEach(ServerAuthentication.allCases) { method in
@@ -117,7 +113,7 @@ struct ServerEditorView: View {
             Group {
                 switch credential.authentication {
                 case .sshKey:
-                    VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 12) {
                         Text("SSH 私钥").font(.subheadline.weight(.medium))
                         HStack {
                             Image(systemName: "key.horizontal").foregroundStyle(Color.accentColor)
@@ -125,10 +121,10 @@ struct ServerEditorView: View {
                                 .foregroundStyle(credential.keyPath.isEmpty ? .secondary : .primary)
                                 .lineLimit(1)
                             Spacer()
-                            Button("选择…", action: selectKey)
+                            Button("选择…", action: selectKey).buttonStyle(WorkspaceOutlineButtonStyle())
                         }
                         .padding(12)
-                        .serverGlassCard(cornerRadius: 12)
+                        .appSurface()
                     }
                 case .password:
                     field("密码") {
@@ -145,8 +141,8 @@ struct ServerEditorView: View {
                     Label("使用系统 SSH Agent", systemImage: "checkmark.shield")
                         .font(.callout).foregroundStyle(.secondary)
                         .help("连接时使用当前用户的 ssh-agent 和已加载密钥。")
-                        .padding(14)
-                        .serverGlassCard(cornerRadius: 12)
+                        .padding(16)
+                        .appSurface()
                 }
             }
             .transition(.opacity.combined(with: .move(edge: .trailing)))
@@ -154,7 +150,7 @@ struct ServerEditorView: View {
     }
 
     private var advancedForm: some View {
-        VStack(alignment: .leading, spacing: 15) {
+        VStack(alignment: .leading, spacing: 16) {
             editorTitle("高级配置", detail: "按网络环境补充组织、连接策略与备注。")
             Picker("服务器分组", selection: $server.groupID) {
                 Text("未分组").tag(UUID?.none)
@@ -164,20 +160,20 @@ struct ServerEditorView: View {
                 Text("不使用").tag(UUID?.none)
                 ForEach(manager.servers.filter { $0.id != server.id }) { item in Text(item.name).tag(Optional(item.id)) }
             }
-            HStack(spacing: 14) {
+            HStack(spacing: 16) {
                 field("连接超时（秒）") { TextField("8", value: $server.connectionTimeout, format: .number) }
                 field("Keep Alive（秒）") { TextField("60", value: $server.keepAliveInterval, format: .number) }
             }
             field("标签") {
                 TextField("Linux, Docker, 生产", text: $tagText)
             }
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 8) {
                 Text("备注").font(.caption).foregroundStyle(.secondary)
                 TextEditor(text: $server.notes)
                     .font(.body)
                     .frame(minHeight: 78)
-                    .padding(6)
-                    .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10))
+                    .padding(8)
+                    .background(AppTokens.surfaceInset, in: RoundedRectangle(cornerRadius: AppTokens.radiusControl))
             }
         }
     }
@@ -188,34 +184,34 @@ struct ServerEditorView: View {
                 .keyboardShortcut(.cancelAction)
             Spacer()
             if step.rawValue > 0 {
-                Button("上一步") { withAnimation(.snappy(duration: 0.2)) { step = Step(rawValue: step.rawValue - 1)! } }
+                Button("上一步") { withAnimation(reduceMotion ? nil : AppMotion.feedback) { step = Step(rawValue: step.rawValue - 1)! } }
             }
             if step != .advanced {
                 Button("下一步") {
                     guard validateCurrentStep() else { return }
-                    withAnimation(.snappy(duration: 0.2)) { step = Step(rawValue: step.rawValue + 1)! }
+                    withAnimation(reduceMotion ? nil : AppMotion.feedback) { step = Step(rawValue: step.rawValue + 1)! }
                 }
-                .buttonStyle(.glassProminent)
+                .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
             } else {
                 Button(originalServer == nil ? "添加服务器" : "保存更改", action: save)
-                    .buttonStyle(.glassProminent)
+                    .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
             }
         }
-        .padding(.horizontal, 22)
+        .padding(.horizontal, AppTokens.compactMargin)
         .frame(height: 62)
     }
 
     private func editorTitle(_ title: String, detail: String) -> some View {
         Text(title)
-            .font(.headline)
+            .font(AppTokens.sectionTitle)
             .help(detail)
     }
 
     private func field<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title).font(.caption).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.body.weight(.medium))
             content().textFieldStyle(.roundedBorder)
         }
         .frame(maxWidth: .infinity, alignment: .leading)

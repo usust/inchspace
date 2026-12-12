@@ -170,7 +170,7 @@ struct XenMonitoringView: View {
                 Spacer()
                 Picker("时间范围", selection: $range) { Text("10 分钟").tag(600.0); Text("1 小时").tag(3600.0); Text("24 小时").tag(86400.0); Text("7 天").tag(604800.0) }.labelsHidden().fixedSize()
             }
-            if let message { XenInlineError(message: message) }
+            if let message { AppBanner(message, severity: .error) }
             if chartPoints.isEmpty {
                 Text(refreshing ? "正在读取主机指标…" : "暂无\(category)采样").foregroundStyle(.secondary).frame(maxWidth: .infinity, minHeight: 120)
             } else {

@@ -174,7 +174,7 @@ struct TerminalSettingsSection: View {
             }
 
             LabeledContent {
-                HStack(spacing: 10) {
+                HStack(spacing: 12) {
                     Picker("光标", selection: $preferences.cursorShape) {
                         ForEach(TerminalCursorShape.allCases) { shape in Text(shape.title).tag(shape) }
                     }
@@ -258,12 +258,12 @@ struct TerminalThemeChooser: View {
                 }
                 Spacer(minLength: 10)
                 Button("应用推荐外观") { preferences.applyRecommendedAppearance() }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
             }
             let appearance = TerminalAppearance(
                 theme: preferences.theme, resolvedDark: colorScheme == .dark, preferences: preferences
             )
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 8) {
                 Text("user@mac  ~/Projects")
                     .foregroundStyle(Color(nsColor: appearance.foreground))
                 Text("❯ python --version")
@@ -273,8 +273,8 @@ struct TerminalThemeChooser: View {
             }
             .font(.custom(preferences.fontFamily, size: preferences.fontSize))
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(14)
-            .background(Color(nsColor: appearance.background), in: RoundedRectangle(cornerRadius: 12))
+            .padding(16)
+            .background(Color(nsColor: appearance.background), in: RoundedRectangle(cornerRadius: AppTokens.radiusCard))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("终端配色与字体预览")
             Text("配色立即生效；推荐外观同时启用双行提示符和 1.20 倍行高。提示符在新会话中生效。")

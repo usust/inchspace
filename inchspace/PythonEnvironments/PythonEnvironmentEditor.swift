@@ -43,8 +43,7 @@ struct PythonEnvironmentEditor: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            AppFeatureTitle(mode.title)
+        AppEditorSheet(mode.title, width: 640) {
             Form {
                 TextField("名称", text: $name)
                 directoryField("环境目录", path: $path, action: chooseEnvironment)
@@ -61,20 +60,17 @@ struct PythonEnvironmentEditor: View {
                 }
             }
             .formStyle(.grouped)
-            .scrollContentBackground(.hidden)
+            .frame(height: 240)
             Text("仅添加你信任的本地环境。检查版本和查看模块会运行该环境的 Python，打开终端会执行其激活脚本。首版支持 venv、virtualenv 和 uv 创建的标准虚拟环境，不支持 Conda。")
                 .font(.caption).foregroundStyle(.secondary)
             if let errorMessage { Text(errorMessage).foregroundStyle(.red).font(.callout).textSelection(.enabled) }
-            HStack {
+        } footer: {
                 if saving { ProgressView().controlSize(.small); Text(creating ? "正在创建环境…" : "正在保存…").foregroundStyle(.secondary) }
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
                 Button(creating && createdEnvironment == nil ? "创建并添加" : "保存", action: save)
-                    .buttonStyle(.glassProminent).keyboardShortcut(.defaultAction).disabled(!canSave)
-            }
+                    .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(!canSave)
         }
-        .padding(24).frame(width: 620)
-        .background(AppPageBackground())
         .interactiveDismissDisabled(saving)
         .onAppear {
             if case .edit(let environment) = mode {
@@ -184,7 +180,7 @@ struct PythonDiscoverySheet: View {
     @State private var errorMessage: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: AppTokens.cardPadding) {
             AppFeatureTitle("发现的 Python 环境")
             Text("扫描只检查目录结构，不执行代码。只添加你信任的环境；选中已添加的环境时会运行其 Python 检查版本。扫描范围有深度和数量限制，未找到的环境可以手动添加。")
                 .font(.callout).foregroundStyle(.secondary)
@@ -202,13 +198,13 @@ struct PythonDiscoverySheet: View {
                             do { try onAdd(environment); added.insert(environment.path) }
                             catch { errorMessage = error.localizedDescription }
                         }.disabled(isAdded(environment))
-                    }.padding(.vertical, 6)
+                    }.padding(.vertical, 8)
                 }
             }
             if let errorMessage { Text(errorMessage).foregroundStyle(.red) }
             HStack { Spacer(); Button("完成") { dismiss() }.keyboardShortcut(.defaultAction) }
-        }.padding(24).frame(width: 640, height: 460)
-        .background(AppPageBackground())
+        }.padding(AppTokens.pageMargin).frame(width: 640, height: 460)
+
     }
 
     private func isAdded(_ environment: PythonEnvironment) -> Bool {

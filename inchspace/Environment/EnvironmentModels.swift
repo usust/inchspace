@@ -82,6 +82,7 @@ struct EnvironmentScanIssue: Identifiable, Hashable, Sendable {
 }
 
 enum EnvironmentServiceError: LocalizedError {
+    case invalidImport(Int)
     case invalidVariableName
     case unsupportedEncoding(URL)
     case invalidConfiguration(URL)
@@ -93,6 +94,7 @@ enum EnvironmentServiceError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
+        case .invalidImport(let line): "第 \(line) 行没有有效的变量声明，或变量名重复、引号不完整。"
         case .invalidVariableName: "变量名称只能包含字母、数字和下划线，且不能以数字开头。"
         case let .unsupportedEncoding(url): "无法读取 \(url.lastPathComponent)：仅支持 UTF-8 Shell 配置文件。"
         case let .invalidConfiguration(url): "写入 \(url.lastPathComponent) 后校验失败，原文件未被修改。"
@@ -125,4 +127,11 @@ enum EnvironmentSourceFilter: Hashable, Identifiable, Sendable {
         case let .file(url): "~/\(url.lastPathComponent)"
         }
     }
+}
+
+nonisolated enum EnvironmentBatchChange: Sendable { case enable, disable, delete }
+
+nonisolated struct EnvironmentBatchDefinition: Hashable, Sendable {
+    let name: String
+    let file: URL?
 }

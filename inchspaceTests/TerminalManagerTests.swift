@@ -3,6 +3,22 @@ import XCTest
 
 @MainActor
 final class TerminalManagerTests: XCTestCase {
+    func testDuplicateQuickConnectSessionPreservesUnsavedConfiguration() throws {
+        let (preferences, _) = makePreferences()
+        let manager = TerminalTestSupport.makeManager(preferences: preferences, testCase: self)
+        let server = Server(name: "临时会话", host: "example.test", user: "dev", port: 2022, credentialID: UUID())
+        let session = manager.openRemoteSession(server: server, credential: nil, jumpHost: nil)
+        let copy = try XCTUnwrap(manager.duplicate(session))
+        XCTAssertNotEqual(copy.id, session.id)
+        XCTAssertEqual(manager.sshCommand(for: session), manager.sshCommand(for: copy))
+        XCTAssertTrue(manager.sshCommand(for: copy)?.contains("-p 2022") == true)
+        XCTAssertEqual(manager.selectedSessionID, copy.id)
+        XCTAssertFalse(copy.isRunning)
+        manager.close(session)
+        XCTAssertNil(manager.duplicate(session))
+        XCTAssertNotNil(manager.sshCommand(for: copy))
+    }
+
     func testLocalSessionsKeepIndependentIdentityAndSelection() {
         let (preferences, suiteName) = makePreferences()
         defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }

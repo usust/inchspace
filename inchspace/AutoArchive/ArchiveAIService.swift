@@ -16,7 +16,7 @@ extension ArchiveService {
     /// `reviewedSince` is the start of the current run: a file it already reviewed is not offered again in the same
     /// run, even when its own move or a new folder changed the layout it was checked against.
     func prepareAIContext(now: Date = Date(), includeLibraryFiles: Bool = false, limit: Int = 30, keywordLimit: Int = 80,
-                          reviewedSince: Date? = nil) throws -> ArchiveAIContext {
+                          reviewedSince: Date? = nil, onlyPath: String? = nil) throws -> ArchiveAIContext {
         let batchLimit = max(1, min(limit, 30))
         return try withAccess(state.configuration) { config in
             try ArchiveFileSystem.validateConfiguration(config, stateDirectory: persistence.directory)
@@ -52,12 +52,13 @@ extension ArchiveService {
             for file in candidates {
                 try Task.checkCancellation()
                 let path = file.url.path
+                if let onlyPath, path != onlyPath { continue }
                 if next.files?[path] == nil, let old = orphaned.removeValue(forKey: file.fingerprint.identityKey) {
                     Self.rekey(&next, from: old, to: path)
                 }
                 // Unchanged and settled: skipped without reading the file. Unresolved files come back once the
                 // folder layout or the workspace changed, since a place may now exist for them.
-                if let record = next.files?[path], record.fingerprint.sameMetadata(file.fingerprint),
+                if onlyPath == nil, let record = next.files?[path], record.fingerprint.sameMetadata(file.fingerprint),
                    !record.needsReview(structure: structure) || reviewedSince.map({ record.processedAt >= $0 }) == true { continue }
                 if next.operations.contains(where: { $0.source == file.url && [.planned, .undoPlanned, .needsReview].contains($0.status) }) { continue }
                 let observed = next.observations[path]
@@ -106,7 +107,7 @@ extension ArchiveService {
             // Forget everything known about files that are gone from a scanned root, so the journal does not grow
             // with the folder's history. Paths outside the scanned roots (a library that was not scanned this
             // round) are kept, and a truncated scan proves nothing, so it prunes nothing.
-            if !warnings.contains(where: { $0.contains("10,000") }) {
+            if onlyPath == nil, !warnings.contains(where: { $0.contains("10,000") }) {
                 let scannedRoots = config.inboxes + (includeLibraryFiles ? config.libraries : [])
                 func isGone(_ path: String) -> Bool {
                     !scanned.contains(path) && scannedRoots.contains { path == $0.path || path.hasPrefix($0.path + "/") }

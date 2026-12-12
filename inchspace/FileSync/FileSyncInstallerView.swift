@@ -1,10 +1,10 @@
 import SwiftUI
 
 struct FileSyncInstallerView: View {
-    @Environment(\.dismiss) private var dismiss
     let server: Server
     let credential: SSHCredential?
     let remoteDirectory: String
+    let close: () -> Void
     let onInstalled: () -> Void
     @State private var installing = false
     @State private var installed = false
@@ -12,37 +12,33 @@ struct FileSyncInstallerView: View {
     @State private var pendingTrust: PendingHostTrust?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("安装实时同步后台服务").font(.title2.bold())
-            LabeledContent("目标服务器", value: "\(server.name) · \(server.endpoint)")
-            LabeledContent("监听目录", value: remoteDirectory)
-            LabeledContent("服务运行用户", value: server.user)
-            Text("将上传 Linux AMD64 安装包，安装到 /usr/local/bin，并为该目录创建 systemd 服务，立即启动并启用开机启动。已有同目录服务会更新并重启。")
-                .font(.callout)
-            Text("需要目标服务器运行 systemd、已安装 rsync，并使用 root 或免密 sudo。服务不开放网络端口；Mac 通过 SSH 订阅事件。")
-                .font(.caption).foregroundStyle(.secondary)
-            if installing { ProgressView("正在上传并安装…") }
-            if !log.isEmpty {
-                ScrollView { Text(log).font(.system(.caption, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
-                    .frame(height: 170)
-            }
+        Group {
             if let trust = pendingTrust {
-                Text(trust.changed ? "服务器身份已改变，请核对指纹后继续：" : "首次连接，请核对服务器指纹：").foregroundStyle(.orange)
-                Text(trust.fingerprint).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-                Button("信任此指纹并继续安装") {
+                AppTrustSheet(request: trust, confirmTitle: "信任并安装", cancel: { pendingTrust = nil }, confirm: {
                     do { try RemoteFileService().trust(trust); pendingTrust = nil; install() }
-                    catch { log = error.localizedDescription }
+                    catch { pendingTrust = nil; log = error.localizedDescription }
+                })
+            } else {
+                AppEditorSheet(installed ? "安装完成" : installing ? "正在安装" : "安装同步监听程序", width: AppTokens.sheetWide, tool: .fileSync) {
+                    Form {
+                        Section("安装目标") {
+                            LabeledContent("服务器", value: "\(server.name) · \(server.endpoint)")
+                            LabeledContent("监听目录", value: remoteDirectory)
+                            LabeledContent("运行用户", value: server.user)
+                        }
+                        Section("安装内容") {
+                            Text("上传 Linux AMD64 安装包到 /usr/local/bin，为目录创建 systemd 服务并启用开机启动。同目录的已有服务会更新并重启。")
+                            Text("需要 systemd、rsync、root 或免密 sudo。Mac 通过 SSH 订阅事件。")
+                        }
+                        if installing { ProgressView("正在验证、上传并安装…") }
+                        if !log.isEmpty { Section("安装记录") { Text(log).font(.callout.monospaced()).textSelection(.enabled) } }
+                    }.formStyle(.grouped).frame(height: 360)
+                } footer: {
+                    Button(installed ? "完成" : "返回任务", action: close).keyboardShortcut(.cancelAction).disabled(installing)
+                    if !installed { Button("安装并启动", action: install).buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(installing) }
                 }
             }
-            HStack {
-                Spacer()
-                Button(installed ? "完成" : "关闭") { dismiss() }.disabled(installing)
-                if !installed && pendingTrust == nil {
-                    Button("安装并启动服务", action: install).buttonStyle(.borderedProminent).disabled(installing)
-                }
-            }
-        }.padding(24).frame(width: 620)
-            .interactiveDismissDisabled(installing)
+        }.interactiveDismissDisabled(installing)
     }
 
     private func install() {

@@ -6,7 +6,7 @@
 import AppKit
 import SwiftUI
 
-struct LaunchpadEntryCell: View {
+struct LaunchpadEntryCell<SelectionMenu: View>: View {
     let entry: LaunchEntry
     let groupItems: [LaunchItem]
     let availableGroups: [LaunchGroup]
@@ -20,6 +20,9 @@ struct LaunchpadEntryCell: View {
     let onReveal: () -> Void
     let onEditWebsite: () -> Void
     let onDissolveGroup: () -> Void
+    let isSelected: Bool
+    let usesSelectionMenu: Bool
+    @ViewBuilder let selectionMenu: () -> SelectionMenu
 
     @State private var isHovering = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -27,14 +30,9 @@ struct LaunchpadEntryCell: View {
     var body: some View {
         VStack(spacing: 8) {
             iconContainer
-                .launchpadJiggle(
-                    id: entry.id,
-                    isActive: isEditing && !isDragged,
-                    reduceMotion: reduceMotion
-                )
 
             Text(entry.displayName)
-                .font(.system(size: 13, weight: .medium))
+                .font(.callout.weight(.medium))
                 .lineLimit(2)
                 .multilineTextAlignment(.center)
                 .foregroundStyle(isAvailable ? .primary : .secondary)
@@ -43,20 +41,22 @@ struct LaunchpadEntryCell: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background {
             if isHovering && !isEditing {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: AppTokens.radiusPanel, style: .continuous)
                     .fill(Color.accentColor.opacity(0.055))
             }
         }
+        .overlay {
+            if isEditing && isSelected {
+                RoundedRectangle(cornerRadius: AppTokens.radiusPanel).strokeBorder(Color.accentColor, lineWidth: 2).allowsHitTesting(false)
+            }
+        }
+        .pointerStyle(isEditing ? .grabIdle : nil)
+        .accessibilityAddTraits(isEditing && isSelected ? .isSelected : [])
         .opacity(isDragged ? 0 : 1)
         .contentShape(Rectangle())
         .focusable()
-        .onKeyPress(.return) {
-            guard !isEditing else { return .ignored }
-            onOpen()
-            return .handled
-        }
         .onHover { isHovering = $0 }
-        .contextMenu { contextMenu }
+        .contextMenu { if usesSelectionMenu { selectionMenu() } else { contextMenu } }
         .accessibilityElement(children: isEditing ? .contain : .combine)
         .accessibilityLabel(entry.displayName)
         .accessibilityHint(entryHint)
@@ -69,7 +69,7 @@ struct LaunchpadEntryCell: View {
         icon
             .frame(width: LaunchpadInteractionConstants.rootIconSize, height: LaunchpadInteractionConstants.rootIconSize)
             .scaleEffect(
-                isGroupCandidate ? LaunchpadInteractionConstants.folderReadyScale
+                reduceMotion ? 1 : isGroupCandidate ? LaunchpadInteractionConstants.folderReadyScale
                     : (isHovering && !isEditing ? 1.035 : 1)
             )
             .shadow(
@@ -79,11 +79,11 @@ struct LaunchpadEntryCell: View {
             )
             .overlay {
                 if isGroupCandidate {
-                    RoundedRectangle(cornerRadius: 17, style: .continuous)
+                    RoundedRectangle(cornerRadius: AppTokens.radiusPanel, style: .continuous)
                         .fill(Color.accentColor.opacity(0.08))
                         .padding(-4)
                         .overlay {
-                            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            RoundedRectangle(cornerRadius: AppTokens.radiusFloating, style: .continuous)
                                 .stroke(Color.accentColor.opacity(0.75), lineWidth: 2)
                                 .padding(-4)
                         }
@@ -123,6 +123,7 @@ struct LaunchpadEntryCell: View {
         switch entry {
         case let .item(item):
             Button("打开", systemImage: "arrow.up.forward.app", action: onOpen)
+            AppCopyButton("复制名称") { entry.displayName }
             Button("重命名…", systemImage: "pencil", action: onRename)
 
             if !availableGroups.isEmpty {
@@ -135,16 +136,17 @@ struct LaunchpadEntryCell: View {
 
             switch item.target {
             case .application, .directory:
-                Button("在 Finder 中显示", systemImage: "finder", action: onReveal)
+                Button("在访达中显示", systemImage: "finder", action: onReveal)
             case .website:
                 Button("编辑网站…", systemImage: "slider.horizontal.3", action: onEditWebsite)
             }
 
             Divider()
-            Button("从启动台移除", systemImage: "trash", role: .destructive, action: onDelete)
+            Button(item.category == .application ? "从收藏移除" : "从启动台移除", systemImage: "trash", role: .destructive, action: onDelete)
 
         case .group:
             Button("打开分组", systemImage: "folder", action: onOpen)
+            AppCopyButton("复制名称") { entry.displayName }
             Button("重命名…", systemImage: "pencil", action: onRename)
             Divider()
             Button("解散分组", systemImage: "square.grid.2x2", action: onDissolveGroup)
@@ -157,23 +159,23 @@ struct LaunchpadEntryCell: View {
     }
 
     private var entryHint: String {
-        if isEditing { return "拖动以重新排列，点按空白处或按 Esc 完成" }
+        if isEditing { return "空格取起，方向键选择位置，再按空格放置" }
         return switch entry {
-        case .item: "按 Return 打开，长按进入编辑模式"
-        case .group: "按 Return 打开分组，长按进入编辑模式"
+        case .item: "按 Return 打开，空格取起，Command E 整理"
+        case .group: "按 Return 打开分组，空格取起，Command E 整理"
         }
     }
 
     private var removeAccessibilityLabel: String {
         switch entry {
-        case .item: "从启动台移除 \(entry.displayName)"
+        case let .item(item): item.category == .application ? "从收藏移除 \(item.name)" : "从启动台移除 \(item.name)"
         case .group: "解散分组 \(entry.displayName)"
         }
     }
 
     private var removeHelpText: String {
         switch entry {
-        case .item: "从启动台移除快捷入口"
+        case let .item(item): item.category == .application ? "从收藏移除应用" : "从启动台移除快捷入口"
         case .group: "解散分组并保留其中的快捷入口"
         }
     }
@@ -183,64 +185,6 @@ struct LaunchpadEntryCell: View {
         case .item: onDelete()
         case .group: onDissolveGroup()
         }
-    }
-}
-
-/// Stable per-ID values keep neighboring icons from moving in lockstep. The
-/// transforms are render-only and never feed back into grid measurements.
-struct LaunchpadJiggleProfile: Equatable {
-    let angle: Double
-    let horizontalOffset: CGFloat
-    let cycleDuration: TimeInterval
-    let phaseOffset: Double
-
-    init(id: UUID) {
-        let seed = id.uuidString.utf8.reduce(UInt64(1_469_598_103_934_665_603)) {
-            ($0 ^ UInt64($1)) &* 1_099_511_628_211
-        }
-        angle = 1.15 + Double((seed >> 8) % 5) * 0.1
-        horizontalOffset = 0.45 + CGFloat((seed >> 16) % 4) * 0.1
-        cycleDuration = 0.30
-        phaseOffset = Double((seed >> 32) % 360) * .pi / 180
-    }
-}
-
-private struct LaunchpadJiggleModifier: ViewModifier {
-    let profile: LaunchpadJiggleProfile
-    let isActive: Bool
-    let reduceMotion: Bool
-
-    func body(content: Content) -> some View {
-        let shouldAnimate = isActive && !reduceMotion
-        TimelineView(
-            .animation(
-                minimumInterval: 1.0 / 60.0,
-                paused: !shouldAnimate
-            )
-        ) { context in
-            let phase = phase(at: context.date)
-            let wave = shouldAnimate ? sin(phase) : 0
-            content
-                .rotationEffect(.degrees(wave * profile.angle))
-                .offset(x: CGFloat(wave) * profile.horizontalOffset)
-        }
-    }
-
-    private func phase(at date: Date) -> Double {
-        let elapsed = date.timeIntervalSinceReferenceDate
-        return elapsed / profile.cycleDuration * 2 * .pi + profile.phaseOffset
-    }
-}
-
-extension View {
-    func launchpadJiggle(id: UUID, isActive: Bool, reduceMotion: Bool) -> some View {
-        modifier(
-            LaunchpadJiggleModifier(
-                profile: LaunchpadJiggleProfile(id: id),
-                isActive: isActive,
-                reduceMotion: reduceMotion
-            )
-        )
     }
 }
 
@@ -281,7 +225,7 @@ struct LaunchpadRemoveButton: View {
                 Circle()
                     .fill(Color.red)
                 Image(systemName: "xmark")
-                    .font(.system(size: LaunchpadRemoveControlLayout.symbolSize, weight: .semibold))
+                    .font(.caption2.weight(.semibold))
                     .foregroundStyle(.white)
             }
             .frame(
@@ -295,7 +239,7 @@ struct LaunchpadRemoveButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .scaleEffect(isHovering ? 1.05 : 1)
+        .scaleEffect(isHovering && !reduceMotion ? 1.05 : 1)
         .shadow(color: .black.opacity(isHovering ? 0.2 : 0.14), radius: 2, y: 1)
         .onHover { isHovering = $0 }
         .help(helpText)
@@ -334,9 +278,9 @@ struct LaunchpadGroupIcon: View {
 
     var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 15, style: .continuous)
+            RoundedRectangle(cornerRadius: AppTokens.radiusPanel, style: .continuous)
                 .fill(Color.accentColor.opacity(0.08))
-                .appSurface(cornerRadius: 15)
+                .appSurface(cornerRadius: AppTokens.radiusPanel)
 
             if items.isEmpty {
                 Image(systemName: "folder")
@@ -344,8 +288,8 @@ struct LaunchpadGroupIcon: View {
                     .frame(width: 52, height: 52)
             } else {
                 LazyVGrid(
-                    columns: Array(repeating: GridItem(.fixed(16), spacing: 2), count: 3),
-                    spacing: 2
+                    columns: Array(repeating: GridItem(.fixed(16), spacing: 4), count: 3),
+                    spacing: 4
                 ) {
                     ForEach(0..<9, id: \.self) { index in
                         if items.indices.contains(index) {
@@ -380,7 +324,7 @@ struct LaunchpadFloatingPreview: View {
                 }
                 .frame(width: 72, height: 72)
                 Text(entry.displayName)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.callout.weight(.medium))
                     .lineLimit(1)
                     .frame(width: 110)
             }

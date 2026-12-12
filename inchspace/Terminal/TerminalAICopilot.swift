@@ -7,6 +7,7 @@ final class TerminalAIConversation: ObservableObject, Identifiable {
     let id: UUID
     let sessionID: UUID
     @Published var messages: [TerminalAIMessage] = []
+    @Published var draft = ""
     @Published var attachedSelection: String?
     @Published var isStreaming = false
     @Published var errorMessage: String?

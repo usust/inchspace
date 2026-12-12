@@ -1,109 +1,125 @@
 import SwiftUI
 import AppKit
 
-struct SleepConfigurationView: View {
+struct SleepConfigurationView: WorkspacePage {
     @State private var configuration = SleepConfiguration()
+    @State private var current: SleepConfiguration?
     @State private var busy = false
-    @State private var message = ""
+    @State private var message: String?
+    @State private var failed = false
+    @State private var confirmsChanges = false
     private let times = [0, 1, 2, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180]
 
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                AppFeatureTitle("睡眠配置", subtitle: "按供电方式设置休眠时间")
-                Spacer()
-                Button("重新读取", systemImage: "arrow.clockwise", action: load)
-                    .buttonStyle(.glass)
-                Button("应用配置…", action: apply).buttonStyle(.glassProminent)
-            }
-            .appFeatureHeaderBackground()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 240), spacing: 14)], spacing: 14) {
-                        powerProfile("电池供电", symbol: "battery.75percent", system: $configuration.batterySleep, display: $configuration.batteryDisplay)
-                        powerProfile("接通电源", symbol: "powerplug", system: $configuration.powerSleep, display: $configuration.powerDisplay)
-                    }
-                    VStack(alignment: .leading, spacing: 14) {
-                        HStack {
-                            Label("配置命令", systemImage: "terminal").font(.headline)
-                            Spacer()
-                            Button("复制", systemImage: "doc.on.doc") {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(configuration.commands, forType: .string)
-                                message = "配置命令已复制。"
-                            }
-                            .buttonStyle(.glass)
-                        }
-                        Text(configuration.commands)
-                            .font(.system(.callout, design: .monospaced))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        Divider()
-                        Label("应用配置时 macOS 会请求管理员授权。实际休眠时间可能受机型与系统策略影响。", systemImage: "lock")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    .padding(20)
-                    .appSurface()
-                    if !message.isEmpty { Text(message).font(.callout).foregroundStyle(.secondary).textSelection(.enabled) }
-                }
-                .padding(.horizontal, AppLayout.pagePadding)
-                .padding(.bottom, AppLayout.pagePadding)
-                .frame(maxWidth: 920)
-                .frame(maxWidth: .infinity)
-            }
+    private var changes: [String] {
+        guard let current else { return [] }
+        let fields = [("电池供电 · 系统睡眠", current.batterySleep, configuration.batterySleep),
+                      ("电池供电 · 屏幕休眠", current.batteryDisplay, configuration.batteryDisplay),
+                      ("接通电源 · 系统睡眠", current.powerSleep, configuration.powerSleep),
+                      ("接通电源 · 屏幕休眠", current.powerDisplay, configuration.powerDisplay)]
+        return fields.compactMap { label, old, new in
+            old == new ? nil : "\(label)　\(timeLabel(old)) → \(timeLabel(new))"
         }
-        .disabled(busy)
-        .task { load() }
     }
 
-    private func powerProfile(_ title: String, symbol: String, system: Binding<Int>, display: Binding<Int>) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 10) {
-                AppIconTile(symbol: symbol, size: 34)
-                Text(title).font(.headline)
-            }
-            Divider()
-            timePicker("系统睡眠", value: system)
-            timePicker("屏幕休眠", value: display)
+    var pageContent: some View {
+        content
+        .appWindowToolbar(.sleepConfiguration, subtitle: "按供电方式设置休眠时间") {
+            if busy { ProgressView("正在处理电源配置").controlSize(.small) }
+            Button("重新读取", systemImage: "arrow.clockwise", action: load)
+                .disabled(busy).help(busy ? "正在处理配置" : "读取当前电源配置")
+                .accessibilityLabel("重新读取电源配置")
+            Button("应用配置…", systemImage: "checkmark", action: { confirmsChanges = true })
+                .labelStyle(.titleAndIcon).accessibilityLabel("应用电源配置")
+                .appPrimaryToolbarAction().disabled(busy || changes.isEmpty)
+                .help(busy ? "正在处理电源配置" : changes.isEmpty ? "调整休眠时间后可应用配置" : "检查更改并应用配置")
         }
-        .padding(18)
-        .appSurface()
+        .appCommands {
+            if !busy { AppCommand("重新读取", key: "r", modifiers: .command, action: load) }
+            if !busy && !changes.isEmpty { AppCommand("应用配置…") { confirmsChanges = true } }
+        }
+        .confirmationDialog("应用以下电源配置？", isPresented: $confirmsChanges, titleVisibility: .visible) {
+            Button("应用配置", action: apply)
+            Button("取消", role: .cancel) {}
+        } message: { Text(changes.joined(separator: "\n")) }
+        .task { if current == nil { load() } }
     }
+
+    private var retryAction: (() -> Void)? {
+        guard failed else { return nil }
+        return { load() }
+    }
+
+    private var content: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let message {
+                AppBanner(message, severity: failed ? .error : .success, retry: retryAction)
+                    .padding(.horizontal, 20).padding(.top, 16)
+            }
+            Form {
+                Section("电池供电") {
+                    timePicker("系统睡眠", value: $configuration.batterySleep)
+                    timePicker("屏幕休眠", value: $configuration.batteryDisplay)
+                }
+                Section("接通电源") {
+                    timePicker("系统睡眠", value: $configuration.powerSleep)
+                    timePicker("屏幕休眠", value: $configuration.powerDisplay)
+                }
+                Section {
+                    DisclosureGroup("查看配置命令") {
+                        Text(configuration.commands).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+                        Button("复制命令", systemImage: "doc.on.doc") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(configuration.commands, forType: .string)
+                        }
+                    }
+                } footer: { Text("应用配置时 macOS 会请求管理员授权。实际休眠时间受机型与系统策略影响。") }
+            }
+            .formStyle(.grouped)
+        }
+        .frame(maxWidth: AppTokens.formWidth).frame(maxWidth: .infinity)
+    }
+
+    private func timeLabel(_ value: Int) -> String { value == 0 ? "永不" : "\(value) 分钟" }
 
     private func timePicker(_ title: String, value: Binding<Int>) -> some View {
-        HStack {
-            Text(title).foregroundStyle(.secondary)
-            Spacer()
-            Picker(title, selection: value) {
-                ForEach(Array(Set(times + [value.wrappedValue])).sorted(), id: \.self) { minutes in
-                    Text(minutes == 0 ? "永不" : "\(minutes) 分钟").tag(minutes)
-                }
+        Picker(title, selection: value) {
+            ForEach(Array(Set(times + [value.wrappedValue])).sorted(), id: \.self) { minutes in
+                Text(timeLabel(minutes)).tag(minutes)
             }
-            .labelsHidden().fixedSize()
         }
+        .disabled(busy || current == nil)
+        .help(busy ? "正在处理电源配置" : current == nil ? "需先读取系统配置" : title)
     }
 
     private func load() {
+        guard !busy else { return }
         busy = true
+        message = nil
         Task {
+            defer { busy = false }
             do {
-                configuration = try await Task.detached { try SleepConfiguration.load() }.value
-                message = "已读取当前配置。"
-            } catch { message = error.localizedDescription }
-            busy = false
+                let value = try await Task.detached { try SleepConfiguration.load() }.value
+                current = value
+                configuration = value
+                failed = false
+            } catch { failed = true; message = error.localizedDescription }
         }
     }
 
     private func apply() {
+        guard !busy, !changes.isEmpty else { return }
         busy = true
         let requested = configuration
         Task {
+            defer { busy = false }
             do {
                 try await Task.detached { try requested.apply() }.value
-                configuration = try await Task.detached { try SleepConfiguration.load() }.value
+                let value = try await Task.detached { try SleepConfiguration.load() }.value
+                current = value
+                configuration = value
+                failed = false
                 message = "配置已应用，已重新读取系统设置。"
-            } catch { message = "操作未完成：\(error.localizedDescription)" }
-            busy = false
+            } catch { failed = true; message = error.localizedDescription }
         }
     }
 }

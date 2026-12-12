@@ -82,62 +82,63 @@ struct XenVMWizard: View {
     private var template: XenRecord? { state.records[.template]?.first { $0.id == templateID } }
     private var system: Bool { template?["other_config"].dictionary["default_template", default: .null].boolean == true }
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            AppFeatureTitle("创建虚拟机", subtitle: cluster.name, subtitleLineLimit: 1)
-            HStack(spacing: 18) {
-                ForEach(Array(["模板", "资源", "确认"].enumerated()), id: \.offset) { index, title in
-                    Label(title, systemImage: "\(index + 1).circle\(index == step ? ".fill" : "")")
-                        .foregroundStyle(index == step ? Color.accentColor : Color.secondary)
-                }
-            }.font(.callout)
-            Form {
-                if step == 0 {
-                    Picker("模板", selection: $templateID) {
-                        Text("选择模板").tag("")
-                        ForEach(state.records[.template] ?? []) { Text($0.name).tag($0.id) }
+        AppEditorSheet("创建虚拟机", subtitle: cluster.name, width: AppTokens.sheetStandard) {
+            VStack(alignment: .leading, spacing: AppTokens.rowGap) {
+                HStack(spacing: 20) {
+                    ForEach(Array(["模板", "资源", "确认"].enumerated()), id: \.offset) { index, title in
+                        Label(title, systemImage: "\(index + 1).circle\(index == step ? ".fill" : "")")
+                            .foregroundStyle(index == step ? Color.accentColor : Color.secondary)
                     }
-                    TextField("名称", text: $name)
-                    TextField("简介", text: $description, axis: .vertical).lineLimit(3...5)
-                } else if step == 1 {
-                    Stepper("\(cpu) vCPU", value: $cpu, in: 1...4096)
-                    TextField("内存（GiB）", text: $memory)
-                    if system {
-                        TextField("磁盘（GiB）", text: $disk)
-                        Picker("存储仓库", selection: $storageID) {
-                            Text("选择存储").tag("")
-                            ForEach((state.records[.storage] ?? []).filter { $0["type"].string != "iso" && $0["type"].string != "udev" }) { Text($0.name).tag($0.id) }
+                }.font(.callout)
+                Form {
+                    if step == 0 {
+                        Picker("模板", selection: $templateID) {
+                            Text("选择模板").tag("")
+                            ForEach(state.records[.template] ?? []) { Text($0.name).tag($0.id) }
                         }
-                        Picker("网络", selection: $networkID) {
-                            Text("暂不添加网卡").tag("")
-                            ForEach(state.records[.network] ?? []) { Text($0.name).tag($0.id) }
+                        TextField("名称", text: $name)
+                        TextField("简介", text: $description, axis: .vertical).lineLimit(3...5)
+                    } else if step == 1 {
+                        Stepper("\(cpu) vCPU", value: $cpu, in: 1...4096)
+                        TextField("内存（GiB）", text: $memory)
+                        if system {
+                            TextField("磁盘（GiB）", text: $disk)
+                            Picker("存储仓库", selection: $storageID) {
+                                Text("选择存储").tag("")
+                                ForEach((state.records[.storage] ?? []).filter { $0["type"].string != "iso" && $0["type"].string != "udev" }) { Text($0.name).tag($0.id) }
+                            }
+                            Picker("网络", selection: $networkID) {
+                                Text("暂不添加网卡").tag("")
+                                ForEach(state.records[.network] ?? []) { Text($0.name).tag($0.id) }
+                            }
+                        } else { Text("自定义模板保留原有磁盘与网络配置。创建后可在设备页面调整。").font(.callout).foregroundStyle(.secondary) }
+                        Picker("安装介质", selection: $isoID) {
+                            Text("暂不挂载 ISO").tag("")
+                            ForEach((state.records[.disk] ?? []).filter { $0["type"].string == "iso" }) { Text($0.name).tag($0.id) }
                         }
-                    } else { Text("自定义模板保留原有磁盘与网络配置。创建后可在设备页面调整。").font(.callout).foregroundStyle(.secondary) }
-                    Picker("安装介质", selection: $isoID) {
-                        Text("暂不挂载 ISO").tag("")
-                        ForEach((state.records[.disk] ?? []).filter { $0["type"].string == "iso" }) { Text($0.name).tag($0.id) }
+                    } else {
+                        LabeledContent("模板", value: template?.name ?? "—")
+                        LabeledContent("名称", value: name)
+                        LabeledContent("CPU", value: "\(cpu) vCPU")
+                        LabeledContent("内存", value: "\(memory) GiB")
+                        if system { LabeledContent("磁盘", value: "\(disk) GiB") }
+                        Toggle("创建完成后启动", isOn: $startAfter)
+                        Text("创建或配置中断时保留对象和设备，供核对与继续处理。").font(.caption).foregroundStyle(.secondary)
                     }
-                } else {
-                    LabeledContent("模板", value: template?.name ?? "—")
-                    LabeledContent("名称", value: name)
-                    LabeledContent("CPU", value: "\(cpu) vCPU")
-                    LabeledContent("内存", value: "\(memory) GiB")
-                    if system { LabeledContent("磁盘", value: "\(disk) GiB") }
-                    Toggle("创建完成后启动", isOn: $startAfter)
-                    Text("创建或配置中断时保留对象和设备，供核对与继续处理。").font(.caption).foregroundStyle(.secondary)
-                }
-            }.formStyle(.grouped).scrollContentBackground(.hidden)
-            if let message { XenInlineError(message: message) }
-            if let error = state.errors[.template] { XenInlineError(message: error) }
-            HStack {
-                Button("取消", role: .cancel) { dismiss() }.disabled(saving)
-                Spacer()
-                if step > 0 { Button("上一步") { step -= 1 }.disabled(saving) }
-                Button(saving ? "正在创建…" : step == 2 ? "创建" : "下一步") {
-                    if step < 2 { step += 1 } else { create() }
-                }.buttonStyle(.glassProminent).disabled(saving || template == nil || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }.formStyle(.grouped).scrollContentBackground(.hidden)
+                if let message { AppBanner(message, severity: .error) }
+                if let error = state.errors[.template] { AppBanner(error, severity: .error) }
             }
-        }.padding(24).frame(width: 580, height: 510).interactiveDismissDisabled(saving)
-        .background(AppPageBackground())
+            .frame(minHeight: 325)
+            .padding([.horizontal, .bottom], AppTokens.compactMargin)
+        } footer: {
+            Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
+            if step > 0 { Button("上一步") { step -= 1 }.disabled(saving) }
+            Button(saving ? "正在创建…" : step == 2 ? "创建" : "下一步") {
+                if step < 2 { step += 1 } else { create() }
+            }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(saving || template == nil || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }.interactiveDismissDisabled(saving)
+
         .task { for kind: XenResourceKind in [.template, .storage, .network, .disk] { await store.refresh(cluster.id, kind: kind) } }
     }
     private func create() {

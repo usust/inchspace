@@ -16,38 +16,39 @@ struct XenConfigurationEditor: View {
     @State private var message: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            AppFeatureTitle("计算与启动配置", subtitle: record.name, subtitleLineLimit: 1)
-            Picker("配置", selection: $mode) {
-                ForEach(["内存", "CPU", "启动顺序"], id: \.self) { Text($0).tag($0) }
-            }.pickerStyle(.segmented).labelsHidden()
-            Form {
-                if mode == "内存" {
-                    TextField("动态下限（GiB）", text: $minimum)
-                    TextField("动态上限（GiB）", text: $maximum)
-                    TextField("启动上限（GiB）", text: $staticMaximum).disabled(record.state != "Halted")
-                    Text("运行中仅调整原固定边界内的动态范围。启动上限需关机后修改。")
-                        .font(.caption).foregroundStyle(.secondary)
-                } else if mode == "CPU" {
-                    Stepper("\(cpu) vCPU", value: $cpu, in: 1...4096)
-                    Stepper("vCPU 上限：\(cpuMaximum)", value: $cpuMaximum, in: 1...4096).disabled(record.state != "Halted")
-                    Text("运行中调整受服务器能力与原 vCPU 上限约束。")
-                        .font(.caption).foregroundStyle(.secondary)
-                } else {
-                    TextField("启动顺序", text: $order)
-                    Text("c：磁盘　d：光驱　n：网络，例如 cdn。需关机后修改。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }.formStyle(.grouped).scrollContentBackground(.hidden)
-            if let message { XenInlineError(message: message) }
-            HStack {
-                Spacer()
-                Button("取消", role: .cancel) { dismiss() }.disabled(saving)
-                Button(saving ? "正在保存…" : "保存") { save() }
-                    .buttonStyle(.glassProminent).disabled(saving)
+        AppEditorSheet("计算与启动配置", subtitle: record.name, width: AppTokens.sheetCompact) {
+            VStack(alignment: .leading, spacing: AppTokens.rowGap) {
+                Picker("配置", selection: $mode) {
+                    ForEach(["内存", "CPU", "启动顺序"], id: \.self) { Text($0).tag($0) }
+                }.pickerStyle(.segmented).labelsHidden()
+                Form {
+                    if mode == "内存" {
+                        TextField("动态下限（GiB）", text: $minimum)
+                        TextField("动态上限（GiB）", text: $maximum)
+                        TextField("启动上限（GiB）", text: $staticMaximum).disabled(record.state != "Halted")
+                        Text("运行中仅调整原固定边界内的动态范围。启动上限需关机后修改。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else if mode == "CPU" {
+                        Stepper("\(cpu) vCPU", value: $cpu, in: 1...4096)
+                        Stepper("vCPU 上限：\(cpuMaximum)", value: $cpuMaximum, in: 1...4096).disabled(record.state != "Halted")
+                        Text("运行中调整受服务器能力与原 vCPU 上限约束。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        TextField("启动顺序", text: $order)
+                        Text("c：磁盘　d：光驱　n：网络，例如 cdn。需关机后修改。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }.formStyle(.grouped).scrollContentBackground(.hidden)
+                if let message { AppBanner(message, severity: .error) }
             }
-        }.padding(24).frame(width: 480, height: 430).interactiveDismissDisabled(saving)
-        .background(AppPageBackground())
+            .frame(minHeight: 260)
+            .padding([.horizontal, .bottom], AppTokens.compactMargin)
+        } footer: {
+            Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
+            Button(saving ? "正在保存…" : "保存") { save() }
+                .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(saving)
+        }.interactiveDismissDisabled(saving)
+
         .onAppear {
             cpu = Int(record["VCPUs_at_startup"].string) ?? 1
             cpuMaximum = Int(record["VCPUs_max"].string) ?? cpu

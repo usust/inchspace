@@ -1,10 +1,12 @@
 import Combine
 import SwiftUI
 
-struct TerminalView: View {
+struct TerminalView: WorkspacePage {
     @ObservedObject var manager: TerminalManager
     @ObservedObject var serverManager: ServerManager
     @ObservedObject private var copilot: TerminalAICopilotController
+    @SceneStorage("terminal.tabOrder") private var tabOrder = ""
+    @SceneStorage("terminal.inspector") private var restoresInspector = false
     @State private var showsAppearance = false
     @State private var pendingClose: TerminalSession?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -15,45 +17,26 @@ struct TerminalView: View {
         self.copilot = manager.aiCopilot
     }
 
-    var body: some View {
-        VStack(spacing: 0) {
-            header
-            GeometryReader { geometry in
-                HSplitView {
-                    terminalContent
-                        .frame(minWidth: 320)
-
-                    if geometry.size.width >= 780, copilot.isSidebarVisible, let session = manager.selectedSession {
-                        AICopilotSidebar(controller: copilot, session: session)
-                            .id(session.id)
-                            .transition(.opacity)
-                    }
+    var pageContent: some View {
+        terminalContent
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .appInspector(isPresented: Binding(get: { copilot.isSidebarVisible && manager.selectedSession != nil },
+                                               set: { copilot.isSidebarVisible = $0 }), storageKey: "terminal.inspectorWidth", width: copilot.settings.sidebarWidth) {
+                if let session = manager.selectedSession {
+                    AICopilotSidebar(controller: copilot, session: session)
+                        .id(session.id)
                 }
-                .clipShape(RoundedRectangle(cornerRadius: AppLayout.cardRadius, style: .continuous))
-                .appSurface()
-                .overlay(alignment: .trailing) {
-                    if geometry.size.width < 780, copilot.isSidebarVisible, let session = manager.selectedSession {
-                        AICopilotSidebar(controller: copilot, session: session)
-                            .id(session.id)
-                            .frame(width: min(400, max(320, geometry.size.width - 24)))
-                            .clipShape(RoundedRectangle(cornerRadius: AppLayout.cardRadius, style: .continuous))
-                            .appSurface()
-                            .shadow(color: .black.opacity(0.15), radius: 14, x: -4, y: 4)
-                            .padding(8)
-                            .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
-                    }
-                }
-                .animation(reduceMotion ? nil : AppMotion.transition, value: copilot.isSidebarVisible)
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 4)
-            .padding(.bottom, 16)
+        .appWindowToolbar(.terminal, subtitle: manager.sessions.isEmpty ? "" : "\(manager.sessions.count) 个会话") { toolbarActions }
+        .onAppear {
+            manager.applyPreferences()
+            if restoresInspector { copilot.isSidebarVisible = true }
         }
-        .onAppear { manager.applyPreferences() }
+        .onChange(of: copilot.isSidebarVisible) { _, value in restoresInspector = value }
         .onReceive(manager.preferences.objectWillChange) { _ in
             DispatchQueue.main.async { manager.applyPreferences() }
         }
-        .alert("此终端中仍有进程正在运行。", isPresented: Binding(
+        .alert("关闭“\(pendingClose?.title ?? "终端")”？", isPresented: Binding(
             get: { pendingClose != nil },
             set: { if !$0 { pendingClose = nil } }
         )) {
@@ -65,13 +48,36 @@ struct TerminalView: View {
         } message: {
             Text("关闭后，该终端中的前台进程也会结束。")
         }
-        .background(shortcutButtons)
+        .appCommands {
+            AppCommand("新建会话", key: "n") { manager.openLocalSession() }
+            AppCommand("新建本地终端", key: "t") { manager.openLocalSession() }
+            AppCommand("终端外观…") { showsAppearance = true }
+            if let session = manager.selectedSession {
+                AppCommand("查找终端历史", key: "f") { session.showSearch() }
+                AppCommand("显示或隐藏 AI 助手", key: "i", modifiers: [.command, .option]) { copilot.isSidebarVisible.toggle() }
+                AppCommand("左右分屏", key: "d") { manager.split(.vertical) }
+                AppCommand("上下分屏", key: "d", modifiers: [.command, .shift]) { manager.split(.horizontal) }
+                AppCommand("关闭当前分屏或会话", key: "w", modifiers: [.command, .shift], action: closeActivePane)
+                AppCommand("上一个会话", key: "[", modifiers: [.command, .shift]) { selectRelative(-1) }
+                AppCommand("下一个会话", key: "]", modifiers: [.command, .shift]) { selectRelative(1) }
+                AppCommand("放大字号", key: "+") { session.increaseFontSize() }
+                AppCommand("缩小字号", key: "-") { session.decreaseFontSize() }
+                AppCommand("重置字号", key: "0") { session.resetFontSize() }
+                AppCommand("清除屏幕", key: "k") { session.clearScrollback() }
+                for (index, item) in orderedSessions.prefix(9).enumerated() {
+                    AppCommand("会话 \(index + 1) · \(item.title)", key: KeyEquivalent(Character(String(index + 1)))) { manager.select(item.id) }
+                }
+            }
+            for server in serverManager.servers {
+                AppCommand("连接 · \(server.name)") { open(server) }
+            }
+        }
     }
 
     private var terminalContent: some View {
         VStack(spacing: 0) {
-            if !manager.sessions.isEmpty {
-                TerminalTabBar(manager: manager, requestClose: requestClose)
+            if manager.sessions.count > 1 {
+                TerminalTabBar(manager: manager, sessions: orderedSessions, move: moveSession, requestClose: requestClose)
             }
             if let session = manager.selectedSession {
                 terminalWorkspace(primary: session)
@@ -81,65 +87,48 @@ struct TerminalView: View {
         }
     }
 
-    private var header: some View {
-        HStack(spacing: 10) {
-            AppFeatureTitle("终端")
-            if !manager.sessions.isEmpty {
-                Text("\(manager.sessions.count) 个会话")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 8)
-            if manager.selectedSession != nil {
-                Button {
-                    manager.selectedSession?.showSearch()
-                } label: { toolbarSymbol("magnifyingglass") }
-                .buttonStyle(.glass)
-                .accessibilityLabel("搜索终端历史")
-                .help("搜索终端历史（⌘F）")
-
-                Menu {
-                    Button("左右分屏", systemImage: "rectangle.split.2x1") { manager.split(.vertical) }
-                    Button("上下分屏", systemImage: "rectangle.split.1x2") { manager.split(.horizontal) }
-                    if let session = manager.selectedSession, session.panes.count > 1 {
-                        Divider()
-                        Button("关闭当前分屏", systemImage: "xmark.rectangle") { closeActivePane() }
-                    }
-                } label: { toolbarSymbol("rectangle.split.2x1") }
-                primaryAction: { manager.split(.vertical) }
-                .buttonStyle(.glass)
-                .help("左右分屏，展开可选择上下分屏")
-                .accessibilityLabel("分屏")
-
-                Button {
-                    copilot.isSidebarVisible.toggle()
-                } label: { Label("AI 助手", systemImage: "sparkles") }
-                .buttonStyle(.glass)
-                .foregroundStyle(copilot.isSidebarVisible ? Color.accentColor : .primary)
-                .accessibilityValue(copilot.isSidebarVisible ? "已打开" : "已关闭")
-                .help("打开或关闭 AI 助手（⌘⇧A）")
-            }
+    @ViewBuilder
+    private var toolbarActions: some View {
+        if manager.selectedSession != nil {
             Button {
-                showsAppearance.toggle()
-            } label: { toolbarSymbol("paintpalette") }
-            .buttonStyle(.glass)
-            .help("终端外观")
-            .accessibilityLabel("终端外观")
-            .popover(isPresented: $showsAppearance) {
-                TerminalThemeChooser(preferences: manager.preferences)
-                    .padding(18)
-                    .frame(width: 340)
-            }
-            newTerminalMenu
+                manager.selectedSession?.showSearch()
+            } label: { toolbarSymbol("magnifyingglass") }
+            .accessibilityLabel("搜索终端历史")
+            .help("搜索终端历史（⌘F）")
+
+            Button {
+                copilot.isSidebarVisible.toggle()
+            } label: { Label("AI 助手", systemImage: "sparkles") }
+            .foregroundStyle(copilot.isSidebarVisible ? Color.accentColor : .primary)
+            .accessibilityValue(copilot.isSidebarVisible ? "已打开" : "已关闭")
+            .labelStyle(.iconOnly)
+            .help("打开或关闭 AI 助手（⌥⌘I）")
         }
-        .fixedSize(horizontal: false, vertical: true)
-        .background(TerminalWindowDragRegion())
-        .appFeatureHeaderBackground()
+        Menu("更多操作", systemImage: "ellipsis") {
+            if let session = manager.selectedSession {
+                Button("左右分屏", systemImage: "rectangle.split.2x1") { manager.split(.vertical) }
+                Button("上下分屏", systemImage: "rectangle.split.1x2") { manager.split(.horizontal) }
+                if session.panes.count > 1 {
+                    Button("关闭当前分屏", systemImage: "xmark.rectangle") { closeActivePane() }
+                }
+                Divider()
+            }
+            Button("终端外观…", systemImage: "paintpalette") { showsAppearance = true }
+            if let session = manager.selectedSession {
+                Button("清除屏幕") { session.clearScrollback() }
+                Button("重置字号") { session.resetFontSize() }
+            }
+        }
+        .labelStyle(.iconOnly).help("更多终端操作")
+        .popover(isPresented: $showsAppearance) {
+            TerminalThemeChooser(preferences: manager.preferences).padding(16).frame(width: 360)
+        }
+        newTerminalMenu
     }
 
     private func toolbarSymbol(_ name: String) -> some View {
         Image(systemName: name)
-            .font(.system(size: 15, weight: .medium))
+            .font(.body.weight(.medium))
             .symbolRenderingMode(.monochrome)
             .frame(width: 18, height: 18)
     }
@@ -170,8 +159,7 @@ struct TerminalView: View {
         } primaryAction: {
             manager.openLocalSession()
         }
-        .buttonStyle(.glassProminent)
-        .buttonBorderShape(.capsule)
+        .appPrimaryToolbarAction()
         .help("新建终端（⌘T）")
     }
 
@@ -180,43 +168,43 @@ struct TerminalView: View {
     }
 
     private var emptyState: some View {
-        VStack(spacing: 18) {
-            Spacer()
-            AppIconTile(symbol: "terminal", size: 58)
-            Text("打开终端会话").font(.title2.weight(.semibold))
+        let recent = recentServers.prefix(3)
+        return VStack(spacing: AppTokens.cardPadding) {
+            OverviewToolIcon(.terminal, size: 62)
+            Text("打开终端会话").font(AppTokens.pageTitle).accessibilityAddTraits(.isHeader)
             Button("新建本地终端", systemImage: "plus") {
                 manager.openLocalSession()
             }
-            .buttonStyle(.glassProminent)
-            .buttonBorderShape(.capsule)
+            .buttonStyle(WorkspacePrimaryButtonStyle())
+            .help("新建本地终端（⌘T）")
 
-            if !recentServers.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("最近连接")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    ForEach(recentServers.prefix(3)) { server in
+            if !recent.isEmpty {
+                VStack(alignment: .leading, spacing: AppTokens.inlineGap) {
+                    Text("最近连接").font(.headline).accessibilityAddTraits(.isHeader)
+                    ForEach(recent) { server in
                         Button { open(server) } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: "server.rack").foregroundStyle(Color.accentColor)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(server.name).font(.subheadline.weight(.medium))
+                            HStack(spacing: AppTokens.rowGap) {
+                                OverviewServerIcon(isMac: serverManager.detectedSystems[server.id] == .macOS || server.operatingSystem == .macOS)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(server.name).font(.headline)
                                     Text(server.host).font(.caption.monospaced()).foregroundStyle(.secondary)
                                 }
-                                Spacer()
-                                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                                .lineLimit(1).truncationMode(.middle)
+                                Spacer(minLength: 0)
+                                Text("连接").foregroundStyle(Color.accentColor).fixedSize()
                             }
-                            .padding(.horizontal, 12)
-                            .frame(width: 280, height: 48)
-                            .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .padding(.horizontal, AppTokens.rowGap)
+                            .frame(minHeight: 56)
+                            .appSurface()
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(AppCardButtonStyle())
+                        .help("连接到\(server.name)（\(server.host)）")
                     }
                 }
-                .padding(.top, 8)
+                .frame(maxWidth: 356).padding(.top, AppTokens.inlineGap)
             }
-            Spacer()
         }
+        .padding(AppTokens.compactMargin)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
@@ -251,27 +239,25 @@ struct TerminalView: View {
         }
     }
 
-    private var shortcutButtons: some View {
-        Group {
-            Button("") { manager.openLocalSession() }.keyboardShortcut("t", modifiers: .command)
-            Button("") {
-                closeActivePane()
-            }.keyboardShortcut("w", modifiers: .command)
-            Button("") { manager.split(.vertical) }.keyboardShortcut("d", modifiers: .command)
-            Button("") { manager.split(.horizontal) }.keyboardShortcut("d", modifiers: [.command, .shift])
-            Button("") { manager.selectedSession?.clearScrollback() }.keyboardShortcut("k", modifiers: .command)
-            Button("") { manager.selectedSession?.showSearch() }.keyboardShortcut("f", modifiers: .command)
-            Button("") { manager.selectedSession?.increaseFontSize() }.keyboardShortcut("+", modifiers: .command)
-            Button("") { manager.selectedSession?.decreaseFontSize() }.keyboardShortcut("-", modifiers: .command)
-            Button("") { manager.selectedSession?.resetFontSize() }.keyboardShortcut("0", modifiers: .command)
-            Button("") {
-                copilot.isSidebarVisible.toggle()
-            }.keyboardShortcut("a", modifiers: [.command, .shift])
-        }
-        .frame(width: 0, height: 0)
-        .opacity(0)
-        .accessibilityHidden(true)
+    private var orderedSessions: [TerminalSession] {
+        let ids = tabOrder.split(separator: ",").compactMap { UUID(uuidString: String($0)) }
+        return ids.compactMap(manager.session(id:)) + manager.sessions.filter { !ids.contains($0.id) }
     }
+
+    private func moveSession(_ source: UUID, _ target: UUID) {
+        var ids = orderedSessions.map(\.id)
+        guard let old = ids.firstIndex(of: source), let new = ids.firstIndex(of: target), old != new else { return }
+        ids.remove(at: old)
+        ids.insert(source, at: new)
+        tabOrder = ids.map(\.uuidString).joined(separator: ",")
+    }
+
+    private func selectRelative(_ offset: Int) {
+        let tabs = orderedSessions
+        guard let index = tabs.firstIndex(where: { $0.id == manager.selectedSessionID }) else { return }
+        manager.select(tabs[(index + offset + tabs.count) % tabs.count].id)
+    }
+
 }
 
 private struct TerminalWorkspaceView: View {
@@ -283,6 +269,8 @@ private struct TerminalWorkspaceView: View {
             pane(maximized)
         } else {
             paneLayout(session.paneLayout)
+                // NSSplitView extends a flush edge under the revealed navigation sidebar.
+                .padding(.horizontal, 1)
         }
     }
 
@@ -296,33 +284,50 @@ private struct TerminalWorkspaceView: View {
                 paneLayout(first)
                 paneLayout(second)
             }
-            .background(.ultraThinMaterial))
+            .background(.background))
         case .split(.horizontal, let first, let second):
             return AnyView(VSplitView {
                 paneLayout(first)
                 paneLayout(second)
             }
-            .background(.ultraThinMaterial))
+            .background(.background))
         }
     }
 
     private func pane(_ terminalPane: TerminalPane) -> some View {
         let isActive = session.activePaneID == terminalPane.id
-        return ZStack(alignment: .topTrailing) {
-            TerminalCanvas(pane: terminalPane)
-                .id(terminalPane.id)
-                .ignoresSafeArea(.container, edges: [])
-            if terminalPane.connectionState == .error || terminalPane.connectionState == .disconnected {
-                disconnectedControl(terminalPane)
-                    .padding(12)
+        return VStack(spacing: 0) {
+            if session.panes.count > 1 {
+                HStack(spacing: 8) {
+                    Button(session.title) { session.activate(terminalPane) }
+                        .font(.caption).buttonStyle(.plain).lineLimit(1)
+                        .accessibilityLabel("激活\(session.title)的此分屏")
+                        .accessibilityAddTraits(isActive ? .isSelected : [])
+                    Spacer()
+                    Button("关闭分屏", systemImage: "xmark") {
+                        session.activate(terminalPane)
+                        closeActivePane()
+                    }
+                    .labelStyle(.iconOnly).buttonStyle(.borderless).help("关闭此分屏")
+                    .accessibilityLabel("关闭\(session.title)的此分屏")
+                }
+                .frame(height: 24).padding(.horizontal, 8)
+            }
+            ZStack(alignment: .topTrailing) {
+                TerminalCanvas(pane: terminalPane).id(terminalPane.id)
+                if terminalPane.connectionState == .error || terminalPane.connectionState == .disconnected {
+                    disconnectedControl(terminalPane).padding(12)
+                } else if session.kind.isRemote && terminalPane.connectionState == .connecting {
+                    AppStatusBadge(terminalPane.connectionState.title, severity: terminalPane.connectionState.severity)
+                        .padding(8).background(.background, in: Capsule()).padding(12)
+                }
             }
         }
-        .frame(minWidth: 260, minHeight: 180)
-        .opacity(isActive ? 1 : 0.94)
+        .frame(minWidth: 160, minHeight: 120)
         .overlay {
-            Rectangle()
-                .strokeBorder(Color.accentColor.opacity(isActive && session.panes.count > 1 ? 0.22 : 0), lineWidth: 1)
-                .allowsHitTesting(false)
+            if isActive && session.panes.count > 1 {
+                Rectangle().strokeBorder(Color.accentColor.opacity(0.6), lineWidth: 1).allowsHitTesting(false)
+            }
         }
         .contextMenu {
             Button("新建垂直分屏", systemImage: "rectangle.split.2x1") {
@@ -334,10 +339,10 @@ private struct TerminalWorkspaceView: View {
                 session.split(.horizontal)
             }
             Divider()
-            Button(session.maximizedPaneID == terminalPane.id ? "还原 Pane" : "最大化当前 Pane", systemImage: "arrow.up.left.and.arrow.down.right") {
+            Button(session.maximizedPaneID == terminalPane.id ? "还原分屏" : "最大化当前分屏", systemImage: "arrow.up.left.and.arrow.down.right") {
                 session.toggleMaximize(terminalPane.id)
             }
-            Button("关闭当前 Pane", systemImage: "xmark.rectangle", role: .destructive) {
+            Button("关闭当前分屏", systemImage: "xmark.rectangle", role: .destructive) {
                 session.activate(terminalPane)
                 closeActivePane()
             }
@@ -346,20 +351,18 @@ private struct TerminalWorkspaceView: View {
 
     private func disconnectedControl(_ pane: TerminalPane) -> some View {
         HStack(spacing: 8) {
-            Circle()
-                .fill(pane.connectionState == .error ? Color(nsColor: .systemRed) : Color.secondary)
-                .frame(width: 7, height: 7)
-            Text(pane.lastError ?? pane.connectionState.title)
-                .font(.caption)
-                .lineLimit(1)
+            AppStatusBadge(pane.connectionState.title, severity: pane.connectionState.severity)
+            if let error = pane.lastError {
+                Text(error).font(.caption).lineLimit(1).help(error)
+            }
             if session.kind.isRemote {
                 Button("重新连接") { pane.reconnect() }
                     .buttonStyle(.borderless)
             }
         }
-        .padding(.horizontal, 11)
+        .padding(.horizontal, 12)
         .frame(height: 32)
-        .background(.regularMaterial, in: Capsule())
+        .background(AppTokens.surfaceCard, in: Capsule())
         .overlay { Capsule().strokeBorder(Color.primary.opacity(0.10)) }
     }
 }

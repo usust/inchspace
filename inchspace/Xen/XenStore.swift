@@ -302,9 +302,14 @@ final class XenStore: ObservableObject {
         return activeResources.contains("\(pool):\(record.kind.api):\(record.uuid)")
     }
     func perform(_ id: UUID, title: String, record: XenRecord, action: @escaping (XenClient, XenSessionIdentity) async throws -> Void) async {
-        guard let client = clients[id], let identity = identities[id] else { error = "请先连接集群。"; return }
+        do { try await performReporting(id, title: title, record: record, action: action) }
+        catch { self.error = error.localizedDescription }
+    }
+
+    private func performReporting(_ id: UUID, title: String, record: XenRecord, action: (XenClient, XenSessionIdentity) async throws -> Void) async throws {
+        guard let client = clients[id], let identity = identities[id] else { throw XenError.invalid("请先连接集群。") }
         let key = "\(identity.poolUUID):\(record.kind.api):\(record.uuid)"
-        guard activeResources.insert(key).inserted else { error = "该资源已有操作正在执行。"; return }
+        guard activeResources.insert(key).inserted else { throw XenError.guarded("该资源已有操作正在执行。") }
         defer { activeResources.remove(key) }
         let activity = XenActivity(clusterID: id, title: "\(title) · \(record.name)")
         activities.insert(activity, at: 0)
@@ -319,10 +324,19 @@ final class XenStore: ObservableObject {
                 activities[index].message = error.localizedDescription
                 activities[index].unknown = (error as? XenError)?.outcomeUnknown == true
             }
-            self.error = error.localizedDescription
+            await refresh(id, kind: record.kind)
+            throw error
         }
         await refresh(id, kind: record.kind)
     }
+    func batchPower(_ id: UUID, pool: String?, record: XenRecord, action: XenPowerAction) async throws {
+        let current = state(id)
+        guard current.connected, let pool, current.poolUUID == pool else { throw XenError.guarded("集群连接已改变，请重新选择虚拟机。") }
+        guard let vm = current.records[.vm]?.first(where: { $0.id == record.id && $0.uuid == record.uuid }),
+              action.available(for: vm), !isBusy(vm, cluster: id) else { throw AppBatchSkip("\(record.name) · 当前状态不允许\(action.title)") }
+        try await performReporting(id, title: action.title, record: vm) { client, identity in try await client.power(action, vm: vm, identity: identity) }
+    }
+
     func power(_ id: UUID, record: XenRecord, action: XenPowerAction) async {
         await perform(id, title: action.title, record: record) { client, identity in try await client.power(action, vm: record, identity: identity) }
     }

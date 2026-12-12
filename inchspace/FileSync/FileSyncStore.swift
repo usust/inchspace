@@ -9,11 +9,12 @@ final class FileSyncStore: ObservableObject {
     @Published var errorMessage: String?
     @Published var showsEditor = false
     @Published var requestedServerID: UUID?
+    var requestedRemotePath = ""
     @Published var pendingTrust: PendingHostTrust?
     private var trustTaskID: UUID?
     private var manager: ServerManager?
     private var timer: AnyCancellable?
-    private var workers: [UUID: Task<Void, Never>] = [:]
+    private var workers: [UUID: Task<Void, Error>] = [:]
     private var cancellations: [UUID: CancellableProcess] = [:]
     private var watchWorkers: [UUID: Task<Void, Never>] = [:]
     private var watchSessions: [UUID: FileSyncWatchSession] = [:]
@@ -72,12 +73,37 @@ final class FileSyncStore: ObservableObject {
         if save(updated), !updated.enabled { cancel(task.id) }
     }
 
-    func delete(_ task: FileSyncTask) {
+    @discardableResult func delete(_ task: FileSyncTask) -> Bool {
+        guard persist(tasks.filter { $0.id != task.id }) else { return false }
         stopWatching(task.id)
         cancel(task.id)
         retryAfter[task.id] = nil; retryCounts[task.id] = nil
         if trustTaskID == task.id { dismissTrust() }
-        _ = persist(tasks.filter { $0.id != task.id })
+        return true
+    }
+
+    enum BatchAction {
+        case sync, pause, enable, delete
+        var title: String {
+            switch self { case .sync: "立即同步"; case .pause: "暂停自动同步"; case .enable: "启用自动同步"; case .delete: "删除同步任务" }
+        }
+    }
+
+    func perform(_ action: BatchAction, id: UUID) async throws {
+        guard var task = tasks.first(where: { $0.id == id }) else { throw AppBatchSkip("任务已移除") }
+        switch action {
+        case .sync:
+            guard !running.contains(id) else { throw AppBatchSkip("\(task.name) · 正在同步") }
+            guard let worker = run(id) else { throw ServerPresentedError("\(task.name) · 同步服务尚未就绪") }
+            do { try await worker.value } catch { throw ServerPresentedError("\(task.name) · \(error.localizedDescription)") }
+        case .pause, .enable:
+            let enabled = action == .enable
+            guard enabled != task.enabled else { return }
+            task.enabled = enabled
+            guard save(task) else { throw ServerPresentedError("\(task.name) · \(errorMessage ?? "保存失败")") }
+        case .delete:
+            guard delete(task) else { throw ServerPresentedError("\(task.name) · \(errorMessage ?? "删除失败")") }
+        }
     }
 
     func cancel(_ id: UUID) {
@@ -196,8 +222,8 @@ final class FileSyncStore: ObservableObject {
         }
     }
 
-    func run(_ id: UUID) {
-        guard !running.contains(id), let task = tasks.first(where: { $0.id == id }), let manager else { return }
+    @discardableResult func run(_ id: UUID) -> Task<Void, Error>? {
+        guard !running.contains(id), let task = tasks.first(where: { $0.id == id }), let manager else { return nil }
         running.insert(id)
         let cancellation = CancellableProcess()
         cancellations[id] = cancellation
@@ -241,11 +267,13 @@ final class FileSyncStore: ObservableObject {
                 try Task.checkCancellation()
                 update(id) { $0.lastSuccess = Date(); $0.log = "同步完成\n" + output }
             } catch {
-                if Task.isCancelled { update(id) { $0.log = "同步已取消，下次将继续增量同步。" }; return }
+                if Task.isCancelled { update(id) { $0.log = "同步已取消，下次将继续增量同步。" }; throw CancellationError() }
                 recordTrust(error, for: id)
                 update(id) { $0.log = "同步失败：\(error.localizedDescription)" }
+                throw error
             }
         }
+        return workers[id]
     }
 
     private func update(_ id: UUID, change: (inout FileSyncTask) -> Void) {

@@ -21,7 +21,7 @@ struct PythonPackagesView: View {
                 Button("刷新", systemImage: "arrow.clockwise") { refreshID = UUID() }.disabled(loading)
             }
             Text(environment.pythonPath).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
-            LocalToolSearchField(prompt: "搜索模块名称或版本", text: $search)
+            LocalToolSearchField(prompt: "搜索模块名称或版本", text: $search, findTitle: "搜索已安装模块")
             if loading {
                 VStack(spacing: 12) { ProgressView(); Text("正在读取当前环境的模块…").foregroundStyle(.secondary) }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -33,14 +33,19 @@ struct PythonPackagesView: View {
                 } actions: {
                     Button("重试") { refreshID = UUID() }
                 }
-            } else if packages.isEmpty {
-                ContentUnavailableView("尚未安装第三方包", systemImage: "shippingbox", description: Text("这是正常的空环境。你可以在该环境的终端中安装依赖，然后刷新。"))
-            } else if filtered.isEmpty {
-                ContentUnavailableView("没有匹配的模块", systemImage: "magnifyingglass", description: Text("请尝试其他名称或版本。"))
             } else {
                 Table(filtered) {
-                    TableColumn("模块 / 分发包", value: \.name)
-                    TableColumn("版本", value: \.version).width(min: 100, ideal: 140, max: 200)
+                    TableColumn("模块 / 分发包") { Text($0.name).lineLimit(1).help($0.name) }
+                    TableColumn("版本") { Text($0.version).lineLimit(1).help($0.version) }
+                        .width(min: 100, ideal: 140, max: 200)
+                }
+                .appTable()
+                .overlay {
+                    if packages.isEmpty {
+                        ContentUnavailableView("尚未安装第三方包", systemImage: "shippingbox", description: Text("在此环境中安装依赖后刷新即可查看。"))
+                    } else if filtered.isEmpty {
+                        ContentUnavailableView("没有匹配的模块", systemImage: "magnifyingglass", description: Text("请尝试其他名称或版本。"))
+                    }
                 }
             }
             Text("需要 Python 3.8+。读取环境中可见的第三方分发包及版本，不包含 Python 标准库；启用了系统包共享的环境也会列出共享包。此页面只读，不安装或修改依赖。")
@@ -55,7 +60,7 @@ struct PythonPackagesView: View {
             }
         }
         .padding(24).frame(minWidth: 580, idealWidth: 660, minHeight: 480, idealHeight: 560)
-        .background(AppPageBackground())
+
         .task(id: refreshID) {
             loading = true
             errorMessage = nil

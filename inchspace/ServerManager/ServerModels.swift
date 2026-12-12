@@ -125,7 +125,7 @@ enum ServerAvailability: String, Codable, Sendable {
         case .checking: "检测中"
         case .online: "在线"
         case .offline: "离线"
-        case .error: "异常"
+        case .error: "检测失败"
         }
     }
 }
@@ -275,7 +275,8 @@ struct ServerLibrary: Codable, Sendable {
     }
 }
 
-struct ServerPresentedError: Identifiable {
+struct ServerPresentedError: Identifiable, LocalizedError {
+    var errorDescription: String? { message }
     let id = UUID()
     let title: String
     let message: String

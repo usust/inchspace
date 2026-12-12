@@ -10,68 +10,55 @@ import Combine
 import SwiftUI
 
 struct ContentView: View {
-    @ObservedObject private var updateManager: UpdateManager
-    @StateObject private var repository: LaunchpadRepository
-    @StateObject private var runnerStore: RunnerStore
+    @Environment(\.openSettings) private var openSettings
+    @ObservedObject var repository: LaunchpadRepository
+    @StateObject private var runnerStore = RunnerStore()
     @StateObject private var xenStore = XenStore()
-    @StateObject private var serverManager: ServerManager
-    @StateObject private var terminalManager: TerminalManager
-    @StateObject private var remoteFileModel: RemoteFileViewModel
+    @StateObject private var serverManager = ServerManager()
+    @ObservedObject var terminalManager: TerminalManager
+    @StateObject private var remoteFileModel = RemoteFileViewModel()
     @StateObject private var fileSyncStore = FileSyncStore()
     @StateObject private var pythonEnvironmentStore = PythonEnvironmentStore()
     @StateObject private var archiveModel = ArchiveViewModel.shared
-    private let environmentService: EnvironmentVariableService
-    @State private var selection: SidebarDestination? = .overview
-    @State private var settingsTab: SettingsTab = .general
+    @State private var environmentService = EnvironmentVariableService()
+    @AppStorage("navigation.destination") private var destination: SidebarDestination = .overview
+    @AppStorage("settings.category") private var settingsTab: SettingsTab = .general
     @Environment(\.scenePhase) private var scenePhase
 
-    init(updateManager: UpdateManager) {
-        self.updateManager = updateManager
-        environmentService = EnvironmentVariableService()
-        _repository = StateObject(wrappedValue: LaunchpadRepository())
-        _runnerStore = StateObject(wrappedValue: RunnerStore())
-        _serverManager = StateObject(wrappedValue: ServerManager())
-        _terminalManager = StateObject(wrappedValue: TerminalManager())
-        _remoteFileModel = StateObject(wrappedValue: RemoteFileViewModel())
-    }
-
     var body: some View {
-        AppNavigationShell(selection: $selection) {
-            detailView
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .inchspaceOpenSettings)) { notification in
-            if let rawValue = notification.userInfo?["tab"] as? String,
-               let requestedTab = SettingsTab(rawValue: rawValue) {
-                settingsTab = requestedTab
+        AppNavigationShell(selection: $destination, detail: detailView)
+            .onReceive(NotificationCenter.default.publisher(for: .inchspaceOpenSettings)) { notification in
+                if let rawValue = notification.userInfo?["tab"] as? String,
+                   let requestedTab = SettingsTab(rawValue: rawValue) {
+                    settingsTab = requestedTab
+                }
+                openSettings()
             }
-            selection = .settings
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .inchspaceSelectTerminal)) { _ in
-            selection = .terminal
-        }
-        .onAppear { configureTerminalIntegration() }
-        .task { fileSyncStore.start(manager: serverManager) }
-        .onReceive(NotificationCenter.default.publisher(for: .inchspaceCreateFileSync)) { notification in
-            fileSyncStore.requestedServerID = notification.object as? UUID
-            fileSyncStore.showsEditor = true
-            selection = .fileSync
-        }
-        .task { await runnerStore.bootstrap() }
-        .task { await xenStore.restoreConnections() }
-        .task { _ = environmentService.reloadEnvironment() }
-        .onChange(of: scenePhase) { _, newPhase in
-            if newPhase != .active { repository.saveImmediately() }
-        }
+            .onReceive(NotificationCenter.default.publisher(for: .inchspaceSelectTerminal)) { notification in
+                if let directory = notification.object as? URL { terminalManager.openLocalSession(directory: directory.path) }
+            }
+            .onAppear { configureTerminalIntegration() }
+            .onDisappear { remoteFileModel.disconnect() }
+            .task { fileSyncStore.start(manager: serverManager) }
+            .onReceive(NotificationCenter.default.publisher(for: .inchspaceCreateFileSync)) { notification in
+                let request = notification.object as? FileSyncDraftRequest
+                fileSyncStore.requestedServerID = request?.serverID ?? notification.object as? UUID
+                fileSyncStore.requestedRemotePath = request?.remotePath ?? ""
+                fileSyncStore.showsEditor = true
+            }
+            .task { await runnerStore.bootstrap() }
+            .task { await xenStore.restoreConnections() }
+            .task { _ = environmentService.reloadEnvironment() }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase != .active { repository.saveImmediately() }
+            }
     }
 
     @ViewBuilder
-    private var detailView: some View {
-        let destination = selection ?? .overview
+    private func detailView(_ destination: SidebarDestination) -> some View {
         switch destination {
         case .overview:
-            WorkspaceOverview(repository: repository, runner: runnerStore, servers: serverManager, sync: fileSyncStore)
-        case .catalog:
-            ToolCatalogView()
+            WorkspaceOverview(runner: runnerStore, servers: serverManager, sync: fileSyncStore)
         case .workspace:
             WorkbenchView(repository: repository)
         case .appRepair:
@@ -80,6 +67,8 @@ struct ContentView: View {
             AppLanguageView()
         case .autoArchive:
             ArchiveView(model: archiveModel, aiSettings: terminalManager.aiSettings)
+        case .archiveCleaner:
+            ArchiveCleanerView()
         case .runner:
             RunnerView(store: runnerStore)
         case .pythonEnvironments:
@@ -92,16 +81,20 @@ struct ContentView: View {
             FileSyncView(store: fileSyncStore, manager: serverManager)
         case .environmentVariables:
             EnvironmentVariableView(service: environmentService, terminalManager: terminalManager)
+        case .codexChats:
+            CodexChatsView()
         case .terminal:
             TerminalView(manager: terminalManager, serverManager: serverManager)
         case .sleepConfiguration:
             SleepConfigurationView()
         case .portManager:
             PortManagerView()
+        case .hotspot:
+            HotspotAssistantView()
+        case .screenTranslation:
+            ScreenTranslationView()
         case .developer:
             HostsView()
-        case .settings:
-            SettingsView(repository: repository, updateManager: updateManager, terminalManager: terminalManager, selectedCategory: $settingsTab)
         }
     }
 
@@ -129,7 +122,7 @@ extension Notification.Name {
 #if DEBUG
 struct ContentView_Previews: PreviewProvider {
     static var previews: some View {
-        ContentView(updateManager: UpdateManager())
+        ContentView(repository: LaunchpadRepository(), terminalManager: TerminalManager())
             .environmentObject(AppVisibilityController.shared)
     }
 }

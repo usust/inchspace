@@ -1,6 +1,6 @@
 import SwiftUI
 
-struct RunnerView: View {
+struct RunnerView: WorkspacePage {
     enum Page: String, CaseIterable, Identifiable {
         case dashboard
         case localServices
@@ -12,23 +12,26 @@ struct RunnerView: View {
             case .localServices: "本机服务"
             }
         }
-        var symbol: String {
-            switch self {
-            case .dashboard: "square.grid.2x2"
-            case .localServices: "desktopcomputer"
-            }
-        }
     }
 
     @ObservedObject var store: RunnerStore
-    @State private var page: Page = .dashboard
+    @SceneStorage("runner.page") private var page: Page = .dashboard
     @State private var taskEditor: RunnerTaskEditorRequest?
     @State private var logTaskID: UUID?
     @State private var showsAddService = false
 
-    var body: some View {
-        VStack(spacing: 0) {
-            header
+    private var subtitle: String {
+        switch page {
+        case .dashboard:
+            return "\(store.tasks.count) 项任务 · \(store.runningCount) 项运行中"
+        case .localServices:
+            let running = store.localServices.lazy.filter { $0.state == .running }.count
+            return "\(store.localServices.count) 项服务 · \(running) 项运行中"
+        }
+    }
+
+    var pageContent: some View {
+        Group {
             switch page {
             case .dashboard:
                 RunnerDashboardView(
@@ -41,11 +44,13 @@ struct RunnerView: View {
                 RunnerLocalServicesView(store: store, showsAddService: $showsAddService)
             }
         }
+        .appWindowToolbar(.runner, subtitle: subtitle) { toolbarActions }
+        .appCommands {
+            AppCommand(page == .dashboard ? "新建任务…" : "添加服务…", key: "n", action: newItem)
+            if page == .localServices { AppCommand("刷新服务", key: "r") { Task { await store.refreshLocalServices() } } }
+        }
         .sheet(item: $taskEditor) { request in
-            RunnerTaskEditor(task: request.task) { task in
-                request.save(task, to: store)
-            }
-            .id(request.id)
+            RunnerTaskEditor(request: request, store: store).id(request.id)
         }
         .sheet(item: $logTaskID) { id in
             if let task = store.tasks.first(where: { $0.id == id }) {
@@ -57,40 +62,34 @@ struct RunnerView: View {
         }
     }
 
-    private var header: some View {
-        HStack(spacing: AppLayout.featureHeaderSpacing) {
-            AppFeatureTitle("运行中心")
-            Spacer(minLength: 12)
-            Picker("页面", selection: $page) {
-                ForEach(Page.allCases) { item in
-                    Text(item.title).tag(item)
-                }
-            }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .fixedSize()
-            Button(page == .dashboard ? "新建任务" : "添加服务", systemImage: "plus") {
-                if page == .dashboard { presentNewTaskEditor() }
-                else { showsAddService = true }
-            }
-                .buttonStyle(.glassProminent)
-                .keyboardShortcut("n", modifiers: .command)
+    @ViewBuilder
+    private var toolbarActions: some View {
+        Picker("运行中心视图", selection: $page) {
+            ForEach(Page.allCases) { item in Text(item.title).tag(item) }
         }
-        .appFeatureHeaderBackground()
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .fixedSize()
+        .padding(.trailing, 4)
+        .accessibilityIdentifier("runner.page")
+
+        Button(page == .dashboard ? "新建任务" : "添加服务", systemImage: "plus") {
+            newItem()
+        }
+        .appPrimaryToolbarAction()
+        .help(page == .dashboard ? "新建命令任务" : "添加本机服务")
+    }
+
+    private func newItem() {
+        if page == .dashboard { presentNewTaskEditor() } else { showsAddService = true }
     }
 
     private func edit(_ task: RunnerTask) {
         taskEditor = RunnerTaskEditorRequest(task: task)
     }
 
-    private func presentNewTaskEditor() {
-        taskEditor = RunnerTaskEditorRequest(task: nil)
-    }
-}
-
-extension View {
-    func runnerGlassCard(cornerRadius: CGFloat = 12) -> some View {
-        appSurface(cornerRadius: cornerRadius)
+    private func presentNewTaskEditor(_ groupID: UUID? = nil) {
+        taskEditor = RunnerTaskEditorRequest(task: nil, initialGroupID: groupID)
     }
 }
 

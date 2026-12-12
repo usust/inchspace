@@ -60,6 +60,8 @@ final class TransferManager: ObservableObject {
                     try await operation()
                     guard self.state(for: transfer.id) != .cancelled else { return }
                     self.update(transfer.id) { item in item.state = .completed; item.transferredBytes = item.totalBytes }
+                    self.operations[transfer.id] = nil
+                    self.cancellationTokens[transfer.id] = nil
                 } catch is CancellationError {
                     self.update(transfer.id) { $0.state = .cancelled }
                 } catch {

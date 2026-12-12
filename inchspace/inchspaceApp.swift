@@ -14,25 +14,24 @@ struct inchspaceApp: App {
     @StateObject private var updateManager = UpdateManager()
     @StateObject private var visibilityController = AppVisibilityController.shared
 
+    @StateObject private var repository = LaunchpadRepository()
+    @StateObject private var terminalManager = TerminalManager()
+
     var body: some Scene {
         Window("寸空间", id: "main") {
-            ContentView(updateManager: updateManager)
-                .frame(minWidth: 900, minHeight: 560)
+            ContentView(repository: repository, terminalManager: terminalManager)
+                // The unified toolbar contributes 52 pt to the outer window height.
+                .frame(minWidth: 960, minHeight: 568)
                 .environmentObject(visibilityController)
                 .background(MainWindowBridge(controller: visibilityController))
                 .background(WindowOpeningBridge(controller: visibilityController))
         }
-        .defaultSize(width: 1180, height: 800)
+        .defaultLaunchBehavior(.presented)
+        .defaultSize(width: 1280, height: 840)
         .windowResizability(.contentMinSize)
-        .windowStyle(.hiddenTitleBar)
+        .windowToolbarStyle(.unified(showsTitle: false))
         .commands {
             ToolNavigationCommands()
-            CommandGroup(replacing: .appSettings) {
-                Button("设置…") {
-                    visibilityController.openSettings()
-                }
-                .keyboardShortcut(",", modifiers: .command)
-            }
             CommandGroup(after: .appInfo) {
                 Button("检查更新…") {
                     updateManager.checkForUpdates()
@@ -40,5 +39,10 @@ struct inchspaceApp: App {
                 .disabled(!updateManager.canCheckForUpdates)
             }
         }
+        Settings {
+            SettingsView(repository: repository, updateManager: updateManager, terminalManager: terminalManager)
+                .environmentObject(visibilityController)
+        }
+        .windowResizability(.contentSize)
     }
 }

@@ -14,8 +14,9 @@ final class AppWindowPreferencesTests: XCTestCase {
         XCTAssertTrue(preferences.hidesAfterOpen)
         XCTAssertTrue(preferences.showsDockIcon)
         XCTAssertTrue(preferences.showsMenuBarIcon)
-        XCTAssertEqual(preferences.position, .nearPointer)
+        XCTAssertEqual(preferences.position, .lastPosition)
         XCTAssertEqual(preferences.shortcut, .defaultShortcut)
+        XCTAssertTrue(preferences.shortcutOpensLaunchpad)
         XCTAssertEqual(preferences.shortcut.displayName, "⌥ Space")
     }
 
@@ -34,6 +35,7 @@ final class AppWindowPreferencesTests: XCTestCase {
         first.setShowsMenuBarIcon(false)
         first.setPosition(.screenCenter)
         first.setShortcut(customShortcut)
+        first.setShortcutOpensLaunchpad(false)
 
         let reloaded = AppWindowPreferences(defaults: defaults)
         XCTAssertFalse(reloaded.hidesAfterOpen)
@@ -41,7 +43,89 @@ final class AppWindowPreferencesTests: XCTestCase {
         XCTAssertFalse(reloaded.showsMenuBarIcon)
         XCTAssertEqual(reloaded.position, .screenCenter)
         XCTAssertEqual(reloaded.shortcut, customShortcut)
+        XCTAssertFalse(reloaded.shortcutOpensLaunchpad)
         XCTAssertEqual(reloaded.shortcut.displayName, "⇧⌘ K")
+    }
+
+    func testShortcutOnlyHidesWhenApplicationFavoritesAreAlreadyInFront() {
+        let (defaults, suiteName) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let controller = AppVisibilityController(preferences: AppWindowPreferences(defaults: defaults))
+
+        XCTAssertEqual(controller.shortcutAction(isMainWindowFrontmost: true), .showLaunchpad)
+        XCTAssertEqual(controller.shortcutAction(isMainWindowFrontmost: false), .showLaunchpad)
+        controller.isLaunchpadActive = true
+        XCTAssertEqual(controller.shortcutAction(isMainWindowFrontmost: false), .showLaunchpad)
+        XCTAssertEqual(controller.shortcutAction(isMainWindowFrontmost: true), .hide)
+
+        controller.preferences.setShortcutOpensLaunchpad(false)
+        controller.isLaunchpadActive = false
+        XCTAssertEqual(controller.shortcutAction(isMainWindowFrontmost: true), .hide)
+        XCTAssertEqual(controller.shortcutAction(isMainWindowFrontmost: false), .showWindow)
+    }
+
+    func testMenuBarPrimaryClickLaunchesAndSecondaryClickKeepsTheMenu() throws {
+        func click(_ type: NSEvent.EventType, _ flags: NSEvent.ModifierFlags = []) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: .zero, modifierFlags: flags,
+                                              timestamp: 0, windowNumber: 0, context: nil,
+                                              eventNumber: 1, clickCount: 1, pressure: 0))
+        }
+        XCTAssertFalse(AppVisibilityController.shouldShowStatusMenu(for: try click(.leftMouseUp)))
+        XCTAssertFalse(AppVisibilityController.shouldShowStatusMenu(for: nil))
+        XCTAssertTrue(AppVisibilityController.shouldShowStatusMenu(for: try click(.rightMouseUp)))
+        XCTAssertTrue(AppVisibilityController.shouldShowStatusMenu(for: try click(.leftMouseUp, .control)))
+    }
+
+    func testRecordingDoesNotOverrideLaunchpadOrTranslationCommands() {
+        let (defaults, suiteName) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let controller = AppVisibilityController(preferences: AppWindowPreferences(defaults: defaults))
+        let launchpad = AppGlobalShortcut(keyCode: UInt32(kVK_ANSI_L), modifiers: UInt32(cmdKey | shiftKey), keyLabel: "l")
+        for shortcut in [launchpad, ScreenTranslationController.captureShortcut, ScreenTranslationController.selectionShortcut] {
+            XCTAssertNotNil(shortcut.reservedAction)
+            guard shortcut.reservedAction != nil else { continue }
+            XCTAssertFalse(controller.setGlobalShortcut(shortcut))
+            XCTAssertEqual(controller.preferences.shortcut, .defaultShortcut)
+        }
+        XCTAssertNil(AppGlobalShortcut.defaultShortcut.reservedAction)
+    }
+
+    func testStoredConflictKeepsTheLastVisibleEntryAndDoesNotRewriteTheShortcut() {
+        let (defaults, suiteName) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let preferences = AppWindowPreferences(defaults: defaults)
+        let shortcut = ScreenTranslationController.captureShortcut
+        preferences.setShortcut(shortcut)
+        preferences.setShowsDockIcon(false)
+        let controller = AppVisibilityController(preferences: preferences)
+        controller.registerStoredShortcut()
+        XCTAssertTrue(controller.requiresVisibleIcon)
+        XCTAssertTrue(controller.shortcutRegistrationError?.contains("截图翻译") == true)
+        controller.setShowsMenuBarIcon(false)
+        XCTAssertTrue(preferences.showsMenuBarIcon)
+        preferences.setShowsDockIcon(true)
+        preferences.setShowsMenuBarIcon(false)
+        controller.setShowsDockIcon(false)
+        XCTAssertTrue(preferences.showsDockIcon)
+        XCTAssertEqual(AppWindowPreferences(defaults: defaults).shortcut, shortcut)
+    }
+
+    func testRecreatingWindowFromLaunchpadPreservesCustomShortcutAndSavedCategory() {
+        let (defaults, suiteName) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(SidebarDestination.terminal.rawValue, forKey: "navigation.destination")
+        defaults.set(LaunchItemCategory.website.rawValue, forKey: "launchpad.category")
+        let shortcut = AppGlobalShortcut(keyCode: UInt32(kVK_ANSI_K), modifiers: UInt32(cmdKey | shiftKey), keyLabel: "K")
+        AppWindowPreferences(defaults: defaults).setShortcut(shortcut)
+
+        let preferences = AppWindowPreferences(defaults: defaults)
+        XCTAssertTrue(preferences.shortcutOpensLaunchpad)
+        XCTAssertEqual(defaults.string(forKey: "navigation.destination"), SidebarDestination.terminal.rawValue)
+        preferences.prepareLaunchpadForNewWindow()
+
+        XCTAssertEqual(defaults.string(forKey: "navigation.destination"), SidebarDestination.workspace.rawValue)
+        XCTAssertEqual(defaults.string(forKey: "launchpad.category"), LaunchItemCategory.website.rawValue)
+        XCTAssertEqual(preferences.shortcut, shortcut)
     }
 
     func testApplyingPortablePreferencesKeepsDeviceSpecificSettings() {
@@ -56,6 +140,7 @@ final class AppWindowPreferencesTests: XCTestCase {
         preferences.setShowsDockIcon(false)
         preferences.setShowsMenuBarIcon(false)
         preferences.setShortcut(localShortcut)
+        preferences.setShortcutOpensLaunchpad(false)
 
         preferences.applyPortablePreferences(
             PortableAppPreferences(
@@ -69,6 +154,7 @@ final class AppWindowPreferencesTests: XCTestCase {
         XCTAssertFalse(preferences.showsDockIcon)
         XCTAssertFalse(preferences.showsMenuBarIcon)
         XCTAssertEqual(preferences.shortcut, localShortcut)
+        XCTAssertFalse(preferences.shortcutOpensLaunchpad)
 
         let reloaded = AppWindowPreferences(defaults: defaults)
         XCTAssertFalse(reloaded.hidesAfterOpen)
@@ -76,6 +162,7 @@ final class AppWindowPreferencesTests: XCTestCase {
         XCTAssertFalse(reloaded.showsDockIcon)
         XCTAssertFalse(reloaded.showsMenuBarIcon)
         XCTAssertEqual(reloaded.shortcut, localShortcut)
+        XCTAssertFalse(reloaded.shortcutOpensLaunchpad)
     }
 
     func testLegacySyncSettingsAreNotUsedOrUpdated() {

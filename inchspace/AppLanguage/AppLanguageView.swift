@@ -1,284 +1,240 @@
 import AppKit
 import SwiftUI
 
-struct AppLanguageView: View {
+struct AppLanguageView: WorkspacePage {
     @StateObject private var model = AppLanguageViewModel()
+    @SceneStorage("language.query") private var query = ""
+    @SceneStorage("language.source") private var source = AppLanguageFilter.all.rawValue
+    @SceneSelection<String>("language.selection") private var savedSelection
 
-    var body: some View {
+    var pageContent: some View {
         AppLanguageWorkbenchView(model: model)
-            .task { if model.applications.isEmpty { await model.refresh() } }
-            .onChange(of: model.selection) { _, _ in model.loadPreference() }
-            .alert("应用语言", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
-                Button("好", role: .cancel) { model.error = nil }
-            } message: { Text(model.error ?? "") }
-    }
-}
-
-enum AppLanguageLayout {
-    static let listMinimumWidth: CGFloat = 240
-    static let listMaximumWidth: CGFloat = 360
-    static let detailMinimumWidth: CGFloat = 400
-    static let wideMinimumWidth = listMaximumWidth + detailMinimumWidth + 1
-
-    static func isWide(width: CGFloat) -> Bool {
-        width >= wideMinimumWidth
-    }
-
-    static func listHeight(availableHeight: CGFloat) -> CGFloat {
-        min(280, max(0, availableHeight) * 0.42)
+            .preference(key: UnsavedInlineEdits.self, value: model.selection != nil && model.selectedLanguage != model.savedLanguage)
+            .task {
+                guard model.applications.isEmpty else { return }
+                let restored = savedSelection
+                model.search = query
+                model.filter = AppLanguageFilter(rawValue: source) ?? .all
+                await model.refresh()
+                guard !Task.isCancelled else { return }
+                model.selections = restored.intersection(model.filteredApplications.map(\.id))
+            }
+            .onChange(of: model.search) { _, value in query = value }
+            .onChange(of: model.filter) { _, value in source = value.rawValue }
+            .onChange(of: model.selections) { _, value in savedSelection = value; model.loadPreference() }
     }
 }
 
 struct AppLanguageWorkbenchView: View {
     @ObservedObject var model: AppLanguageViewModel
+    @SceneStorage("language.inspector") private var showsInspector = true
+    @State private var compact = false
+    @State private var compactInspectorRequested = false
+    @State private var searchRequest = 0
+
+    @ObservedObject private var batch: AppBatchOperation<String>
+    @State private var languageTargets: [LanguageApplication] = []
+    @State private var draftLanguage = ""
+    @FocusState private var listFocused: Bool
+
+    init(model: AppLanguageViewModel) {
+        self.model = model
+        self.batch = model.batch
+    }
+
+    private var selectedApps: [LanguageApplication] { model.filteredApplications.filter { model.selections.contains($0.id) } }
+    private var languages: [String] { Set(languageTargets.flatMap(\.languages)).sorted() }
 
     var body: some View {
-        GeometryReader { page in
-            VStack(spacing: 0) {
-                header
-                GeometryReader { content in
-                    if AppLanguageLayout.isWide(width: content.size.width) {
-                        HSplitView {
-                            applicationList
-                                .frame(minWidth: AppLanguageLayout.listMinimumWidth, idealWidth: 290,
-                                       maxWidth: AppLanguageLayout.listMaximumWidth)
-                            applicationDetail
-                                .frame(minWidth: AppLanguageLayout.detailMinimumWidth)
-                        }
-                        .frame(width: content.size.width, height: content.size.height)
-                    } else {
-                        VStack(spacing: 0) {
-                            applicationList
-                                .frame(height: AppLanguageLayout.listHeight(availableHeight: content.size.height))
-                            Divider()
-                            applicationDetail
-                        }
-                        .frame(width: content.size.width, height: content.size.height)
+        browser
+            .appInspector(isPresented: $showsInspector, storageKey: "language.inspectorWidth", selectionKey: model.selections, width: 360,
+                          presentsInCompactWidth: compactInspectorRequested && model.selection != nil) {
+                applicationDetail
+            }
+            .onGeometryChange(for: Bool.self) { $0.size.width < AppTokens.inspectorBreakpoint } action: { compact = $0 }
+            .onChange(of: model.isScanning) { previous, scanning in
+                if previous && !scanning { AccessibilityNotification.Announcement("扫描完成，共 \(model.applications.count) 个应用").post() }
+            }
+            .onChange(of: model.selection) { _, selection in
+                if selection == nil { compactInspectorRequested = false }
+                else if !compact { showsInspector = true }
+            }
+            .onChange(of: showsInspector) { _, showing in if !showing { compactInspectorRequested = false } }
+            .sheet(isPresented: Binding(get: { !languageTargets.isEmpty }, set: { if !$0 { languageTargets = [] } })) {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("为 \(languageTargets.count) 个应用设置语言").font(.title3.bold())
+                    Picker("显示语言", selection: $draftLanguage) {
+                        ForEach(languages, id: \.self) { Text("\(LanguageApplication.languageName($0)) · \($0)").tag($0) }
                     }
+                    Text("未声明该语言的应用会跳过。更改在下次启动应用时生效。").font(.callout).foregroundStyle(.secondary)
+                    HStack { Spacer(); Button("取消") { languageTargets = [] }.keyboardShortcut(.cancelAction)
+                        Button("设置语言") { model.apply(draftLanguage, to: languageTargets) { listFocused = true }; languageTargets = [] }.keyboardShortcut(.defaultAction).disabled(draftLanguage.isEmpty)
+                    }
+                }.padding(24).frame(width: 430)
+            }
+            .appCommands {
+                AppCommand("搜索应用", key: "f") { searchRequest += 1 }
+                AppCommand("显示或隐藏检查器", key: "i", modifiers: [.command, .option]) {
+                    let visible = showsInspector && (!compact || compactInspectorRequested)
+                    compactInspectorRequested = !visible
+                    showsInspector = !visible
+                }
+                if !selectedApps.isEmpty, !model.isBusy, !model.isScanning {
+                    AppCommand("为 \(selectedApps.count) 个应用设置语言…") { chooseLanguage(selectedApps) }
+                    AppCommand("恢复 \(selectedApps.count) 个应用跟随系统") { model.apply(nil, to: selectedApps) { listFocused = true } }
+                }
+                if !model.isBusy && !model.isScanning {
+                    AppCommand("重新扫描应用", key: "r", action: refresh)
+                    AppCommand("添加应用…", key: "n", action: model.addApplication)
                 }
             }
-            .frame(width: page.size.width, height: page.size.height)
-        }
-    }
-
-    private var applicationDetail: some View {
-        ScrollView {
-            if let app = model.selectedApp {
-                detail(app)
-                    .padding(AppLayout.pagePadding)
-                    .frame(maxWidth: AppLayout.contentMaxWidth, alignment: .leading)
-                    .frame(maxWidth: .infinity, alignment: .top)
-            } else {
-                ContentUnavailableView("选择一个应用", systemImage: "character.bubble")
-                    .frame(maxWidth: .infinity, minHeight: 360)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private var header: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 24) {
-                headerTitle
-                Spacer(minLength: 16)
-                headerActions
-            }
-            VStack(alignment: .leading, spacing: 14) {
-                headerTitle
-                headerActions
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .appFeatureHeaderBackground()
-    }
-
-    private var headerTitle: some View {
-        AppFeatureTitle("应用语言", subtitle: "为单个应用指定显示语言")
-            .fixedSize(horizontal: true, vertical: false)
-    }
-
-    private var headerActions: some View {
-        HStack(spacing: 12) {
-            if model.isScanning {
-                ProgressView().controlSize(.small).accessibilityLabel("正在扫描应用")
-            }
-            Button("重新扫描", systemImage: "arrow.clockwise") { Task { await model.refresh() } }
-                .buttonStyle(.glass)
-                .help("重新扫描应用目录与 Spotlight 索引")
+        .appWindowToolbar(.appLanguage, subtitle: "\(model.applications.count) 个应用") {
+            if model.isScanning { ProgressView("正在扫描应用").controlSize(.small) }
+            Button("重新扫描", systemImage: "arrow.clockwise", action: refresh)
+                .disabled(model.isBusy || model.isScanning).help(busyHelp ?? "重新扫描目录与 Spotlight 索引")
+                .accessibilityLabel("重新扫描应用")
             Button("添加应用", systemImage: "plus", action: model.addApplication)
-                .buttonStyle(.glassProminent)
+                .appPrimaryToolbarAction()
+                .disabled(model.isBusy || model.isScanning).help(busyHelp ?? "选择本机应用")
+                .accessibilityLabel("添加本机应用")
         }
-        .buttonStyle(.bordered)
-        .disabled(model.isBusy || model.isScanning)
     }
+
+    private var browser: some View {
+        VStack(spacing: 0) {
+            if let error = model.error { AppBanner(error, severity: .error, retry: refresh).padding(12) }
+            if !model.warnings.isEmpty { AppBanner(model.warnings.joined(separator: "\n"), severity: .warning).padding(12) }
+            applicationList
+        }
+    }
+
+    private var busyHelp: String? {
+        if model.isScanning { return "正在扫描应用目录" }
+        if model.isBusy { return "正在保存或重启应用" }
+        return nil
+    }
+
+    private func refresh() { model.error = nil; Task { await model.refresh() } }
 
     private var applicationList: some View {
         VStack(spacing: 0) {
-            listControls.padding(.horizontal, 12).padding(.top, 5).padding(.bottom, 6)
-            List(selection: $model.selection) {
-                ForEach(model.filteredApplications) { app in
-                    HStack(spacing: 10) {
-                        Image(nsImage: NSWorkspace.shared.icon(forFile: app.url.path))
-                            .resizable().frame(width: 32, height: 32)
-                            .accessibilityHidden(true)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(app.name)
-                                .fontWeight(model.selection == app.id ? .semibold : .regular)
-                                .lineLimit(1)
-                            Text(app.languages.isEmpty ? "未声明语言" : "\(app.languages.count) 种语言")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 0)
+            HStack(spacing: 12) {
+                LocalToolSearchField(prompt: "搜索名称、标识或路径", text: $model.search, focusRequest: searchRequest)
+                Picker("来源", selection: $model.filter) {
+                    ForEach(AppLanguageFilter.allCases) { filter in Text(filter.accessibilityTitle).tag(filter) }
+                }.pickerStyle(.menu)
+            }.padding(12).disabled(model.isBusy)
+                .help(model.isBusy ? "正在保存或重启所选应用" : "筛选应用列表")
+            Divider()
+            List(model.filteredApplications, selection: $model.selections) { app in
+                HStack(spacing: 12) {
+                    Image(nsImage: NSWorkspace.shared.icon(forFile: app.url.path))
+                        .resizable().frame(width: 32, height: 32).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(app.name).lineLimit(1)
+                        Text(app.languages.isEmpty ? "未声明语言" : "\(app.languages.count) 种语言")
+                            .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                     }
-                    .padding(.vertical, 7)
-                    .tag(app.id)
-                    .help(app.url.path)
-                }
+                    Spacer(minLength: 0)
+                }.frame(minHeight: AppTokens.minRowHeight).tag(app.id).help(app.url.path)
             }
-            .listStyle(.inset)
-            .scrollContentBackground(.hidden)
+            .listStyle(.inset).disabled(model.isBusy)
+            .accessibilityLabel("应用列表")
+            .focused($listFocused)
+            .appSelection($model.selections, visible: model.filteredApplications.map(\.id), ready: !model.isScanning)
+            .contextMenu(forSelectionType: String.self) { ids in
+                let apps = model.filteredApplications.filter { ids.contains($0.id) }
+                if ids.isEmpty { Button("全选可见应用") { model.selections = Set(model.filteredApplications.map(\.id)) }; Button("重新扫描", action: refresh) }
+                else {
+                    if let id = ids.first, ids.count == 1 { Button("查看语言设置") { model.selection = id; presentInspector() } }
+                    batchActions(apps)
+                    AppCopyButton("复制应用路径", text: { apps.map(\.url.path).joined(separator: "\n") })
+                }
+            } primaryAction: { ids in if ids.count == 1 { model.selections = ids; presentInspector() } }
             .overlay {
                 if model.filteredApplications.isEmpty {
-                    ContentUnavailableView(model.isScanning ? "正在发现应用" : "没有找到应用",
-                                           systemImage: "magnifyingglass",
-                                           description: Text(model.isScanning ? "正在读取本机应用信息…" : "尝试切换分类、修改关键词或添加应用。"))
-                }
-            }
-            HStack(spacing: 8) {
-                Text("\(model.filteredApplications.count) / \(model.applications.count) 个应用")
-                    .monospacedDigit()
-            }
-            .font(.caption).foregroundStyle(.secondary)
-            .padding(.horizontal, 16).padding(.vertical, 12)
-        }
-        .disabled(model.isBusy)
-    }
-
-    private var listControls: some View {
-        VStack(spacing: 7) {
-            LocalToolSearchField(prompt: "搜索名称、标识或路径", text: $model.search)
-            Picker("应用来源", selection: $model.filter) {
-                ForEach(AppLanguageFilter.allCases) { filter in
-                    Text(filter.title).tag(filter).accessibilityLabel(filter.accessibilityTitle)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .accessibilityLabel("按应用来源筛选")
-        }
-    }
-
-    @ViewBuilder
-    private func languageActions(_ app: LanguageApplication) -> some View {
-        let hasChanges = model.selectedLanguage != model.savedLanguage
-        let unavailableReason = AppLanguageRestartService.unavailableReason(for: app)
-        Button("仅保存") { Task { await model.save() } }
-            .buttonStyle(.bordered)
-            .disabled(!model.preferenceReadable || !hasChanges)
-        Button {
-            Task {
-                if hasChanges { await model.save(restart: true) }
-                else { await model.restartSelectedApplication() }
-            }
-        } label: {
-            Label(model.isRestarting ? "正在重启…" : (hasChanges ? "保存并重启" : "重启应用"), systemImage: "arrow.clockwise")
-        }
-        .buttonStyle(.glassProminent)
-        .disabled(unavailableReason != nil || !model.preferenceReadable)
-        .help(unavailableReason ?? "正常退出并重新打开应用；未运行时直接打开。")
-    }
-
-    private func detail(_ app: LanguageApplication) -> some View {
-        VStack(alignment: .leading, spacing: AppLayout.sectionSpacing) {
-            applicationIdentity(app)
-            VStack(alignment: .leading, spacing: 18) {
-                HStack {
-                    Label("界面语言", systemImage: "globe").font(.headline)
-                    Spacer()
-                    if model.selectedLanguage != model.savedLanguage {
-                        Text("未保存").font(.caption).foregroundStyle(.secondary)
+                    if model.isScanning { ProgressView("正在读取本机应用…") }
+                    else if !model.search.isEmpty || model.filter != .all {
+                        AppEmptyState("没有匹配的应用", symbol: "magnifyingglass", description: "更改关键词或应用来源。", actionTitle: "清除筛选") { model.search = ""; model.filter = .all }
+                    } else {
+                        AppEmptyState("暂无应用", symbol: "app", description: "请选择本机应用以配置显示语言。", actionTitle: "添加应用", action: model.addApplication)
                     }
                 }
-                Text("当前设置：\(model.savedLanguage.isEmpty ? "跟随系统" : LanguageApplication.languageName(model.savedLanguage))")
+            }
+            Divider()
+            AppBatchFeedback(operation: batch, resultText: { result in
+                result.replacingOccurrences(of: "设置应用语言 · 成功 ", with: "已设置 ")
+                    .replacingOccurrences(of: "恢复跟随系统 · 成功 ", with: "已恢复跟随系统 ")
+            })
+            if model.selections.isEmpty {
+                Text("显示 \(model.filteredApplications.count) / 共 \(model.applications.count)").font(.caption)
+                    .foregroundStyle(.secondary).monospacedDigit().frame(maxWidth: .infinity, alignment: .leading).padding(12)
+            } else {
+                AppBatchBar(count: model.selections.count, clear: { model.selections.removeAll() }) {
+                    if compact, model.selection != nil { Button("查看设置", action: presentInspector) }
+                    batchActions(selectedApps)
+                }
+            }
+        }
+    }
+
+    private func presentInspector() { compactInspectorRequested = true; showsInspector = true }
+
+    private func chooseLanguage(_ apps: [LanguageApplication]) {
+        draftLanguage = Set(apps.flatMap(\.languages)).sorted().first ?? ""
+        languageTargets = apps
+    }
+
+    @ViewBuilder private func batchActions(_ apps: [LanguageApplication]) -> some View {
+        Button("设置同一语言…") { chooseLanguage(apps) }.disabled(model.isBusy || model.isScanning || apps.allSatisfy { $0.languages.isEmpty })
+        Button("恢复跟随系统") { model.apply(nil, to: apps) { listFocused = true } }.disabled(model.isBusy || model.isScanning)
+    }
+
+    private var applicationDetail: some View {
+        AppInspector("应用语言设置") {
+            if let app = model.selectedApp {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(app.name).font(.headline).textSelection(.enabled)
+                    Text(app.bundleIdentifier ?? "无应用标识").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    Text(app.url.path).font(.system(.callout, design: .monospaced)).foregroundStyle(.secondary).textSelection(.enabled)
+                    Button("在访达中显示", systemImage: "folder") { NSWorkspace.shared.activateFileViewerSelecting([app.url]) }
+                }
+                Divider()
+                let hasChanges = model.selectedLanguage != model.savedLanguage
+                let unavailableReason = AppLanguageRestartService.unavailableReason(for: app)
+                let editingHelp = busyHelp ?? (model.preferenceReadable ? nil : "无法读取应用的语言偏好设置")
+                Text("当前设置 · \(model.savedLanguage.isEmpty ? "跟随系统" : LanguageApplication.languageName(model.savedLanguage))")
                     .font(.callout).foregroundStyle(.secondary)
                 Picker("显示语言", selection: $model.selectedLanguage) {
                     Text("跟随系统").tag("")
                     if !model.savedLanguage.isEmpty && !app.languages.contains(model.savedLanguage) {
                         Text("\(LanguageApplication.languageName(model.savedLanguage))（现有设置）").tag(model.savedLanguage)
                     }
-                    ForEach(app.languages, id: \.self) { code in
-                        Text("\(LanguageApplication.languageName(code)) · \(code)").tag(code)
-                    }
-                }
-                .controlSize(.large)
-                .disabled(!model.preferenceReadable || model.isBusy || model.isScanning)
-                Button("恢复跟随系统") { model.selectedLanguage = "" }
-                    .buttonStyle(.link)
+                    ForEach(app.languages, id: \.self) { Text("\(LanguageApplication.languageName($0)) · \($0)").tag($0) }
+                }.disabled(!model.preferenceReadable || model.isBusy || model.isScanning)
+                    .help(editingHelp ?? "选择该应用的显示语言")
+                Button("恢复跟随系统") { model.selectedLanguage = "" }.buttonStyle(.link)
                     .disabled(model.selectedLanguage.isEmpty || !model.preferenceReadable || model.isBusy || model.isScanning)
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 12) { languageActions(app) }
-                    VStack(alignment: .leading, spacing: 12) { languageActions(app) }
+                    .help(editingHelp ?? (model.selectedLanguage.isEmpty ? "当前已跟随系统" : "将显示语言改为跟随系统"))
+                HStack {
+                    Button("保存") { Task { await model.save() } }.buttonStyle(.bordered)
+                        .disabled(!hasChanges || !model.preferenceReadable || model.isBusy || model.isScanning)
+                        .help(editingHelp ?? (hasChanges ? "保存语言设置" : "选择其他语言后可保存"))
+                    Button(hasChanges ? "保存并重启" : "重启应用") {
+                        Task { if hasChanges { await model.save(restart: true) } else { await model.restartSelectedApplication() } }
+                    }.buttonStyle(.borderedProminent)
+                        .disabled(unavailableReason != nil || !model.preferenceReadable || model.isBusy || model.isScanning)
+                        .help(editingHelp ?? unavailableReason ?? "退出并重新打开所选应用")
                 }
-                .disabled(model.isBusy || model.isScanning)
-                if let status = model.status {
-                    HStack(spacing: 8) {
-                        if model.isBusy { ProgressView().controlSize(.small) }
-                        Text(status).font(.callout).foregroundStyle(.secondary)
-                    }
-                    .accessibilityElement(children: .combine)
-                }
-                if app.languages.count < 2 {
-                    Text("此应用未提供多语言支持。")
-                        .font(.callout).foregroundStyle(.secondary)
-                }
-                if app.bundleIdentifier == nil {
-                    Text("缺少应用标识，无法保存单应用语言设置。")
-                        .font(.callout).foregroundStyle(.secondary)
-                }
+                if let unavailableReason { Text(unavailableReason).font(.caption).foregroundStyle(.secondary) }
+                if app.languages.count < 2 { Text("此应用未提供多语言支持。").font(.caption).foregroundStyle(.secondary) }
+                if app.bundleIdentifier == nil { Text("缺少应用标识，无法保存语言设置。").font(.caption).foregroundStyle(.secondary) }
+                if model.isBusy { ProgressView(model.isRestarting ? "正在重启…" : "正在保存…").controlSize(.small) }
+                if let status = model.status, !model.isBusy { AppBanner(status, severity: .info) }
+                if compact, let error = model.error { AppBanner(error, severity: .error) }
+            } else if model.selections.count > 1 { Text("已选 \(model.selections.count) 个应用"); batchActions(selectedApps) } else {
+                AppEmptyState("请选择应用", symbol: "character.bubble", description: "在列表中选择应用，查看可用语言和当前设置。")
             }
-            .padding(18)
-            .appSurface()
-
-            if !model.warnings.isEmpty {
-                Label(model.warnings.joined(separator: "\n"), systemImage: "exclamationmark.triangle")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            Divider()
-            VStack(alignment: .leading, spacing: 12) {
-                Text("应用位置").font(.subheadline.weight(.medium))
-                Text(app.url.path)
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
-                Button("在 Finder 中显示", systemImage: "folder") {
-                    NSWorkspace.shared.activateFileViewerSelecting([app.url])
-                }
-                .buttonStyle(.bordered)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func applicationIdentity(_ app: LanguageApplication) -> some View {
-        HStack(alignment: .top, spacing: 16) {
-            Image(nsImage: NSWorkspace.shared.icon(forFile: app.url.path))
-                .resizable().frame(width: 56, height: 56).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 8) {
-                Text(app.name).font(.title2.weight(.semibold))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
-                Text(app.bundleIdentifier ?? "无应用标识")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
-                Text(app.isAppleApplication ? AppLanguageFilter.apple.title : AppLanguageFilter.user.title)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8).padding(.vertical, 3)
-                    .background(Color.primary.opacity(0.06), in: .capsule)
-                    .accessibilityLabel(app.isAppleApplication ? "Apple 应用" : "用户应用")
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }

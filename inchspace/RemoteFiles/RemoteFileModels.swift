@@ -1,4 +1,5 @@
 import Foundation
+import UniformTypeIdentifiers
 
 enum FileItemKind: String, Sendable {
     case file, directory, symbolicLink
@@ -13,6 +14,28 @@ struct FileItem: Identifiable, Hashable, Sendable {
     var modifiedAt: Date?
     var permissions: String?
     var linkTarget: String?
+
+    var symbol: String {
+        if kind == .directory { return "folder.fill" }
+        if kind == .symbolicLink { return "link" }
+        let ext = (name as NSString).pathExtension.lowercased()
+        if ["dmg", "iso", "img", "sparseimage", "sparsebundle"].contains(ext) { return "externaldrive" }
+        if ["zip", "tar", "gz", "bz2", "xz", "zst", "rar", "7z", "tgz"].contains(ext) { return "doc.zipper" }
+        if ["swift", "py", "rs", "go", "js", "ts", "tsx", "jsx", "c", "cpp", "h", "java", "rb", "sh", "zsh", "json", "yaml", "yml", "html", "css"].contains(ext) { return "chevron.left.forwardslash.chevron.right" }
+        if ["csv", "tsv", "xlsx", "xls", "numbers", "ods"].contains(ext) { return "tablecells" }
+        if ["ppt", "pptx", "key", "odp"].contains(ext) { return "rectangle.on.rectangle" }
+        guard let type = UTType(filenameExtension: ext) else { return "doc" }
+        if type.conforms(to: .image) { return "photo" }
+        if type.conforms(to: .movie) { return "film" }
+        if type.conforms(to: .audio) { return "music.note" }
+        if type.conforms(to: .pdf) { return "doc.richtext" }
+        if type.conforms(to: .sourceCode) { return "chevron.left.forwardslash.chevron.right" }
+        if type.conforms(to: .spreadsheet) { return "tablecells" }
+        if type.conforms(to: .presentation) { return "rectangle.on.rectangle" }
+        if type.conforms(to: .archive) { return "doc.zipper" }
+        if type.conforms(to: .text) { return "doc.text" }
+        return "doc"
+    }
 
     init(name: String, path: String, kind: FileItemKind, size: Int64 = 0, modifiedAt: Date? = nil, permissions: String? = nil, linkTarget: String? = nil) {
         id = path
@@ -93,6 +116,8 @@ struct PendingTransferConflict: Identifiable {
     let item: FileItem
     let destination: String
     let existingSize: Int64
+    var uploadContents: Data? = nil
+    var opensFile = false
 }
 
 struct FileNamePrompt: Identifiable {

@@ -150,6 +150,14 @@ struct ArchiveAutopilot {
         return try await configured.runStages(progress: progress)
     }
 
+    /// Retry just the file the user selected. Folder audits and grouping concern the whole workspace.
+    func retryFile(_ path: String) async throws {
+        var configured = self
+        configured.convention = await service.snapshot().convention
+        var summary = ArchiveRunSummary(), status = ArchiveRunProgress()
+        try await configured.reviewFiles(since: Date(), &summary, &status, { _ in }, onlyPath: path)
+    }
+
     private func runStages(progress: Progress) async throws -> ArchiveRunSummary {
         var summary = ArchiveRunSummary()
         var status = ArchiveRunProgress()
@@ -545,7 +553,7 @@ struct ArchiveAutopilot {
     // MARK: Stage 2 – files in small batches, applied one at a time
 
     private func reviewFiles(since start: Date, _ summary: inout ArchiveRunSummary, _ status: inout ArchiveRunProgress,
-                             _ progress: Progress) async throws {
+                             _ progress: Progress, onlyPath: String? = nil) async throws {
         var waits = 0
         var round = 0
         while true {
@@ -556,7 +564,7 @@ struct ArchiveAutopilot {
             status.receivedCharacters = 0
             progress(status)
             // Files whose record still matches their fingerprint are not offered again.
-            let context = try await service.prepareAIContext(limit: batchSize, keywordLimit: keywordLimit, reviewedSince: start)
+            let context = try await service.prepareAIContext(limit: batchSize, keywordLimit: keywordLimit, reviewedSince: start, onlyPath: onlyPath)
             status.remainingFiles = context.files.count + context.pendingCount
             if context.files.isEmpty {
                 // Newly seen files must hold still for a moment before they are touched.
@@ -568,6 +576,7 @@ struct ArchiveAutopilot {
                     try await Task.sleep(for: stableWait)
                     continue
                 }
+                if onlyPath != nil { throw ArchiveNeedsReview("文件未稳定、被跳过或存在待核对的操作。请检查文件后重试。") }
                 return
             }
             waits = 0
@@ -660,6 +669,7 @@ struct ArchiveAutopilot {
                     progress(status)
                 }
             }
+            if onlyPath != nil { return }
         }
     }
 

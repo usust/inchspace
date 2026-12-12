@@ -3,14 +3,59 @@ import XCTest
 
 @MainActor
 final class WorkspaceNavigationTests: XCTestCase {
-    func testCatalogContainsEveryToolOnceAndExcludesSidebarPages() {
-        let tools = ToolSection.allCases.flatMap(\.destinations)
-        let otherRoutes = SidebarDestination.workspaceItems + [.settings]
-        XCTAssertEqual(SidebarDestination.workspaceItems, [.overview, .workspace, .catalog])
-        XCTAssertTrue(Set(tools).isDisjoint(with: otherRoutes))
-        XCTAssertEqual(Set(tools + otherRoutes), Set(SidebarDestination.allCases))
-        XCTAssertEqual(tools.count, Set(tools).count)
-        XCTAssertTrue(SidebarDestination.quickTools.allSatisfy { tools.contains($0) })
+    func testEveryRouteKeepsExactlyOneSidebarEntryWithOrWithoutPins() {
+        let all = SidebarDestination.allCases
+        let pinned = [PinnedTools(), PinnedTools(rawValue: "terminal,appLanguage,runner,hotspot"),
+                      PinnedTools(rawValue: all.map(\.rawValue).joined(separator: ","))]
+        for pins in pinned {
+            let home = WorkspaceSidebarItems(selection: .overview, pins: pins)
+            XCTAssertNil(home.current)
+            for item in all {
+                let rows = WorkspaceSidebarItems(selection: item, pins: pins)
+                let visible = SidebarDestination.workspaceItems + rows.shortcuts + rows.favorites + [rows.current].compactMap { $0 }
+                XCTAssertTrue(visible.contains(item), item.title)
+                XCTAssertEqual(Set(visible).count, visible.count, item.title)
+                XCTAssertEqual(rows.shortcuts, home.shortcuts)
+                XCTAssertEqual(rows.favorites, pins.destinations)
+            }
+        }
+    }
+
+    func testLaunchpadStaysInFixedNavigationRegardlessOfStoredPinsAndSelection() {
+        let pins = PinnedTools(rawValue: "workspace,runner,terminal,overview")
+        XCTAssertEqual(pins.destinations, [.runner, .terminal])
+        let rows = WorkspaceSidebarItems(selection: .workspace, pins: pins)
+        XCTAssertNil(rows.current)
+        XCTAssertFalse(rows.shortcuts.contains(.workspace))
+        XCTAssertFalse(rows.favorites.contains(.workspace))
+        XCTAssertEqual(SidebarDestination.workspaceItems, [.overview, .workspace])
+    }
+
+    func testConfirmingLaunchpadAfterInlineEditingPreservesHistoryInBothDirections() {
+        var history = WorkspaceHistory()
+        history.visit(from: .appLanguage, to: .workspace)
+        history.visit(from: .workspace, to: .environmentVariables)
+        let request = LaunchpadNavigation.history(.back)
+        XCTAssertEqual(history.destination(.back), .workspace)
+        XCTAssertNil(history.destination(.forward))
+        XCTAssertEqual(request.confirm(in: &history), .workspace)
+        history.visit(from: .environmentVariables, to: .workspace)
+        XCTAssertEqual(history.destination(.forward), .environmentVariables)
+        XCTAssertEqual(history.move(.back), .appLanguage)
+        XCTAssertEqual(LaunchpadNavigation.history(.forward).confirm(in: &history), .workspace)
+        history.visit(from: .appLanguage, to: .workspace)
+        XCTAssertEqual(history.destination(.forward), .environmentVariables)
+        XCTAssertNil(request.confirm(in: &history), "A stale request must not move to another tool")
+        XCTAssertEqual(history.move(.forward), .environmentVariables)
+        XCTAssertEqual(LaunchpadNavigation.direct.confirm(in: &history), .workspace)
+        history.visit(from: .environmentVariables, to: .workspace)
+        XCTAssertEqual(history.destination(.back), .environmentVariables)
+    }
+
+    func testSidebarContainsEveryDestinationOnce() {
+        let items = SidebarDestination.workspaceItems + ToolSection.allCases.flatMap(\.destinations)
+        XCTAssertEqual(items.count, 19)
+        XCTAssertEqual(Set(items), Set(SidebarDestination.allCases))
     }
 
     func testSearchFindsFunctionsByExistingNameProtocolAndCategory() {
@@ -20,6 +65,16 @@ final class WorkspaceNavigationTests: XCTestCase {
         XCTAssertTrue(SidebarDestination.environmentVariables.matches("开发 PATH"))
         XCTAssertFalse(SidebarDestination.autoArchive.matches("PATH"))
         XCTAssertTrue(SidebarDestination.allCases.allSatisfy { $0.matches($0.title) })
+    }
+
+    func testRecentToolsRestoreExistingHistoryAndKeepSixDistinctTools() {
+        var recent = RecentTools(rawValue: "settings,runner,removed,terminal,runner,catalog,servers,autoArchive,remoteFiles,portManager")
+        XCTAssertEqual(recent.destinations, [.runner, .terminal, .servers, .autoArchive, .remoteFiles, .portManager])
+        recent.record(.terminal)
+        recent.record(.codexChats)
+        recent.record(.overview)
+        XCTAssertEqual(RecentTools(rawValue: recent.rawValue).destinations,
+                       [.codexChats, .terminal, .runner, .servers, .autoArchive, .remoteFiles])
     }
 
     func testPinsRememberInsertionOrderAndCanBeRemoved() {

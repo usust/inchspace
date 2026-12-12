@@ -12,7 +12,7 @@ struct SettingsView: View {
     @ObservedObject var repository: LaunchpadRepository
     @ObservedObject var updateManager: UpdateManager
     @ObservedObject var terminalManager: TerminalManager
-    @Binding var selectedCategory: SettingsTab
+    @AppStorage("settings.category") private var selectedCategory: SettingsTab = .general
 
     private var generalSettings: some View {
         Group {
@@ -38,6 +38,7 @@ struct SettingsView: View {
                         systemImage: "dock.rectangle"
                     )
                 }
+                .disabled(visibilityController.requiresVisibleIcon && !visibilityController.preferences.showsMenuBarIcon)
 
                 Toggle(isOn: Binding(
                     get: { visibilityController.preferences.showsMenuBarIcon },
@@ -45,10 +46,11 @@ struct SettingsView: View {
                 )) {
                     SettingsPreferenceLabel(
                         title: "显示菜单栏图标",
-                        description: "通过菜单栏快速访问程序",
+                        description: "单击打开启动台，右键或按住 Control 单击显示菜单",
                         systemImage: "menubar.rectangle"
                     )
                 }
+                .disabled(visibilityController.requiresVisibleIcon && !visibilityController.preferences.showsDockIcon)
 
                 LabeledContent {
                     Picker("窗口位置", selection: Binding(
@@ -70,7 +72,9 @@ struct SettingsView: View {
                 }
             }
 
-            Section("启动台布局") {
+            GlobalShortcutSection(preferences: visibilityController.preferences)
+
+            Section("启动台分页布局") {
                 Picker("每页行数", selection: Binding(
                     get: { repository.library.layout.rows },
                     set: { repository.setLayout(rows: $0, columns: repository.library.layout.columns) }
@@ -83,113 +87,33 @@ struct SettingsView: View {
                 )) {
                     ForEach(LaunchpadLayoutPreferences.columnRange, id: \.self) { Text("\($0) 列").tag($0) }
                 }
-                Text("每页最多 \(repository.library.layout.capacity) 个入口。调整窗口大小只改变间距，不改变行列数。")
+                Text("每个分类每页最多显示 \(repository.library.layout.capacity) 个快捷入口。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-
-            Section("全局快捷键") {
-                LabeledContent {
-                    GlobalShortcutRecorder()
-                } label: {
-                    SettingsPreferenceLabel(
-                        title: "全局快捷键",
-                        description: "在任何应用中快速显示或隐藏主窗口",
-                        systemImage: "keyboard"
-                    )
-                }
-
-                if let message = visibilityController.shortcutRegistrationError {
-                    Label(message, systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
-            }
         }
-    }
-
-    private var categoryNavigation: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 4) {
-                ForEach(SettingsTab.allCases) { category in
-                    Button {
-                        selectedCategory = category
-                    } label: {
-                        Label(category.title, systemImage: category.symbol)
-                            .font(.system(size: 13, weight: selectedCategory == category ? .semibold : .regular))
-                            .fixedSize()
-                            .padding(.horizontal, 12)
-                            .frame(height: 32)
-                            .foregroundStyle(selectedCategory == category ? Color.accentColor : .primary)
-                            .background(selectedCategory == category ? Color.accentColor.opacity(0.14) : .clear, in: Capsule())
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(selectedCategory == category ? .isSelected : [])
-                }
-            }
-            .padding(4)
-            .background(.quaternary.opacity(0.45), in: Capsule())
-            Picker("设置分类", selection: $selectedCategory) {
-                ForEach(SettingsTab.allCases) { category in
-                    Label(category.title, systemImage: category.symbol).tag(category)
-                }
-            }
-            .pickerStyle(.menu)
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("设置分类")
-    }
-
-    private var settingsForm: some View {
-        Form {
-            if selectedCategory == .general {
-                generalSettings
-            }
-            if selectedCategory == .terminal {
-                TerminalSettingsSection(manager: terminalManager)
-            }
-            TerminalAISettingsSection(
-                settings: terminalManager.aiSettings,
-                isVisible: selectedCategory == .ai
-            )
-            if selectedCategory == .updates {
-                UpdateSettingsSection(updateManager: updateManager)
-            }
-        }
-        .formStyle(.grouped)
-        .scrollContentBackground(.hidden)
-        .frame(maxWidth: 780)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 16) {
-                AppFeatureTitle("设置")
-                Spacer(minLength: 12)
-                categoryNavigation
-            }
-            .appFeatureHeaderBackground()
-
-            ZStack(alignment: .top) {
-                // Keep provider and credential edits alive when visiting another category.
-                settingsForm
-                    .opacity(selectedCategory == .backup ? 0 : 1)
-                    .allowsHitTesting(selectedCategory != .backup)
-                    .disabled(selectedCategory == .backup)
-                    .accessibilityHidden(selectedCategory == .backup)
-                if selectedCategory == .backup {
-                    ScrollView {
-                        ConfigurationBackupSettingsSection(repository: repository, preferences: visibilityController.preferences)
-                            .padding(AppLayout.pagePadding)
-                            .frame(maxWidth: 820)
-                            .frame(maxWidth: .infinity)
+        TabView(selection: $selectedCategory) {
+            ForEach(SettingsTab.allCases) { category in
+                Tab(category.title, systemImage: category.symbol, value: category) {
+                    Form {
+                        switch category {
+                        case .general: generalSettings
+                        case .terminal: TerminalSettingsSection(manager: terminalManager)
+                        case .ai: TerminalAISettingsSection(settings: terminalManager.aiSettings)
+                        case .backup: ConfigurationBackupSettingsSection(repository: repository, preferences: visibilityController.preferences)
+                        case .updates: UpdateSettingsSection(updateManager: updateManager)
+                        }
                     }
+                    .formStyle(.grouped)
+                    .frame(maxWidth: 600)
                 }
             }
         }
-        .navigationTitle("设置")
+        // Native Settings adds 88 pt for its title and category toolbar.
+        .frame(width: 620, height: 472)
     }
 }
 
@@ -199,20 +123,55 @@ struct SettingsPreferenceLabel: View {
     let systemImage: String
 
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: systemImage)
-                .foregroundStyle(.tint)
-                .frame(width: 20)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
+        HStack(spacing: AppTokens.inlineGap) {
+            AppIconTile(symbol: systemImage, size: 24)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).fontWeight(.medium)
                 Text(description)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(.vertical, 3)
+        .padding(.vertical, 4)
+    }
+}
+
+private struct GlobalShortcutSection: View {
+    @EnvironmentObject private var visibilityController: AppVisibilityController
+    @ObservedObject var preferences: AppWindowPreferences
+
+    var body: some View {
+        Section("全局快捷键") {
+            LabeledContent {
+                GlobalShortcutRecorder()
+            } label: {
+                SettingsPreferenceLabel(
+                    title: "全局快捷键",
+                    description: "在任何应用中唤起寸空间",
+                    systemImage: "keyboard"
+                )
+            }
+
+            if let message = visibilityController.shortcutRegistrationError {
+                Label(message, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            Toggle(isOn: Binding(
+                get: { preferences.shortcutOpensLaunchpad },
+                set: preferences.setShortcutOpensLaunchpad
+            )) {
+                SettingsPreferenceLabel(
+                    title: "全局快捷键直达启动台",
+                    description: preferences.shortcutOpensLaunchpad
+                        ? "按下直接打开应用收藏，再按一次隐藏窗口。"
+                        : "按下可显示或隐藏主窗口，保留当前页面。",
+                    systemImage: "square.grid.3x3"
+                )
+            }
+        }
     }
 }
 
@@ -220,18 +179,19 @@ private struct GlobalShortcutRecorder: View {
     @EnvironmentObject private var visibilityController: AppVisibilityController
     @State private var isRecording = false
     @State private var eventMonitor: Any?
+    @State private var recordingWindow: NSWindow?
     @State private var validationMessage: String?
 
     var body: some View {
-        VStack(alignment: .trailing, spacing: 6) {
+        VStack(alignment: .trailing, spacing: 8) {
             HStack(spacing: 8) {
                 Text(visibilityController.preferences.shortcut.displayName)
                     .font(.body)
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 12)
                     .frame(height: 28)
-                    .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .background(AppTokens.surfaceInset, in: RoundedRectangle(cornerRadius: AppTokens.radiusControl, style: .continuous))
                     .overlay {
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        RoundedRectangle(cornerRadius: AppTokens.radiusControl, style: .continuous)
                             .strokeBorder(Color.primary.opacity(0.10))
                     }
 
@@ -254,14 +214,20 @@ private struct GlobalShortcutRecorder: View {
                     .foregroundStyle(.secondary)
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { notification in
+            if let recordingWindow, notification.object as? NSWindow === recordingWindow { stopRecording() }
+        }
         .onDisappear(perform: stopRecording)
     }
 
     private func startRecording() {
+        guard let window = NSApp.keyWindow else { return }
+        recordingWindow = window
         validationMessage = nil
         isRecording = true
         visibilityController.beginShortcutRecording()
         eventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard let recordingWindow, event.window === recordingWindow, recordingWindow.isKeyWindow else { return event }
             guard !event.isARepeat else { return nil }
             if event.keyCode == UInt16(kVK_Escape) {
                 DispatchQueue.main.async { stopRecording() }
@@ -274,11 +240,12 @@ private struct GlobalShortcutRecorder: View {
                 return nil
             }
             DispatchQueue.main.async {
+                guard isRecording, recordingWindow.isKeyWindow else { return }
                 if visibilityController.setGlobalShortcut(shortcut) {
                     validationMessage = nil
                     stopRecording()
                 } else {
-                    validationMessage = "该快捷键可能已被系统或其他应用占用"
+                    validationMessage = visibilityController.shortcutRegistrationError
                 }
             }
             return nil
@@ -286,10 +253,12 @@ private struct GlobalShortcutRecorder: View {
     }
 
     private func stopRecording() {
+        guard isRecording else { return }
         if let eventMonitor {
             NSEvent.removeMonitor(eventMonitor)
             self.eventMonitor = nil
         }
+        recordingWindow = nil
         isRecording = false
         visibilityController.endShortcutRecording()
     }

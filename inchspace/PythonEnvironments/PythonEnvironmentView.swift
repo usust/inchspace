@@ -2,15 +2,21 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct PythonEnvironmentView: View {
+struct PythonEnvironmentView: WorkspacePage {
     @ObservedObject var store: PythonEnvironmentStore
     let terminalManager: TerminalManager
-    @State private var selection: UUID?
-    @State private var search = ""
+    @SceneSelection<UUID>("python.selection") private var selection
+    @FocusState private var listFocused: Bool
+    @StateObject private var batch = AppBatchOperation<UUID>()
+    @SceneStorage("python.inspector") private var showsInspector = true
+    @State private var compactDetail = false
+    @State private var compact = false
+    @State private var searchRequest = 0
+    @SceneStorage("python.search") private var search = ""
     @State private var editor: PythonEnvironmentEditorMode?
     @State private var packagesEnvironment: PythonEnvironment?
     @State private var scriptEnvironment: PythonEnvironment?
-    @State private var removingEnvironment: PythonEnvironment?
+    @State private var removing: [PythonEnvironment] = []
     @State private var discovered: [PythonEnvironment] = []
     @State private var showsDiscovery = false
     @State private var discovering = false
@@ -24,21 +30,37 @@ struct PythonEnvironmentView: View {
         }
     }
 
-    private var selected: PythonEnvironment? { store.environments.first { $0.id == selection } }
+    private var selectedRows: [PythonEnvironment] {
+        let ids = selection
+        return filtered.filter { ids.contains($0.id) }
+    }
+    private var selected: PythonEnvironment? { selection.count == 1 ? selectedRows.first : nil }
 
-    var body: some View {
-        GeometryReader { page in
-            pageContent
-                .frame(width: page.size.width, height: page.size.height, alignment: .top)
+    var pageContent: some View {
+        AppPage(.browser) { environmentBrowser }
+        .appWindowToolbar(.pythonEnvironments, subtitle: "项目虚拟环境与解释器") {
+            Button("检查器", systemImage: "sidebar.right", action: toggleInspector)
+            PythonEnvironmentActions(discovering: discovering, onDiscover: discover,
+                                     onAdd: { editor = .add }, onCreate: { editor = .create })
         }
-        .onAppear { if selection == nil { selection = store.environments.first?.id } }
-        .onChange(of: store.environments) { _, environments in
-            if !environments.contains(where: { $0.id == selection }) { selection = environments.first?.id }
+        .appCommands {
+            if !selectedRows.isEmpty {
+                AppCommand("在内置终端打开 \(selection.count) 个环境") { launch(selectedRows, target: .builtIn) }
+                AppCommand("在系统终端打开 \(selection.count) 个环境") { launch(selectedRows, target: .system) }
+                AppCommand("复制 \(selection.count) 条激活命令", key: "d") { copyActivations(selectedRows) }
+                AppCommand("移除 \(selection.count) 个环境登记…") { removing = selectedRows }
+            }
+            AppCommand("新建环境", key: "n", action: { editor = .create })
+            AppCommand("搜索环境", key: "f", action: { compactDetail = false; searchRequest += 1 })
+            AppCommand("添加已有环境", action: { editor = .add })
+            if !discovering { AppCommand("扫描文件夹", action: discover) }
+            AppCommand("显示或隐藏检查器", key: "i", modifiers: [.command, .option], action: toggleInspector)
         }
+        .onChange(of: store.environments.map(\.id)) { _, ids in selection.formIntersection(ids) }
         .sheet(item: $editor) { mode in
             PythonEnvironmentEditor(mode: mode) { environment in
                 try store.save(environment)
-                selection = environment.id
+                selection = [environment.id]
             }
         }
         .sheet(item: $packagesEnvironment) { PythonPackagesView(environment: $0) }
@@ -50,65 +72,74 @@ struct PythonEnvironmentView: View {
         .sheet(isPresented: $showsDiscovery) {
             PythonDiscoverySheet(environments: discovered, existing: store.environments) { environment in
                 try store.save(environment)
-                selection = environment.id
+                selection = [environment.id]
             }
         }
         .alert("操作未完成", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
             Button("好", role: .cancel) { errorMessage = nil }
         } message: { Text(errorMessage ?? "") }
-        .confirmationDialog("从列表移除环境？", isPresented: Binding(get: { removingEnvironment != nil }, set: { if !$0 { removingEnvironment = nil } }), titleVisibility: .visible) {
-            Button("移除记录", role: .destructive) {
-                guard let environment = removingEnvironment else { return }
-                do { try store.remove(environment) } catch { errorMessage = error.localizedDescription }
-                removingEnvironment = nil
+        .confirmationDialog("移除 \(removing.count) 个 Python 环境登记？", isPresented: Binding(get: { !removing.isEmpty }, set: { if !$0 { removing = [] } }), titleVisibility: .visible, presenting: removing) { rows in
+            Button("移除登记", role: .destructive) {
+                batch.run(groups: [rows.map(\.id)], title: "移除环境登记", operation: { ids in try store.remove(ids: Set(ids)); return [:] }, completion: { selection.subtract($0) })
             }
-            Button("取消", role: .cancel) { removingEnvironment = nil }
-        } message: { Text("只移除登记信息，不删除环境目录、已安装模块或项目文件。已经打开的终端不受影响。") }
+            Button("取消", role: .cancel) {}
+        } message: { rows in Text(AppBatchConfirmation.message(names: rows.map(\.name), consequence: "只移除列表中的登记，保留环境目录与已装模块、项目文件。")) }
     }
 
-    private var pageContent: some View {
+    private var environmentBrowser: some View {
         VStack(spacing: 0) {
-            header
-            if let message = store.errorMessage {
-                Label(message, systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.red).padding().frame(maxWidth: .infinity, alignment: .leading)
+            if let message = store.errorMessage { AppBanner(message, severity: .error) }
+            if let notice { AppBanner(notice, severity: .info) }
+            GeometryReader { geometry in
+                let narrow = geometry.size.width < AppTokens.compactWidth
+                Group {
+                    if store.environments.isEmpty {
+                        emptyState
+                    } else if narrow {
+                        NavigationStack {
+                            environmentList.navigationDestination(isPresented: $compactDetail) { environmentDetail }
+                        }
+                    } else if showsInspector {
+                        AppSplit(storageKey: "python.listWidth", ideal: 320, minLeading: 240, minTrailing: 420) { environmentList } trailing: { environmentDetail }
+                    } else { environmentList }
+                }.onChange(of: narrow, initial: true) { _, value in compact = value; if !value { compactDetail = false } }
             }
-            if let notice {
-                HStack {
-                    Text(notice).font(.callout)
-                    Spacer()
-                    Button("关闭", systemImage: "xmark") { self.notice = nil }.labelStyle(.iconOnly)
-                }
-                .padding(.horizontal, 20).padding(.vertical, 10)
-                .background(Color.accentColor.opacity(0.08))
-            }
-            if store.environments.isEmpty {
-                VStack(alignment: .leading, spacing: 14) {
-                    AppIconTile(symbol: "shippingbox", size: 50)
-                    Text("添加第一个 Python 环境").font(.title3.weight(.semibold))
-                    Text("选择已有的 venv、virtualenv 或 uv 环境，也可以从项目文件夹批量发现。")
-                        .font(.callout).foregroundStyle(.secondary)
-                    HStack(spacing: 10) {
-                        Button("添加已有环境…", systemImage: "folder.badge.plus") { editor = .add }
-                            .buttonStyle(.glassProminent)
-                        Button("扫描文件夹…", systemImage: "magnifyingglass", action: discover)
-                            .buttonStyle(.glass).disabled(discovering)
+            AppBatchFeedback(operation: batch)
+            if !selection.isEmpty {
+                AppBatchBar(count: selection.count, clear: { selection.removeAll() }) {
+                    if let selected {
+                        Button("打开终端") { open(selected, target: selected.terminalTarget) }
+                            .disabled(opening)
+                    } else {
+                        Button("在内置终端打开") { launch(selectedRows, target: .builtIn) }
                     }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(24)
-                .appSurface()
-                .padding(.horizontal, AppLayout.pagePadding)
-                Spacer(minLength: 0)
-            } else {
-                PythonEnvironmentColumns {
-                    environmentList
-                } detail: {
-                    environmentDetail
-                }
+                    Menu("更多") { environmentActions(selectedRows) }
+                }.disabled(batch.running)
             }
         }
     }
+
+    private var emptyState: some View {
+        VStack(spacing: AppTokens.cardPadding) {
+            OverviewToolIcon(.pythonEnvironments, size: 62)
+            VStack(spacing: AppTokens.inlineGap) {
+                Text("尚无 Python 环境").font(AppTokens.pageTitle).accessibilityAddTraits(.isHeader)
+                Text("添加已有虚拟环境，或在项目文件夹中查找环境。")
+                    .foregroundStyle(.secondary).multilineTextAlignment(.center)
+            }
+            HStack(spacing: AppTokens.rowGap) {
+                Button("添加已有环境", systemImage: "folder.badge.plus") { editor = .add }
+                    .buttonStyle(WorkspacePrimaryButtonStyle())
+                Button("扫描文件夹…", systemImage: "magnifyingglass", action: discover)
+                    .buttonStyle(WorkspaceOutlineButtonStyle()).disabled(discovering)
+            }
+            .controlSize(.large)
+        }
+        .padding(AppTokens.compactMargin)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func toggleInspector() { if compact { compactDetail.toggle() } else { showsInspector.toggle() } }
 
     @ViewBuilder
     private var environmentDetail: some View {
@@ -121,36 +152,98 @@ struct PythonEnvironmentView: View {
                 onEdit: { editor = .edit(selected) },
                 onPackages: { packagesEnvironment = selected },
                 onScript: { scriptEnvironment = selected },
-                onRemove: { removingEnvironment = selected }
+                onRemove: { removing = [selected] }
             )
             .id("\(selected.id)-\(selected.path)-\(selected.workingDirectory)")
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if selection.count > 1 {
+            Text("已选择 \(selection.count) 个环境").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            ContentUnavailableView("选择一个环境", systemImage: "terminal", description: Text("查看环境信息，或打开已激活的终端。"))
+            AppEmptyState("请选择环境", symbol: "terminal", description: "查看环境信息，或打开已激活的终端。")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
-    private var header: some View {
-        PythonEnvironmentHeader(discovering: discovering, onDiscover: discover,
-                                onAdd: { editor = .add }, onCreate: { editor = .create })
-    }
-
     private var environmentList: some View {
         VStack(spacing: 0) {
-            LocalToolSearchField(prompt: "搜索名称或路径", text: $search).padding(12)
+            LocalToolSearchField(prompt: "搜索名称或路径", text: $search, focusRequest: searchRequest).padding(AppTokens.rowGap)
             List(selection: $selection) {
                 ForEach(filtered) { environment in
-                    VStack(alignment: .leading, spacing: 5) {
+                    VStack(alignment: .leading, spacing: 4) {
                         Label(environment.name, systemImage: "terminal").font(.headline)
                         Text(environment.path).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                     }
-                    .padding(.vertical, 6).tag(environment.id)
+                    .padding(.vertical, 8).tag(environment.id)
                 }
             }
-            .listStyle(.sidebar)
-            if filtered.isEmpty { Text("没有匹配的环境").foregroundStyle(.secondary).padding() }
+            .listStyle(.inset)
+            .contextMenu(forSelectionType: UUID.self) { ids in
+                let rows = filtered.filter { ids.contains($0.id) }
+                if rows.count == 1, let environment = rows.first {
+                    Button("查看环境") { inspect(ids) }
+                    Button("打开终端") { open(environment, target: environment.terminalTarget) }
+                    Button("编辑环境") { editor = .edit(environment) }
+                }
+                if !rows.isEmpty { environmentActions(rows) }
+                else {
+                    Button("全选可见环境") { selection = Set(filtered.map(\.id)) }
+                    Button("新建环境") { editor = .create }
+                    Button("扫描文件夹…", action: discover)
+                }
+            } primaryAction: { ids in inspect(ids) }
+            .focused($listFocused)
+            .onChange(of: batch.result) { _, result in if result != nil { listFocused = true } }
+            .appSelection($selection, visible: filtered.map(\.id))
+            .onKeyPress(.return) { guard !selection.isEmpty else { return .ignored }; inspect(selection); return .handled }
+            .onDeleteCommand { removing = selectedRows }
+            .overlay {
+                if filtered.isEmpty {
+                    AppEmptyState("没有匹配的环境", symbol: "magnifyingglass", description: "更改环境名称或路径关键词。", actionTitle: "清除搜索", action: { search = "" })
+                }
+            }
         }
+    }
+
+    @ViewBuilder private func environmentActions(_ rows: [PythonEnvironment]) -> some View {
+        Button("在内置终端打开 \(rows.count) 个环境") { launch(rows, target: .builtIn) }
+        Button("在系统终端打开 \(rows.count) 个环境") { launch(rows, target: .system) }
+        Button("复制 \(rows.count) 条激活命令") { copyActivations(rows) }
+        Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting(rows.map { URL(fileURLWithPath: $0.path) }) }
+        Button("移除 \(rows.count) 个登记…", role: .destructive) { removing = rows }
+    }
+
+    private func inspect(_ ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        selection = ids
+        if compact { compactDetail = true } else { showsInspector = true }
+    }
+
+    private func launch(_ rows: [PythonEnvironment], target: PythonTerminalTarget) {
+        guard !batch.running, !opening else { return }
+        if rows.count == 1, let row = rows.first {
+            open(row, target: target)
+            return
+        }
+        let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+        batch.run(ids: rows.map(\.id), title: "打开\(target.title)", operation: { id in
+            guard let row = byID[id], store.environments.contains(where: { $0.id == id }) else { throw AppBatchSkip("环境登记已移除") }
+            if target == .builtIn { _ = try terminalManager.openPythonSession(row) }
+            else { try await PythonSystemTerminal.open(row) }
+        }, completion: { selection.subtract($0) })
+    }
+
+    private func copyActivations(_ rows: [PythonEnvironment]) {
+        let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+        var commands: [UUID: String] = [:]
+        batch.run(ids: rows.map(\.id), title: "复制激活命令", operation: { id in
+            guard let row = byID[id] else { throw AppBatchSkip("环境登记已移除") }
+            do { commands[id] = try PythonEnvironmentService.activationCommand(for: row) }
+            catch { throw PythonEnvironmentError.invalid("\(row.name) · \(error.localizedDescription)") }
+        }, completion: { completed in
+            let text = rows.compactMap { commands[$0.id] }.joined(separator: "\n")
+            if !text.isEmpty { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text, forType: .string) }
+            selection.subtract(completed)
+        })
     }
 
     private func copyActivation(_ environment: PythonEnvironment) {
@@ -196,102 +289,20 @@ struct PythonEnvironmentView: View {
     }
 }
 
-enum PythonEnvironmentLayout {
-    static let listMinimumWidth: CGFloat = 190
-    static let listMaximumWidth: CGFloat = 320
-    static let detailMinimumWidth: CGFloat = 320
-
-    static func listWidth(preferred: CGFloat, availableWidth: CGFloat) -> CGFloat {
-        let maximum = min(listMaximumWidth, max(listMinimumWidth, availableWidth - detailMinimumWidth - 1))
-        return min(maximum, max(listMinimumWidth, preferred))
-    }
-}
-
-struct PythonEnvironmentColumns<Browser: View, Detail: View>: View {
-    @ViewBuilder var browser: () -> Browser
-    @ViewBuilder var detail: () -> Detail
-
-    @State private var browserWidth: CGFloat = 230
-    @State private var dragStartWidth: CGFloat?
-
-    var body: some View {
-        GeometryReader { geometry in
-            let width = PythonEnvironmentLayout.listWidth(preferred: browserWidth, availableWidth: geometry.size.width)
-            HStack(spacing: 0) {
-                browser()
-                    .frame(width: width)
-                Rectangle()
-                    .fill(Color(nsColor: .separatorColor))
-                    .frame(width: 1)
-                    .overlay {
-                        Color.clear.frame(width: 9)
-                            .contentShape(Rectangle())
-                            .gesture(DragGesture(coordinateSpace: .named("pythonEnvironmentColumns")).onChanged { value in
-                                let start = dragStartWidth ?? width
-                                dragStartWidth = start
-                                browserWidth = PythonEnvironmentLayout.listWidth(
-                                    preferred: start + value.translation.width, availableWidth: geometry.size.width
-                                )
-                            }.onEnded { _ in dragStartWidth = nil })
-                    }
-                    .accessibilityLabel("环境列表宽度")
-                    .accessibilityAdjustableAction { direction in
-                        switch direction {
-                        case .increment:
-                            browserWidth = PythonEnvironmentLayout.listWidth(preferred: width + 10, availableWidth: geometry.size.width)
-                        case .decrement:
-                            browserWidth = PythonEnvironmentLayout.listWidth(preferred: width - 10, availableWidth: geometry.size.width)
-                        @unknown default: break
-                        }
-                    }
-                detail()
-                    .frame(width: max(0, geometry.size.width - width - 1))
-            }
-            .frame(width: geometry.size.width, height: geometry.size.height)
-            .coordinateSpace(name: "pythonEnvironmentColumns")
-        }
-    }
-}
-
-struct PythonEnvironmentHeader: View {
+struct PythonEnvironmentActions: View {
     let discovering: Bool
     let onDiscover: () -> Void
     let onAdd: () -> Void
     let onCreate: () -> Void
 
-    var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: AppLayout.featureHeaderSpacing) {
-                title
-                Spacer(minLength: 12)
-                HStack(spacing: 12) { actions }
-            }
-            VStack(alignment: .leading, spacing: 12) {
-                title
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 12) { actions }
-                    VStack(alignment: .leading, spacing: 10) { actions }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .appFeatureHeaderBackground()
-    }
-
-    private var title: some View {
-        AppFeatureTitle("Python 环境", subtitle: "项目虚拟环境与解释器")
-            .fixedSize(horizontal: true, vertical: false)
-    }
-
-    @ViewBuilder
-    private var actions: some View {
-        if discovering { ProgressView().controlSize(.small) }
+    @ViewBuilder var body: some View {
+        if discovering { ProgressView("正在扫描环境").controlSize(.small) }
         Menu {
             Button("添加已有环境…", systemImage: "folder.badge.plus", action: onAdd)
             Button("扫描文件夹…", systemImage: "magnifyingglass", action: onDiscover).disabled(discovering)
         } label: { Label("导入环境", systemImage: "folder") }
         .menuStyle(.button)
-        Button("新建环境", systemImage: "plus", action: onCreate).buttonStyle(.glassProminent)
+        Button("新建环境", systemImage: "plus", action: onCreate).appPrimaryToolbarAction()
     }
 }
 
@@ -307,13 +318,14 @@ struct PythonEnvironmentDetailView: View {
     @State private var inspection: PythonEnvironmentInspection?
     @State private var issue: String?
     @State private var inspecting = true
+    @State private var packageCount: Int?
 
     var body: some View {
         GeometryReader { viewport in
             ScrollView {
                 detailContent
                     .frame(width: max(0, viewport.size.width - 48), alignment: .leading)
-                    .padding(24)
+                    .padding(AppTokens.pageMargin)
             }
         }
         .task {
@@ -324,6 +336,10 @@ struct PythonEnvironmentDetailView: View {
                 let value = try await PythonEnvironmentService.inspect(environment)
                 guard !Task.isCancelled else { return }
                 inspection = value
+                inspecting = false
+                let count = try? await PythonEnvironmentService.installedPackages(environment).count
+                guard !Task.isCancelled else { return }
+                packageCount = count
             } catch {
                 guard !Task.isCancelled else { return }
                 issue = error.localizedDescription
@@ -333,10 +349,10 @@ struct PythonEnvironmentDetailView: View {
     }
 
     private var detailContent: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(alignment: .center, spacing: 12) {
-                AppIconTile(symbol: "shippingbox", size: 42)
-                VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: AppTokens.cardPadding) {
+            HStack(alignment: .center, spacing: AppTokens.rowGap) {
+                AppIconTile(symbol: "shippingbox", size: 44)
+                VStack(alignment: .leading, spacing: 4) {
                     Text(environment.name).font(.title2.weight(.semibold)).textSelection(.enabled)
                     if inspecting {
                         HStack { ProgressView().controlSize(.small); Text("正在检查环境…") }
@@ -359,7 +375,7 @@ struct PythonEnvironmentDetailView: View {
                 .menuStyle(.button)
             }
             if let issue { Text(issue).font(.callout).foregroundStyle(.red).textSelection(.enabled) }
-            HStack(spacing: 12) {
+            HStack(spacing: AppTokens.rowGap) {
                 Menu {
                     Button("在内置终端打开") { onOpen(.builtIn) }
                     Button("在系统终端打开") { onOpen(.system) }
@@ -369,34 +385,34 @@ struct PythonEnvironmentDetailView: View {
                     onOpen(environment.terminalTarget)
                 }
                 .menuStyle(.button)
-                .buttonStyle(.glassProminent)
-                Button("运行脚本", systemImage: "play", action: onScript).buttonStyle(.glass)
+                .buttonStyle(.bordered)
+                Button("运行脚本", systemImage: "play", action: onScript).buttonStyle(.bordered)
             }
             .disabled(opening)
-            VStack(alignment: .leading, spacing: 13) {
+            VStack(alignment: .leading, spacing: 12) {
                 pathRow("环境目录", value: environment.path)
                 pathRow("Python", value: environment.pythonPath)
                 pathRow("工作目录", value: environment.workingDirectory)
                 pathRow("默认终端", value: environment.terminalTarget.title)
             }
-            .padding(16)
+            .padding(AppTokens.cardPadding)
             .appSurface()
             Button(action: onPackages) {
-                HStack(spacing: 12) {
+                HStack(spacing: AppTokens.rowGap) {
                     AppIconTile(symbol: "square.stack.3d.up", size: 32)
-                    Text("已安装模块").font(.headline)
+                    Text(packageCount.map { "已安装模块 · \($0)" } ?? "已安装模块").font(.headline).monospacedDigit()
                     Spacer()
                     Image(systemName: "chevron.right").foregroundStyle(.secondary)
                 }
-                .padding(14)
+                .padding(16)
                 .appSurface()
             }
             .buttonStyle(AppCardButtonStyle())
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     Text("激活命令").font(.headline)
                     Spacer()
-                    Button("复制命令", systemImage: "doc.on.doc", action: onCopy).buttonStyle(.glass)
+                    Button("复制命令", systemImage: "doc.on.doc", action: onCopy).buttonStyle(.bordered)
                 }
                 Text((try? PythonEnvironmentService.activationCommand(for: environment)) ?? "环境路径无效，请编辑后重试。")
                     .font(.callout.monospaced())
@@ -404,7 +420,7 @@ struct PythonEnvironmentDetailView: View {
                 Text("适用于 zsh 或 bash。激活仅在当前会话生效。")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            .padding(16)
+            .padding(AppTokens.cardPadding)
             .appSurface()
             Text("内置终端使用独立 Shell，跳过个人启动脚本。")
                 .font(.caption).foregroundStyle(.secondary)
@@ -412,7 +428,7 @@ struct PythonEnvironmentDetailView: View {
     }
 
     private func pathRow(_ title: String, value: String) -> some View {
-        HStack(alignment: .top, spacing: 16) {
+        HStack(alignment: .top, spacing: AppTokens.cardPadding) {
             Text(title).foregroundStyle(.secondary)
                 .frame(width: 72, alignment: .leading)
             Text(value).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)

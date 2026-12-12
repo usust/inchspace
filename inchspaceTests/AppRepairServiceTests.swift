@@ -61,6 +61,30 @@ final class AppRepairServiceTests: XCTestCase {
         }
     }
 
+    func testBatchRechecksEachSelectedBundleAndSkipsIneligibleReports() throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: "Fixture.app")
+        for quarantine in [false, true] {
+            for valid in [false, true] {
+                let report = AppRepairReport(url: url, displayName: "Fixture", bundleIdentifier: nil, version: nil,
+                                             architectures: [], hasQuarantine: quarantine, signatureAccepted: false,
+                                             gatekeeperAccepted: false, structureIsValid: valid, findings: [])
+                var inspections: [URL] = [], repairs: [URL] = []
+                let action = {
+                    try AppRepairBatch.reviewAndRepair(url, inspect: { inspections.append($0); return report },
+                                                       repair: { repairs.append($0); return report })
+                }
+                if quarantine && valid {
+                    XCTAssertEqual(try action().url, url)
+                    XCTAssertEqual(repairs, [url])
+                } else {
+                    XCTAssertThrowsError(try action()) { XCTAssertTrue($0 is AppBatchSkip) }
+                    XCTAssertTrue(repairs.isEmpty)
+                }
+                XCTAssertEqual(inspections, [url])
+            }
+        }
+    }
+
     private func makeTestApplication(name: String = "Test App.app") throws -> URL {
         let directoryURL = FileManager.default.temporaryDirectory
             .appending(path: "inchspace-app-repair-\(UUID().uuidString)", directoryHint: .isDirectory)

@@ -230,12 +230,14 @@ fi
 build_number_value=$(( 10#$build_number ))
 
 echo "Running unit tests..."
+# Keep the single-instance Debug app open while XCTest runs in its own host.
 xcodebuild test \
   -project inchspace.xcodeproj \
   -scheme inchspace \
   -destination 'platform=macOS' \
   -clonedSourcePackagesDirPath "$source_packages" \
   -derivedDataPath "$test_derived_data" \
+  'PRODUCT_BUNDLE_IDENTIFIER=vip.lylab.$(PRODUCT_NAME:rfc1034identifier).releasetest' \
   ENABLE_HARDENED_RUNTIME=NO \
   CODE_SIGN_STYLE=Manual \
   CODE_SIGN_IDENTITY=- \

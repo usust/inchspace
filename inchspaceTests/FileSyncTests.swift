@@ -4,6 +4,30 @@ import Testing
 
 @MainActor
 struct FileSyncTests {
+    @Test func duplicatePreservesRemoteConfigurationAndRequiresDistinctLocalFolder() {
+        let task = FileSyncTask(name: "备份", serverID: UUID(), remotePath: "/srv/source", localPath: "/tmp/source", localBookmark: Data([1]), excludes: "*.tmp", lastSuccess: Date(), log: "同步失败：示例")
+        let copy = task.duplicateDraft
+        #expect(copy.id != task.id && copy.name == "备份 副本")
+        #expect(copy.serverID == task.serverID && copy.remotePath == task.remotePath && copy.excludes == "*.tmp")
+        #expect(copy.localPath.isEmpty && copy.localBookmark == nil && copy.lastSuccess == nil)
+        #expect(copy.validationError != nil && task.lastFailure == "示例" && copy.lastFailure == nil)
+    }
+
+    @Test func batchPauseEnableAndDeletePersistAcrossReloads() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("tasks.json")
+        let store = FileSyncStore(fileURL: file)
+        let tasks = ["a", "b"].map { FileSyncTask(name: $0, serverID: UUID(), remotePath: "/fixture", localPath: root.appendingPathComponent($0).path, localBookmark: Data([1]), enabled: false) }
+        for task in tasks { #expect(store.save(task)); try await store.perform(.enable, id: task.id) }
+        let enabled = FileSyncStore(fileURL: file).tasks.map(\.enabled)
+        #expect(enabled == [true, true])
+        for task in tasks { try await store.perform(.pause, id: task.id) }
+        #expect(FileSyncStore(fileURL: file).tasks.allSatisfy { !$0.enabled })
+        for task in tasks { try await store.perform(.delete, id: task.id) }
+        #expect(FileSyncStore(fileURL: file).tasks.isEmpty)
+    }
+
     @Test func oldTaskConfigurationsRemainScheduled() throws {
         let old = FileSyncTask(name: "旧任务", serverID: UUID())
         var object = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(old)) as? [String: Any])

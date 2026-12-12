@@ -21,7 +21,7 @@ struct EnvironmentEditorView: View {
     let source: EnvironmentVariableSource?
     let service: EnvironmentVariableService
     let onSave: (String, String, URL?, Bool) -> Void
-    @Environment(\.dismiss) private var dismiss
+    let onCancel: () -> Void
     @State private var name: String
     @State private var value: String
     @State private var destination: Destination = .automatic
@@ -35,11 +35,13 @@ struct EnvironmentEditorView: View {
         variable: EnvironmentVariable?,
         source: EnvironmentVariableSource? = nil,
         service: EnvironmentVariableService,
+        onCancel: @escaping () -> Void,
         onSave: @escaping (String, String, URL?, Bool) -> Void
     ) {
         self.variable = variable
         self.source = source
         self.service = service
+        self.onCancel = onCancel
         self.onSave = onSave
         _name = State(initialValue: variable?.name ?? "")
         _value = State(initialValue: source?.value ?? variable?.effectiveValue ?? "")
@@ -50,72 +52,80 @@ struct EnvironmentEditorView: View {
     private var isNameValid: Bool { EnvironmentVariableService.isValidVariableName(trimmedName) }
 
     var body: some View {
-        VStack(spacing: 0) {
-            AppFeatureTitle(variable.map { "编辑 \($0.name)" } ?? "新建环境变量", subtitle: source?.displayName, subtitleLineLimit: 1)
-                .appFeatureHeaderBackground()
-
-            Form {
-                Section("变量") {
-                    HStack {
-                        TextField("变量名称", text: $name)
-                            .focused($focusedField, equals: .name)
-                            .disabled(variable != nil)
-                        if variable == nil {
-                            Menu("常用名称") {
-                                ForEach(templates, id: \.self) { template in
-                                    Button(template) { name = template; focusedField = .value }
-                                }
-                            }
-                            .fixedSize()
-                        }
-                    }
-                    if !name.isEmpty, !isNameValid {
-                        Label("名称只能包含字母、数字和下划线，且不能以数字开头", systemImage: "exclamationmark.circle")
-                            .font(.caption).foregroundStyle(.red)
-                    }
-                    HStack {
-                        TextField("变量值", text: $value)
-                            .focused($focusedField, equals: .value)
-                        Button("选择目录…") { chooseDirectory() }
-                    }
-                }
-
-                Section("保存位置") {
-                    Picker("配置文件", selection: $destination) {
-                        ForEach(Destination.allCases) { Text($0.title).tag($0) }
-                    }
-                    .disabled(variable != nil)
-                    LabeledContent("目标文件", value: destination == .automatic
-                                   ? (source?.displayName ?? "~/.zprofile")
-                                   : destination.title)
-                }
-
-                Section("终端命令") {
-                    Toggle("同时加入 PATH", isOn: $exportToPath)
-                        .disabled(trimmedName == "PATH")
-                        .help("允许直接运行该目录内的命令。")
+        Group {
+            if variable == nil {
+                AppEditorSheet("新建环境变量") { fields.frame(height: 320) } footer: { actions }
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("编辑 \(name)").font(.title2.weight(.semibold)).padding(AppTokens.cardPadding)
+                    fields
+                    Divider()
+                    HStack { Spacer(); actions }.padding(AppTokens.cardPadding)
                 }
             }
-            .formStyle(.grouped)
-            .scrollContentBackground(.hidden)
-
-            Divider()
-            HStack {
-                Spacer()
-                Button("取消") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Button("保存并应用") { onSave(trimmedName, value, destinationURL, exportToPath) }
-                    .buttonStyle(.glassProminent)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(!isNameValid)
-                    .help("已运行的外部终端需重新加载配置。")
-            }
-            .padding(AppLayout.pagePadding)
         }
-        .frame(minWidth: 460, idealWidth: 580, minHeight: 380, idealHeight: 460)
-        .background(AppPageBackground())
+        .preference(key: UnsavedInlineEdits.self, value: variable != nil && (
+            value != (source?.value ?? variable?.effectiveValue ?? "") || exportToPath != (source?.isExportedToPath ?? false)
+        ))
         .onAppear { focusedField = variable == nil ? .name : .value }
     }
+
+    private var fields: some View {
+        Form {
+            Section("变量") {
+                HStack {
+                    TextField("变量名称", text: $name)
+                        .focused($focusedField, equals: .name)
+                        .disabled(variable != nil)
+                    if variable == nil {
+                        Menu("常用名称") {
+                            ForEach(templates, id: \.self) { template in
+                                Button(template) { name = template; focusedField = .value }
+                            }
+                        }
+                        .fixedSize()
+                    }
+                }
+                if !name.isEmpty, !isNameValid {
+                    Label("名称只能包含字母、数字和下划线，且不能以数字开头", systemImage: "exclamationmark.circle")
+                        .font(.caption).foregroundStyle(.red)
+                }
+                HStack {
+                    TextField("变量值", text: $value)
+                        .focused($focusedField, equals: .value)
+                    Button("选择目录…") { chooseDirectory() }
+                }
+            }
+
+            Section("保存位置") {
+                Picker("配置文件", selection: $destination) {
+                    ForEach(Destination.allCases) { Text($0.title).tag($0) }
+                }
+                .disabled(variable != nil)
+                LabeledContent("目标文件", value: destination == .automatic
+                               ? (source?.displayName ?? "~/.zprofile")
+                               : destination.title)
+            }
+
+            Section("终端命令") {
+                Toggle("同时加入 PATH", isOn: $exportToPath)
+                    .disabled(trimmedName == "PATH")
+                    .help("允许直接运行该目录内的命令。")
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    @ViewBuilder private var actions: some View {
+            Button("取消") { onCancel() }
+                .keyboardShortcut(.cancelAction)
+            Button("保存并应用") { onSave(trimmedName, value, destinationURL, exportToPath) }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(!isNameValid)
+                .help("已运行的外部终端需重新加载配置。")
+    }
+
 
     private var destinationURL: URL? {
         switch destination {

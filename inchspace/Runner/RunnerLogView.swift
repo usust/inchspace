@@ -6,6 +6,8 @@ struct RunnerLogView: View {
     let task: RunnerTask
     @State private var search = ""
     @State private var autoScroll = true
+    @State private var confirmsClear = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var entries: [RunnerLogEntry] {
         let logs = store.snapshots[task.id]?.logs ?? []
@@ -15,20 +17,17 @@ struct RunnerLogView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 14) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(task.name).font(.title3.weight(.semibold))
-                    Text("运行日志").font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer()
-                TextField("搜索", text: $search)
-                    .textFieldStyle(.roundedBorder)
+            HStack(spacing: AppTokens.rowGap) {
+                WorkspaceTaskIcon(task: task, size: 32)
+                AppFeatureTitle(task.name, subtitle: "运行日志").help(task.name)
+                Spacer(minLength: 0)
+                LocalToolSearchField(prompt: "搜索日志", text: $search, findTitle: "搜索日志")
                     .frame(width: 210)
                 Toggle("自动滚动", isOn: $autoScroll).toggleStyle(.switch).controlSize(.small)
-                Button("清空") { store.clearLogs(task.id) }
+                Button("清空…") { confirmsClear = true }
                 Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
             }
-            .padding(18)
+            .padding(AppTokens.compactMargin)
             Divider()
             ScrollViewReader { proxy in
                 ScrollView {
@@ -38,7 +37,7 @@ struct RunnerLogView: View {
                                 .foregroundStyle(.secondary).padding(24)
                         }
                         ForEach(entries) { entry in
-                            HStack(alignment: .top, spacing: 14) {
+                            HStack(alignment: .top, spacing: 16) {
                                 Text(entry.timestamp.formatted(date: .omitted, time: .standard))
                                     .foregroundStyle(.secondary).frame(width: 82, alignment: .leading)
                                 Text(entry.message)
@@ -46,8 +45,8 @@ struct RunnerLogView: View {
                                     .textSelection(.enabled)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            .font(.system(size: 12, design: .monospaced))
-                            .padding(.horizontal, 18).padding(.vertical, 5)
+                            .font(.callout.monospaced())
+                            .padding(.horizontal, 20).padding(.vertical, 4)
                             .id(entry.id)
                         }
                     }
@@ -55,20 +54,21 @@ struct RunnerLogView: View {
                 .background(Color(nsColor: .textBackgroundColor).opacity(0.82))
                 .onChange(of: entries.count) { _, _ in
                     guard autoScroll, let last = entries.last else { return }
-                    withAnimation(.easeOut(duration: 0.16)) { proxy.scrollTo(last.id, anchor: .bottom) }
+                    withAnimation(reduceMotion ? nil : AppMotion.feedback) { proxy.scrollTo(last.id, anchor: .bottom) }
                 }
             }
             HStack {
                 let snapshot = store.snapshots[task.id] ?? RunnerTaskSnapshot(id: task.id)
-                Circle().fill(snapshot.state == .running ? Color.green : Color.secondary).frame(width: 7, height: 7)
-                Text(snapshot.state.title)
+                AppStatusBadge(snapshot.state.title, severity: snapshot.state.severity, symbol: snapshot.state.symbol)
                 if let code = snapshot.lastExitCode { Text("最近退出代码 \(code)") }
                 Spacer()
                 Text("\(entries.count) 条")
             }
-            .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 18).frame(height: 34)
+            .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 20).frame(height: 34)
         }
         .frame(minWidth: 690, minHeight: 460)
-        .background(AppPageBackground())
+        .confirmationDialog("清空“\(task.name)”的日志？", isPresented: $confirmsClear) {
+            Button("清空日志", role: .destructive) { store.clearLogs(task.id) }
+        } message: { Text("当前显示的任务日志将被清除，任务会继续运行。") }
     }
 }

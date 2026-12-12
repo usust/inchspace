@@ -170,69 +170,69 @@ struct XenAlertsView: View {
     @State private var showsHistory = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                AppFeatureTitle("告警与规则")
-                Spacer()
-                Button("通知设置…", systemImage: "bell") { showsNotifications = true }.buttonStyle(.glass)
-                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
-            }
-            HStack {
-                Picker("告警栏目", selection: $showsHistory) {
-                    Text("规则").tag(false)
-                    Text("历史").tag(true)
-                }.pickerStyle(.segmented).labelsHidden().fixedSize()
-                Spacer()
-                if !showsHistory {
-                    Button("添加规则", systemImage: "plus") { editing = nil; showsEditor = true }
-                        .buttonStyle(.glassProminent)
-                }
-            }
-            if let error = center.error { XenInlineError(message: error) }
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
-                    if showsHistory {
-                        if center.events.isEmpty {
-                            ContentUnavailableView("暂无告警", systemImage: "bell")
-                        }
-                        ForEach(center.events) { event in
-                            HStack {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(event.title).font(.callout.weight(.medium))
-                                    Text(event.createdAt, style: .date).font(.caption).foregroundStyle(.secondary)
-                                    if let status = event.deliveryStatus { Text(status).font(.caption).foregroundStyle(.secondary) }
-                                }
-                                Spacer()
-                                Text(event.recoveredAt == nil ? "告警中" : "已恢复").foregroundStyle(event.recoveredAt == nil ? .orange : .secondary)
-                                if !event.acknowledged { Button("确认") { center.acknowledge(event) } }
-                            }
-                            .padding(14).appSurface(cornerRadius: 14)
-                        }
-                    } else {
-                        Text("规则在已连接的集群中采样，每分钟评估持续阈值。断开连接后停止采样。")
-                            .font(.callout).foregroundStyle(.secondary)
-                        ForEach(center.rules) { rule in
-                            HStack {
-                                Toggle(rule.name, isOn: Binding(get: { rule.enabled }, set: { enabled in
-                                    var copy = rule
-                                    copy.enabled = enabled
-                                    do { try center.save(copy) } catch { center.error = error.localizedDescription }
-                                }))
-                                Spacer()
-                                Text("\(rule.metricTitle) > \(Int(rule.threshold))\(rule.unit) · \(Int(rule.duration)) 秒").foregroundStyle(.secondary)
-                                Button("编辑") { editing = rule; showsEditor = true }
-                                Button(role: .destructive) { center.remove(rule) } label: { Image(systemName: "trash") }
-                                    .accessibilityLabel("删除规则")
-                            }
-                            .font(.callout).padding(14).appSurface(cornerRadius: 14)
-                        }
+        AppEditorSheet("告警与规则", width: AppTokens.sheetWide) {
+            VStack(alignment: .leading, spacing: AppTokens.rowGap) {
+                HStack {
+                    Picker("告警栏目", selection: $showsHistory) {
+                        Text("规则").tag(false)
+                        Text("历史").tag(true)
+                    }.pickerStyle(.segmented).labelsHidden().fixedSize()
+                    Spacer()
+                    Button("通知设置…", systemImage: "bell") { showsNotifications = true }
+                    if !showsHistory {
+                        Button("添加规则", systemImage: "plus") { editing = nil; showsEditor = true }
+                            .buttonStyle(.borderedProminent)
                     }
                 }
-                .padding(2)
+                if let error = center.error { AppBanner(error, severity: .error) }
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        if showsHistory {
+                            if center.events.isEmpty {
+                                ContentUnavailableView("暂无告警", systemImage: "bell")
+                            }
+                            ForEach(center.events) { event in
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(event.title).font(.callout.weight(.medium))
+                                        Text(event.createdAt, style: .date).font(.caption).foregroundStyle(.secondary)
+                                        if let status = event.deliveryStatus { Text(status).font(.caption).foregroundStyle(.secondary) }
+                                    }
+                                    Spacer()
+                                    AppStatusBadge(event.recoveredAt == nil ? "告警中" : "已恢复", severity: event.recoveredAt == nil ? .warning : .success)
+                                    if !event.acknowledged { Button("确认") { center.acknowledge(event) } }
+                                }
+                                .padding(16).appSurface(cornerRadius: AppTokens.radiusCard)
+                            }
+                        } else {
+                            Text("规则在已连接的集群中采样，每分钟评估持续阈值。断开连接后停止采样。")
+                                .font(.callout).foregroundStyle(.secondary)
+                            ForEach(center.rules) { rule in
+                                HStack {
+                                    Toggle(rule.name, isOn: Binding(get: { rule.enabled }, set: { enabled in
+                                        var copy = rule
+                                        copy.enabled = enabled
+                                        do { try center.save(copy) } catch { center.error = error.localizedDescription }
+                                    }))
+                                    Spacer()
+                                    Text("\(rule.metricTitle) > \(Int(rule.threshold))\(rule.unit) · \(Int(rule.duration)) 秒").foregroundStyle(.secondary)
+                                    Button("编辑") { editing = rule; showsEditor = true }
+                                    Button(role: .destructive) { center.remove(rule) } label: { Image(systemName: "trash") }
+                                        .accessibilityLabel("删除规则\(rule.name)").help("删除规则\(rule.name)")
+                                }
+                                .font(.callout).padding(16).appSurface(cornerRadius: AppTokens.radiusCard)
+                            }
+                        }
+                    }
+                    .padding(4)
+                }
             }
+            .frame(minHeight: 320)
+            .padding([.horizontal, .bottom], AppTokens.compactMargin)
+        } footer: {
+            Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
         }
-        .padding(22).frame(width: 640, height: 480)
-        .background(AppPageBackground())
+
         .sheet(isPresented: $showsNotifications) { XenNotificationEditor(center: center) }
         .sheet(isPresented: $showsEditor) { XenAlertRuleEditor(center: center, initial: editing ?? XenAlertRule()) }
     }
@@ -245,19 +245,23 @@ private struct XenAlertRuleEditor: View {
     @State private var rule = XenAlertRule()
     @State private var message: String?
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            AppFeatureTitle("告警规则")
-            Form {
-                TextField("名称", text: $rule.name)
-                Picker("指标", selection: Binding(get: { rule.metric ?? "cpu" }, set: { rule.metric = $0 })) {
-                    Text("CPU").tag("cpu"); Text("主机内存").tag("memory"); Text("网络接收").tag("networkRx"); Text("网络发送").tag("networkTx"); Text("磁盘读取").tag("diskRead"); Text("磁盘写入").tag("diskWrite")
-                }
-                TextField("阈值（\(rule.unit)）", value: $rule.threshold, format: .number)
-                TextField("持续时间（秒）", value: $rule.duration, format: .number)
+        AppEditorSheet("告警规则", width: AppTokens.sheetCompact) {
+            VStack(alignment: .leading, spacing: AppTokens.rowGap) {
+                Form {
+                    TextField("名称", text: $rule.name)
+                    Picker("指标", selection: Binding(get: { rule.metric ?? "cpu" }, set: { rule.metric = $0 })) {
+                        Text("CPU").tag("cpu"); Text("主机内存").tag("memory"); Text("网络接收").tag("networkRx"); Text("网络发送").tag("networkTx"); Text("磁盘读取").tag("diskRead"); Text("磁盘写入").tag("diskWrite")
+                    }
+                    TextField("阈值（\(rule.unit)）", value: $rule.threshold, format: .number)
+                    TextField("持续时间（秒）", value: $rule.duration, format: .number)
+                }.formStyle(.grouped).scrollContentBackground(.hidden).frame(minHeight: 215)
+                if let message { AppBanner(message, severity: .error) }
             }
-            if let message { XenInlineError(message: message) }
-            HStack { Spacer(); Button("取消", role: .cancel) { dismiss() }; Button("保存") { do { try center.save(rule); dismiss() } catch { message = error.localizedDescription } }.buttonStyle(.glassProminent) }
-        }.padding(24).frame(width: 420).background(AppPageBackground()).onAppear { rule = initial }
+            .padding([.horizontal, .bottom], AppTokens.compactMargin)
+        } footer: {
+            Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+            Button("保存") { do { try center.save(rule); dismiss() } catch { message = error.localizedDescription } }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+        }.onAppear { rule = initial }
     }
 }
 
@@ -268,38 +272,40 @@ private struct XenNotificationEditor: View {
     @State private var password = ""
     @State private var message: String?
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            AppFeatureTitle("告警通知")
-            Form {
-                Section("Webhook") {
-                    Toggle("发送 Webhook", isOn: $configuration.webhookEnabled)
-                    if configuration.webhookEnabled { TextField("HTTPS 地址", text: $configuration.webhookURL) }
-                }
-                Section("邮件") {
-                    Toggle("发送邮件", isOn: $configuration.mailEnabled)
-                    if configuration.mailEnabled {
-                        TextField("SMTP 主机", text: $configuration.smtpHost)
-                        TextField("TLS 端口", value: $configuration.smtpPort, format: .number.grouping(.never))
-                        Text("使用隐式 TLS，通常为 465 端口。密码保存到本机钥匙串。")
-                            .font(.caption).foregroundStyle(.secondary)
-                        TextField("用户名", text: $configuration.username)
-                        SecureField("密码（留空保留）", text: $password)
-                        TextField("发件人", text: $configuration.sender)
-                        TextField("收件人", text: $configuration.recipient)
+        AppEditorSheet("告警通知", width: AppTokens.sheetCompact) {
+            VStack(alignment: .leading, spacing: AppTokens.rowGap) {
+                Form {
+                    Section("Webhook") {
+                        Toggle("发送 Webhook", isOn: $configuration.webhookEnabled)
+                        if configuration.webhookEnabled { TextField("HTTPS 地址", text: $configuration.webhookURL) }
                     }
-                }
-            }.formStyle(.grouped).scrollContentBackground(.hidden)
-            if let message { XenInlineError(message: message) }
-            HStack {
-                Spacer(); Button("取消", role: .cancel) { dismiss() }
-                Button("保存") {
-                    do {
-                        try center.saveNotifications(configuration, password: password.isEmpty ? nil : password)
-                        dismiss()
-                    } catch { message = error.localizedDescription }
-                }.buttonStyle(.glassProminent)
+                    Section("邮件") {
+                        Toggle("发送邮件", isOn: $configuration.mailEnabled)
+                        if configuration.mailEnabled {
+                            TextField("SMTP 主机", text: $configuration.smtpHost)
+                            TextField("TLS 端口", value: $configuration.smtpPort, format: .number.grouping(.never))
+                            Text("使用隐式 TLS，通常为 465 端口。密码保存到本机钥匙串。")
+                                .font(.caption).foregroundStyle(.secondary)
+                            TextField("用户名", text: $configuration.username)
+                            SecureField("密码（留空保留）", text: $password)
+                            TextField("发件人", text: $configuration.sender)
+                            TextField("收件人", text: $configuration.recipient)
+                        }
+                    }
+                }.formStyle(.grouped).scrollContentBackground(.hidden)
+                if let message { AppBanner(message, severity: .error) }
             }
-        }.padding(24).frame(width: 520, height: 480).background(AppPageBackground())
+            .frame(minHeight: 298)
+            .padding([.horizontal, .bottom], AppTokens.compactMargin)
+        } footer: {
+            Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+            Button("保存") {
+                do {
+                    try center.saveNotifications(configuration, password: password.isEmpty ? nil : password)
+                    dismiss()
+                } catch { message = error.localizedDescription }
+            }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+        }
         .onAppear { configuration = center.notificationConfiguration }
     }
 }

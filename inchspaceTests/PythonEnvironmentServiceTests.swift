@@ -20,6 +20,16 @@ final class PythonEnvironmentServiceTests: XCTestCase {
         return PythonEnvironment(name: name, path: directory.path, workingDirectory: root.path)
     }
 
+    @MainActor func testBulkRemovalPersistsOnceAndPreservesEnvironmentDirectories() throws {
+        let root = try temporaryDirectory(), file = root.appending(path: "saved.json")
+        let rows = try ["one", "two", "three"].map { try fixture(in: root, name: $0) }
+        let store = PythonEnvironmentStore(fileURL: file)
+        for row in rows { try store.save(row) }
+        try store.remove(ids: Set(rows.prefix(2).map(\.id)))
+        XCTAssertEqual(PythonEnvironmentStore(fileURL: file).environments, [rows[2]])
+        XCTAssertTrue(rows.allSatisfy { FileManager.default.fileExists(atPath: $0.pythonPath) })
+    }
+
     func testQuotingAndActivation() throws {
         XCTAssertEqual(PythonEnvironmentService.shellQuote("a'b $()"), "'a'\\''b $()'")
         XCTAssertEqual(PythonEnvironmentService.shellQuote(""), "''")

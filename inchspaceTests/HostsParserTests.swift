@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import inchspace
 
@@ -60,5 +61,39 @@ struct HostsParserTests {
         let entry = try #require(document.entries.first)
         #expect(throws: HostsError.self) { try service.setEnabled(false, for: entry, in: &document) }
         #expect(throws: HostsError.self) { try service.delete(entry, from: &document) }
+    }
+}
+
+
+extension HostsParserTests {
+    @Test func validHostsImportRoundTripsAndRejectsMalformedLines() throws {
+        let rows = try parser.importedEntries("# 开发环境\r\n192.0.2.1 app.test api.test # 测试\r\n# inchspace:disabled 192.0.2.2\tbuild.test\r\n")
+        #expect(rows.count == 2)
+        #expect(!rows[1].enabled)
+        let exported = try parser.importedEntries(parser.export(rows))
+        #expect(exported.map(\.id) == rows.map(\.id))
+        #expect(exported[0].comment == "测试")
+        #expect(throws: HostsError.self) { try parser.importedEntries("127.0.0.1 app.test\nnot an address") }
+    }
+
+    @Test @MainActor func batchUsesOneWriteAndPreservesProtectedRows() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fixture = "# header\n127.0.0.1 localhost\n192.0.2.1 dev.test\n192.0.2.2 qa.test\n"
+        let model = HostsViewModel { changed, baseline in
+            #expect(baseline == fixture)
+            try changed.rendered.write(to: root.appending(path: UUID().uuidString), atomically: true, encoding: .utf8)
+        }
+        model.document = parser.parse(fixture)
+        let before = model.document.entries
+        let result = try await model.batchChange(.disable, ids: before.map(\.id))
+        #expect(result[before[0].id] == .skipped("localhost · 系统记录受保护"))
+        #expect(model.document.entries.map(\.id) == before.map(\.id))
+        #expect(model.document.entries.map(\.enabled) == [true, false, false])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root.path).count == 1)
+        var doc = model.document
+        _ = HostsService().change(.delete, ids: Set(before.map(\.id)), in: &doc)
+        #expect(doc.rendered == "# header\n127.0.0.1 localhost\n")
     }
 }

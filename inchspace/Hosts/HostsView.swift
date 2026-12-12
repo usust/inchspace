@@ -1,223 +1,274 @@
 import SwiftUI
 
-struct HostsView: View {
-    @StateObject private var model = HostsViewModel()
-    @FocusState private var searchFocused: Bool
+private extension HostEntry {
+    var enabledOrder: Int { enabled ? 0 : 1 }
+}
 
-    var body: some View {
+struct HostsView: WorkspacePage {
+    @StateObject private var model = HostsViewModel()
+    @State private var searchRequest = 0
+    @SceneStorage("hosts.query") private var query = ""
+    @SceneStorage("hosts.filter") private var filter = HostsFilter.all.rawValue
+    @SceneStorage("hosts.selection") private var oldSelection: String?
+    @SceneSelection<UUID>("hosts.selections") private var selection
+    @FocusState private var listFocused: Bool
+    @StateObject private var batch = AppBatchOperation<UUID>()
+    @SceneStorage("hosts.columns") private var columns = TableColumnCustomization<HostEntry>()
+    @State private var sortOrder = [KeyPathComparator(\HostEntry.lineIndex)]
+    @State private var restoreCandidate: URL?
+
+    private var selected: [HostEntry] {
+        let ids = selection
+        return model.entries.filter { ids.contains($0.id) }
+    }
+
+    var pageContent: some View {
         VStack(spacing: 0) {
-            toolbar
-            VStack(spacing: 0) {
-                controls
-                Divider()
-                if model.entries.isEmpty {
-                    ContentUnavailableView("没有匹配的 Hosts", systemImage: "network", description: Text("更改搜索或筛选条件，或新建一条记录。"))
-                        .frame(maxHeight: .infinity)
-                } else {
-                    list
-                }
+            if let error = model.presentedError, model.editor == nil && !model.showsBackups {
+                AppBanner(error.message, severity: .error, retry: reload).padding(12)
+            } else if let success = model.successMessage {
+                AppBanner(success, severity: .success).padding(12)
             }
-            .clipShape(.rect(cornerRadius: AppLayout.cardRadius))
-            .appSurface()
-            .padding(.horizontal, AppLayout.pagePadding)
-            .padding(.bottom, AppLayout.pagePadding)
+            controls
+            Divider()
+            list
+            Divider()
+            AppBatchFeedback(operation: batch)
+            if !selection.isEmpty {
+                AppBatchBar(count: selection.count, clear: { selection.removeAll() }) {
+                    Button("启用") { apply(.enable, to: selected) }
+                    Button("禁用") { apply(.disable, to: selected) }
+                    Menu("更多") { groupActions(selected) }
+                }.disabled(model.isSaving)
+            } else {
+                Text("显示 \(model.entries.count) / 共 \(model.document.entries.count)")
+                    .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+            }
+        }
+        .appWindowToolbar(.developer, subtitle: "/etc/hosts") { toolbarActions }
+        .appCommands {
+            AppCommand("搜索 Hosts", key: "f", modifiers: .command) { searchRequest += 1 }
+            if !model.isSaving {
+                AppCommand("新建映射", key: "n", modifiers: .command, action: newEntry)
+                AppCommand("刷新 Hosts", key: "r", modifiers: .command, action: reload)
+                AppCommand("从剪贴板导入 Hosts 映射…") { importRows(file: false) }
+                AppCommand("从文件导入 Hosts 映射…") { importRows(file: true) }
+                AppCommand("查看与恢复备份", action: model.loadBackups)
+                AppCommand("刷新 DNS", action: model.flushDNS)
+            }
+            if !selected.isEmpty && !model.isSaving {
+                AppCommand("启用所选 \(selected.count) 条映射") { apply(.enable, to: selected) }
+                AppCommand("禁用所选 \(selected.count) 条映射") { apply(.disable, to: selected) }
+                AppCommand("复制所选 \(selected.count) 条映射", key: "d") { copy(selected) }
+                AppCommand("删除所选 \(selected.count) 条映射…") { model.deletion = selected }
+            }
+            AppCommand("查看原始 Hosts") { model.showsRaw = true }
         }
         .sheet(item: $model.editor) { draft in
-            HostEditorSheet(draft: draft, errorMessage: model.presentedError?.message, save: model.saveEditor)
+            HostEditorSheet(draft: draft, model: model)
         }
         .sheet(isPresented: $model.showsRaw) { rawSheet }
         .sheet(isPresented: $model.showsBackups) { backupsSheet }
-        .alert(item: $model.presentedError) { error in Alert(title: Text(error.title), message: Text(error.message), dismissButton: .default(Text("好"))) }
-        .alert("操作完成", isPresented: Binding(get: { model.successMessage != nil }, set: { if !$0 { model.successMessage = nil } })) { Button("好") { model.successMessage = nil } } message: { Text(model.successMessage ?? "") }
-        .confirmationDialog("删除 \(model.pendingDeletion?.hostnameText ?? "此 Hosts 项")？", isPresented: Binding(get: { model.pendingDeletion != nil }, set: { if !$0 { model.pendingDeletion = nil } }), titleVisibility: .visible) {
-            Button("删除", role: .destructive) { model.deleteConfirmed() }; Button("取消", role: .cancel) { model.pendingDeletion = nil }
-        } message: { if let entry = model.pendingDeletion { Text("\(entry.address)  \(entry.hostnameText)") } }
-        .task { model.load() }
-        .onKeyPress(.init("f"), phases: .down) { event in
-            guard event.modifiers.contains(.command) else { return .ignored }
-            searchFocused = true
-            return .handled
+        .confirmationDialog("删除 \(model.deletion.count) 条 Hosts 映射？", isPresented: Binding(get: { !model.deletion.isEmpty }, set: { if !$0 { model.deletion = [] } }), titleVisibility: .visible, presenting: model.deletion) { rows in
+            Button("删除映射", role: .destructive) { apply(.delete, to: rows) }
+            Button("取消", role: .cancel) {}
+        } message: { rows in Text(AppBatchConfirmation.message(names: rows.map(\.hostnameText), consequence: "将从 /etc/hosts 移除所选映射并重新解析地址。系统记录会跳过，原内容可从备份恢复。")) }
+        .confirmationDialog("导入 \(model.imported.count) 条 Hosts 映射？", isPresented: Binding(get: { !model.imported.isEmpty }, set: { if !$0 { model.imported = [] } }), titleVisibility: .visible, presenting: model.imported) { rows in
+            Button("导入并应用") {
+                let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+                batch.run(groups: [rows.map(\.id)], title: "导入 Hosts 映射", operation: { ids in try await model.importMappings(ids.compactMap { byID[$0] }) }, completion: { _ in })
+            }
+            Button("取消", role: .cancel) {}
+        } message: { rows in Text(AppBatchConfirmation.message(names: rows.map(\.hostnameText), consequence: "将追加到 /etc/hosts，系统记录会跳过。系统会请求一次管理员授权。")) }
+        .task {
+            model.searchText = query; model.filter = HostsFilter(rawValue: filter) ?? .all; reload()
+            if selection.isEmpty, let key = oldSelection, let row = model.entries.first(where: { "\($0.lineIndex)|\($0.address)|\($0.hostnameText)" == key }) { selection = [row.id] }
+            oldSelection = nil
         }
-        .onKeyPress(.init("n"), phases: .down) { event in
-            guard event.modifiers.contains(.command), !model.isSaving else { return .ignored }
-            model.newEntry()
-            return .handled
-        }
+        .onChange(of: model.searchText) { _, value in query = value }
+        .onChange(of: model.filter) { _, value in filter = value.rawValue }
     }
 
-    private var toolbar: some View {
-        HStack(spacing: 12) {
-            AppFeatureTitle("Hosts 管理", subtitle: "/etc/hosts")
-            Spacer()
-            if model.isSaving {
-                ProgressView().controlSize(.small).accessibilityLabel("正在应用")
-            }
-            Button("新建映射", systemImage: "plus") { model.newEntry() }
-                .buttonStyle(.glassProminent)
-                .disabled(model.isSaving)
-            Menu {
-                Button("刷新", systemImage: "arrow.clockwise") { model.load() }
-                Button("查看原始 Hosts", systemImage: "doc.plaintext") { model.showsRaw = true }
-                Button("查看与恢复备份", systemImage: "clock.arrow.circlepath") { model.loadBackups() }
-                Divider()
-                Button("刷新 DNS", systemImage: "arrow.triangle.2.circlepath") { model.flushDNS() }
-            } label: { Label("更多操作", systemImage: "ellipsis").labelStyle(.iconOnly) }
-                .menuStyle(.button)
-                .buttonStyle(.bordered)
-                .accessibilityLabel("更多 Hosts 操作")
-                .disabled(model.isSaving)
-        }
-        .appFeatureHeaderBackground()
+    private func reload() { model.presentedError = nil; model.load() }
+    private func newEntry() { model.presentedError = nil; model.newEntry() }
+
+    @ViewBuilder private var toolbarActions: some View {
+        if model.isSaving { ProgressView("正在应用 Hosts").controlSize(.small) }
+        Menu("更多操作", systemImage: "ellipsis.circle") {
+            Button("从剪贴板导入多行…") { importRows(file: false) }.disabled(model.isSaving)
+            Button("从文件导入…") { importRows(file: true) }.disabled(model.isSaving)
+            Divider()
+            Button("刷新", systemImage: "arrow.clockwise", action: reload).disabled(model.isSaving)
+                .help(model.isSaving ? "正在写入 Hosts" : "重新读取 Hosts")
+            Button("查看原始 Hosts", systemImage: "doc.plaintext") { model.showsRaw = true }
+            Button("查看与恢复备份", systemImage: "clock.arrow.circlepath", action: model.loadBackups).disabled(model.isSaving)
+                .help(model.isSaving ? "正在写入 Hosts" : "查看已保存的备份")
+            Divider()
+            Button("刷新 DNS", systemImage: "arrow.triangle.2.circlepath", action: model.flushDNS)
+        }.help("更多 Hosts 操作").accessibilityLabel("更多 Hosts 操作")
+        Button("新建映射", systemImage: "plus", action: newEntry).appPrimaryToolbarAction()
+            .disabled(model.isSaving).help(model.isSaving ? "正在写入 Hosts" : "新建 Hosts 映射")
+            .accessibilityLabel("新建 Hosts 映射")
     }
 
     private var controls: some View {
         HStack(spacing: 12) {
-            LocalToolSearchField(prompt: "搜索 IP、主机名或备注", text: $model.searchText, focus: $searchFocused)
+            LocalToolSearchField(prompt: "搜索 IP、主机名或备注", text: $model.searchText, focusRequest: searchRequest)
             Picker("状态", selection: $model.filter) {
                 ForEach(HostsFilter.allCases) { Text($0.title).tag($0) }
-            }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .fixedSize()
-            Text("\(model.entries.count) 项").font(.caption).foregroundStyle(.secondary)
-        }
-        .padding(12)
+            }.pickerStyle(.menu)
+        }.padding(12)
     }
 
     private var list: some View {
-        Table(model.entries) {
-            TableColumn("状态") { entry in
-                Toggle(entry.enabled ? "启用" : "停用", isOn: Binding(
-                    get: { entry.enabled }, set: { _ in model.toggle(entry) }
-                ))
-                .labelsHidden().toggleStyle(.switch).controlSize(.small)
-                .disabled(entry.isSystem)
-                .accessibilityLabel("启用 \(entry.hostnameText)")
-            }.width(56)
-            TableColumn("IP 地址") { entry in
-                Text(entry.address).font(.body.monospaced()).textSelection(.enabled)
-            }.width(min: 100, ideal: 150)
-            TableColumn("主机名") { entry in
+        Table(model.entries.sorted(using: sortOrder), selection: $selection, sortOrder: $sortOrder, columnCustomization: $columns) {
+            TableColumn("状态", value: \.enabledOrder) { entry in
+                Toggle(entry.enabled ? "启用" : "停用", isOn: Binding(get: { entry.enabled }, set: { _ in model.toggle(entry) }))
+                    .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                    .disabled(entry.isSystem || model.isSaving)
+                    .help(entry.isSystem ? "系统记录受保护" : (model.isSaving ? "正在写入 Hosts" : "切换此映射"))
+                    .accessibilityLabel("启用 \(entry.hostnameText)")
+            }.width(min: 44, ideal: 64).customizationID("enabled")
+            TableColumn("IP 地址", value: \.address) { Text($0.address).font(.callout.monospaced()).lineLimit(1).help($0.address) }
+                .width(min: 80, ideal: 144).customizationID("address")
+            TableColumn("主机名", value: \.hostnameText) { entry in
                 HStack {
-                    Text(entry.hostnameText).textSelection(.enabled)
-                    if entry.isSystem { Image(systemName: "lock.fill").foregroundStyle(.secondary).help("系统记录") }
+                    Text(entry.hostnameText).lineLimit(1).help(entry.hostnameText)
+                    if entry.isSystem { Image(systemName: "lock.fill").foregroundStyle(.secondary).accessibilityLabel("受保护的系统记录") }
                 }
-            }.width(min: 120, ideal: 240)
-            TableColumn("备注") { entry in
-                Text(entry.comment.isEmpty ? "—" : entry.comment).foregroundStyle(.secondary)
-            }
+            }.width(min: 100, ideal: 200).customizationID("hostname")
+            TableColumn("备注", value: \.comment) { Text($0.comment.isEmpty ? "—" : $0.comment).lineLimit(1).foregroundStyle(.secondary).help($0.comment) }
+                .customizationID("comment")
         }
-        .scrollContentBackground(.hidden)
+        .appTable()
+        .accessibilityLabel("Hosts 映射")
         .contextMenu(forSelectionType: UUID.self) { ids in
-            if let entry = model.entries.first(where: { ids.contains($0.id) }) {
-                Button("编辑") { model.edit(entry) }
-                Button(entry.enabled ? "停用" : "启用") { model.toggle(entry) }.disabled(entry.isSystem)
-                Divider()
+            let rows = model.entries.filter { ids.contains($0.id) }
+            if rows.count == 1, let entry = rows.first {
+                Button("编辑映射") { model.edit(entry) }.disabled(model.isSaving)
                 Button("复制 IP") { model.copy(entry.address) }
                 Button("复制主机名") { model.copy(entry.hostnameText) }
-                Divider()
-                Button("删除", role: .destructive) { model.pendingDeletion = entry }.disabled(entry.isSystem)
+            }
+            if !rows.isEmpty {
+                Button("启用 \(rows.count) 条映射") { apply(.enable, to: rows) }.disabled(model.isSaving)
+                Button("禁用 \(rows.count) 条映射") { apply(.disable, to: rows) }.disabled(model.isSaving)
+                groupActions(rows)
+            } else {
+                Button("全选可见映射") { selection = Set(model.entries.map(\.id)) }
+                Button("新建映射", action: newEntry).disabled(model.isSaving)
+                Button("刷新", action: reload).disabled(model.isSaving)
             }
         } primaryAction: { ids in
-            if !model.isSaving, let entry = model.entries.first(where: { ids.contains($0.id) }) { model.edit(entry) }
+            if ids.count == 1, !model.isSaving, let entry = model.entries.first(where: { ids.contains($0.id) }) { model.edit(entry) }
         }
-        .disabled(model.isSaving)
+        .focused($listFocused)
+        .onChange(of: batch.result) { _, result in if result != nil { listFocused = true } }
+        .appSelection($selection, visible: model.entries.map(\.id), ready: model.hasLoaded)
+        .onDeleteCommand { if !model.isSaving { model.deletion = selected } }
+        .overlay {
+            if model.entries.isEmpty {
+                if !model.searchText.isEmpty || model.filter != .all {
+                    AppEmptyState("没有匹配的 Hosts", symbol: "magnifyingglass", description: "更改关键词或状态筛选。", actionTitle: "清除筛选") { model.searchText = ""; model.filter = .all }
+                } else {
+                    AppEmptyState("暂无 Hosts 映射", symbol: "network", description: "新建映射可为主机名指定 IP 地址。", actionTitle: "新建映射", action: newEntry)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func groupActions(_ entries: [HostEntry]) -> some View {
+        AppCopyButton("复制为 Hosts 行") { HostsParser().export(entries) }
+        Button("导出 \(entries.count) 条映射…") { Task {
+            do { _ = try await ConfigurationTextFile.export(HostsParser().export(entries), filename: "hosts.txt") }
+            catch { model.presentedError = ServerPresentedError(error) }
+        } }
+        Button("在访达中显示 Hosts") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: "/private/etc/hosts")]) }
+        Button("删除 \(entries.count) 条映射…", role: .destructive) { model.deletion = entries }.disabled(model.isSaving)
+    }
+
+    private func copy(_ entries: [HostEntry]) {
+        model.copy(HostsParser().export(entries)); model.successMessage = "已复制 \(entries.count) 条映射。"
+    }
+
+    private func apply(_ change: HostsService.BatchChange, to entries: [HostEntry]) {
+        guard !entries.isEmpty, !model.isSaving else { return }
+        let title = change == .delete ? "删除映射" : (change == .enable ? "启用映射" : "禁用映射")
+        batch.run(groups: [entries.map(\.id)], title: title, operation: { ids in
+            try await model.batchChange(change, ids: ids)
+        }, completion: { selection.subtract($0) })
+    }
+
+    private func importRows(file: Bool) {
+        if file {
+            guard let url = ConfigurationTextFile.choose() else { return }
+            Task {
+                do { model.prepareImport(try await Task.detached { try ConfigurationTextFile.read(url) }.value) }
+                catch { model.presentedError = ServerPresentedError(error) }
+            }
+        } else { model.prepareImport(NSPasteboard.general.string(forType: .string) ?? "") }
     }
 
     private var rawSheet: some View {
-        VStack(spacing: 0) {
-            HStack {
-                AppFeatureTitle("原始 Hosts", subtitle: "/etc/hosts")
-                Spacer()
-                Button("完成") { model.showsRaw = false }.keyboardShortcut(.cancelAction)
-            }
-            .appFeatureHeaderBackground()
+        AppEditorSheet("原始 Hosts", width: 640) {
             ScrollView([.horizontal, .vertical]) {
-                Text(model.document.rendered)
-                    .font(.body.monospaced())
-                    .textSelection(.enabled)
-                    .padding(16)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .appSurface()
-            .padding(.horizontal, 16)
-            .padding(.bottom, 16)
-        }
-        .frame(minWidth: 480, idealWidth: 650, minHeight: 320, idealHeight: 440)
-        .background(AppPageBackground())
+                Text(model.document.rendered).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .topLeading).padding(16)
+            }.frame(height: 320)
+        } footer: { Button("完成") { model.showsRaw = false }.keyboardShortcut(.cancelAction) }
     }
 
     private var backupsSheet: some View {
-        VStack(spacing: 0) {
-            HStack {
-                AppFeatureTitle("Hosts 备份")
-                Spacer()
-                Button("完成") { model.showsBackups = false }.keyboardShortcut(.cancelAction)
-            }
-            .appFeatureHeaderBackground()
-            if model.backups.isEmpty {
-                ContentUnavailableView("暂无备份", systemImage: "clock.arrow.circlepath")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                List(model.backups, id: \.self) { backup in
-                    HStack(spacing: 12) {
-                        AppIconTile(symbol: "doc.text", size: 32)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(backup.lastPathComponent).fontWeight(.medium)
-                            Text(backup.path).font(.caption).foregroundStyle(.secondary)
-                                .lineLimit(1).truncationMode(.middle).help(backup.path)
-                        }
-                        Spacer(minLength: 8)
-                        Button("恢复") { model.restore(backup) }.buttonStyle(.glass).disabled(model.isSaving)
-                    }
-                    .padding(.vertical, 5)
+        AppEditorSheet("Hosts 备份", width: 640) {
+            VStack(spacing: 0) {
+                if let error = model.presentedError { AppBanner(error.message, severity: .error) }
+                if model.isSaving { ProgressView("正在恢复 Hosts…").controlSize(.small) }
+                if model.backups.isEmpty {
+                    AppEmptyState("暂无备份", symbol: "clock.arrow.circlepath", description: "下次写入 Hosts 后，可在这里查看备份。")
+                } else {
+                    List(model.backups, id: \.self) { backup in
+                        HStack {
+                            AppIconTile(symbol: "doc.text", size: 32)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(backup.lastPathComponent).font(.headline)
+                                Text(backup.path).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                            }
+                            Spacer()
+                            Button("恢复…") { restoreCandidate = backup }.disabled(model.isSaving)
+                                .help(model.isSaving ? "正在恢复 Hosts" : "使用所选备份恢复 Hosts")
+                        }.frame(minHeight: 44)
+                    }.listStyle(.inset)
                 }
-                .listStyle(.inset).scrollContentBackground(.hidden)
-            }
-        }
-        .frame(minWidth: 480, idealWidth: 650, minHeight: 320, idealHeight: 440)
-        .background(AppPageBackground())
+            }.frame(height: 320)
+        } footer: { Button("完成") { model.showsBackups = false }.keyboardShortcut(.cancelAction) }
+        .confirmationDialog("恢复 \(restoreCandidate?.lastPathComponent ?? "备份")？", isPresented: Binding(get: { restoreCandidate != nil }, set: { if !$0 { restoreCandidate = nil } }), titleVisibility: .visible, presenting: restoreCandidate) { backup in
+            Button("恢复备份", role: .destructive) { model.restore(backup) }
+            Button("取消", role: .cancel) {}
+        } message: { _ in Text("当前 /etc/hosts 将被所选备份替换，系统会使用恢复后的映射解析地址。") }
     }
-
 }
 
 private struct HostEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State var draft: HostEditorDraft
-    let errorMessage: String?
-    let save: (HostEditorDraft) -> Void
+    @ObservedObject var model: HostsViewModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            AppFeatureTitle(draft.entry == nil ? "新建 Hosts 映射" : "编辑 Hosts 映射")
-                .appFeatureHeaderBackground()
+        AppEditorSheet(draft.entry == nil ? "新建 Hosts 映射" : "编辑 Hosts 映射", width: 640) {
             Form {
                 TextField("IP 地址", text: $draft.address)
-                TextField("主机名", text: $draft.hostnames, axis: .vertical)
-                    .lineLimit(2...4)
-                    .help("多个 Hostname 可用空格、逗号或换行分隔。")
+                TextField("主机名", text: $draft.hostnames, axis: .vertical).lineLimit(2...4).help("多个主机名用空格、逗号或换行分隔")
                 TextField("备注", text: $draft.comment)
-                if let errorMessage {
-                    Label(errorMessage, systemImage: "exclamationmark.circle")
-                        .font(.callout)
-                        .foregroundStyle(.red)
-                }
-            }
-            .padding(AppLayout.pagePadding)
-            Divider()
-            HStack {
-                Text("保存需要管理员授权")
-                    .font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("保存并应用") { save(draft) }
-                    .buttonStyle(.glassProminent)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(draft.address.trimmingCharacters(in: .whitespaces).isEmpty || draft.hostnames.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-            .padding(AppLayout.pagePadding)
+                if let error = model.presentedError { AppBanner(error.message, severity: .error) }
+            }.formStyle(.grouped).frame(minHeight: 168)
+        } footer: {
+            Text("保存需要管理员授权").font(.caption).foregroundStyle(.secondary)
+            Spacer()
+            Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+            Button("保存并应用") { model.saveEditor(draft) }
+                .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                .disabled(draft.address.trimmingCharacters(in: .whitespaces).isEmpty || draft.hostnames.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .help("填写 IP 地址与主机名后可保存")
         }
-        .frame(width: 480)
-        .background(AppPageBackground())
     }
 }

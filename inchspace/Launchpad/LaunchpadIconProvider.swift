@@ -2,7 +2,7 @@
 //  LaunchpadIconProvider.swift
 //  inchspace
 //
-//  程序、目录和网站图标的统一异步入口。NSCache 避免滚动和分页时重复解码。
+//  应用、目录和网站图标的统一异步入口。NSCache 避免滚动和分页时重复解码。
 //
 
 import AppKit
@@ -33,7 +33,7 @@ final class LaunchpadIconProvider {
             ) {
                 image = NSWorkspace.shared.icon(forFile: url.path)
             } else {
-                image = fallbackImage(named: "app.dashed", description: "程序")
+                image = fallbackImage(named: "app.dashed", description: "应用")
             }
 
         case let .directory(path):

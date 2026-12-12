@@ -59,3 +59,6 @@ inchspace-sparkle-private-key.txt
 # Locally generated release artifacts
 Artifacts/
 Releases/
+
+# Local design explorations and prompts
+/DesignPreviews/

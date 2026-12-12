@@ -45,6 +45,138 @@ final class RunnerTests: XCTestCase {
         try? FileManager.default.removeItem(at: fileURL)
     }
 
+    func testLegacyTasksAndUnknownGroupIDsRemainVisible() throws {
+        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("runner-\(UUID()).json")
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let persistence = RunnerPersistence(fileURL: fileURL)
+        let json = """
+        {"version":1,"tasks":[{"id":"\(UUID())","name":"Legacy","command":"pwd","workingDirectoryPath":"/tmp",
+            "launchMode":"temporary","environment":[],"isFavorite":false,"createdAt":"2025-03-04T00:00:00Z"}]}
+        """
+        try Data(json.utf8).write(to: fileURL)
+        let store = RunnerStore(persistence: persistence)
+        XCTAssertNil(store.presentedError)
+        XCTAssertTrue(store.taskGroups.isEmpty)
+        let original = try XCTUnwrap(store.tasks.first)
+        XCTAssertNil(original.groupID)
+        var orphan = original
+        orphan.groupID = UUID()
+        try persistence.save(RunnerLibrary(tasks: [orphan], taskGroups: [RunnerTaskGroup(name: "其他")]))
+        let restored = RunnerStore(persistence: persistence)
+        XCTAssertEqual(restored.tasks, [original])
+        XCTAssertEqual(restored.taskSections(favoritesOnly: true).map(\.tasks), [[], [original]])
+    }
+
+    func testGroupEditsMoveOnlySelectedTasksAndPreserveOrderAcrossReloads() throws {
+        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("runner-\(UUID()).json")
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let persistence = RunnerPersistence(fileURL: fileURL)
+        let store = RunnerStore(persistence: persistence)
+        let tasks = ["前端", "后端", "文档", "构建"].map {
+            RunnerTask(name: $0, command: "pwd", workingDirectoryPath: "/tmp", launchMode: .temporary, environment: [])
+        }
+        for task in tasks { store.add(task) }
+        try store.saveGroup(RunnerGroupDraft(name: "  开发  ", taskIDs: [tasks[1].id, tasks[0].id]))
+        try store.saveGroup(RunnerGroupDraft(name: "发布", taskIDs: [tasks[2].id]))
+        try store.saveGroup(RunnerGroupDraft(name: "预留"))
+        let first = try XCTUnwrap(store.taskGroups.first)
+        let second = store.taskGroups[1]
+        XCTAssertEqual(first.name, "开发")
+        store.toggleFavorite(tasks[1].id)
+        let favorites = store.taskSections(favoritesOnly: true)
+        XCTAssertEqual(favorites.map(\.title), ["开发"])
+        XCTAssertEqual(favorites.first?.tasks.map(\.id), [tasks[1].id])
+
+        var edit = RunnerGroupDraft(group: first, tasks: store.tasks)
+        XCTAssertEqual(edit.taskIDs, [tasks[0].id, tasks[1].id])
+        edit.name = "本地开发"
+        edit.taskIDs.remove(tasks[1].id)
+        edit.taskIDs.insert(tasks[2].id)
+        try store.saveGroup(edit)
+        XCTAssertEqual(store.taskGroups.first?.id, first.id)
+        XCTAssertEqual(store.tasks.map(\.groupID), [first.id, nil, first.id, nil])
+        store.moveTask(tasks[0].id, to: nil)
+        store.moveTask(tasks[3].id, to: second.id)
+        store.duplicate(store.tasks[2])
+
+        let restored = RunnerStore(persistence: persistence)
+        let sections = restored.taskSections(favoritesOnly: false)
+        XCTAssertEqual(sections.map(\.title), ["本地开发", "发布", "预留", "未分组"])
+        XCTAssertEqual(sections.map { $0.tasks.map(\.name) }, [["文档", "文档 副本"], ["构建"], [], ["前端", "后端"]])
+        XCTAssertEqual(restored.taskSections(favoritesOnly: true).map(\.title), ["未分组"])
+        XCTAssertEqual(restored.tasks.prefix(4).map(\.id), tasks.map(\.id))
+        restored.deleteGroup(first.id)
+        let saved = try persistence.load()
+        XCTAssertEqual(saved.taskGroups.map(\.name), ["发布", "预留"])
+        XCTAssertEqual(saved.tasks.map(\.groupID), [nil, nil, nil, second.id, nil])
+    }
+
+    func testGroupValidationAndTaskEditorSelection() throws {
+        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("runner-\(UUID()).json")
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let store = RunnerStore(persistence: RunnerPersistence(fileURL: fileURL))
+        try store.saveGroup(RunnerGroupDraft(name: "Web"))
+        let group = try XCTUnwrap(store.taskGroups.first)
+        let request = RunnerTaskEditorRequest(task: nil, initialGroupID: group.id)
+        var task = request.initialDraft
+        task.name = "前端"
+        task.command = "pwd"
+        task.workingDirectoryPath = "/tmp"
+        request.save(task, to: store)
+        XCTAssertEqual(store.tasks.first?.groupID, group.id)
+        for invalid in ["   \n", " 未分组 ", " web "] {
+            XCTAssertThrowsError(try store.saveGroup(RunnerGroupDraft(name: invalid, taskIDs: [task.id])))
+        }
+        XCTAssertEqual(store.taskGroups, [group])
+        let edit = RunnerTaskEditorRequest(task: task)
+        var edited = edit.initialDraft
+        XCTAssertEqual(edited.groupID, group.id)
+        edited.groupID = nil
+        edit.save(edited, to: store)
+        XCTAssertEqual(store.tasks, [edited])
+        store.deleteGroup(group.id)
+        store.moveTask(task.id, to: group.id)
+        XCTAssertNotNil(store.presentedError)
+        XCTAssertNil(store.tasks.first?.groupID)
+    }
+
+    func testChangingAndDeletingGroupKeepsRunningTaskAndLogs() async throws {
+        try await withStoppableTask { store, task in
+            let before = try XCTUnwrap(store.snapshots[task.id])
+            try store.saveGroup(RunnerGroupDraft(name: "开发", taskIDs: [task.id]))
+            let group = try XCTUnwrap(store.taskGroups.first)
+            XCTAssertEqual(store.tasks.first?.groupID, group.id)
+            store.deleteGroup(group.id)
+            XCTAssertEqual(store.tasks, [task])
+            XCTAssertTrue(store.taskGroups.isEmpty)
+            let after = try XCTUnwrap(store.snapshots[task.id])
+            XCTAssertEqual(after.state, .running)
+            XCTAssertEqual(after.pid, before.pid)
+            XCTAssertEqual(after.logs.map(\.id), before.logs.map(\.id))
+            XCTAssertEqual(store.runningCount, 1)
+        }
+    }
+
+    func testGroupSaveFailureDoesNotPublishPartialChanges() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("runner-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let group = RunnerTaskGroup(name: "开发")
+        let task = RunnerTask(name: "前端", command: "pwd", workingDirectoryPath: "/tmp",
+                              launchMode: .temporary, environment: [], groupID: group.id)
+        let persistence = RunnerPersistence(fileURL: root.appendingPathComponent("tasks.json"))
+        try persistence.save(RunnerLibrary(tasks: [task], taskGroups: [group]))
+        let store = RunnerStore(persistence: persistence)
+        // A directory at the destination forces the atomic write to fail, even with full file access.
+        try FileManager.default.removeItem(at: persistence.fileURL)
+        try FileManager.default.createDirectory(at: persistence.fileURL, withIntermediateDirectories: false)
+        XCTAssertThrowsError(try store.saveGroup(RunnerGroupDraft(name: "新分组", taskIDs: [task.id])))
+        store.moveTask(task.id, to: nil)
+        XCTAssertNotNil(store.presentedError)
+        store.deleteGroup(group.id)
+        XCTAssertEqual(store.taskGroups, [group])
+        XCTAssertEqual(store.tasks.first?.groupID, group.id)
+    }
+
     func testEditingTaskPreservesConfigurationAndUpdatesOriginal() throws {
         let fileURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("inchspace-runner-\(UUID().uuidString).json")
@@ -117,6 +249,67 @@ final class RunnerTests: XCTestCase {
         """
         let server = try JSONDecoder().decode(RunnerServer.self, from: Data(json.utf8))
         XCTAssertEqual(server.authentication, .sshKey)
+    }
+
+    func testWebAddressRecognizesLocalServerAnnouncements() {
+        let examples = [
+            "  ➜  Local:   \u{1B}[36mhttps://localhost:\u{1B}[1m5173\u{1B}[22m/app/?lang=zh#home\u{1B}[0m": "https://localhost:5173/app/?lang=zh#home",
+            " * Running on http://0.0.0.0:8000": "http://127.0.0.1:8000",
+            "Serving HTTP on :: port 8080 (http://[::]:8080/) ...": "http://[::1]:8080/",
+            "Loopback: http://localhost:8080/, http://[::1]:8080/": "http://localhost:8080/",
+            "  http://127.0.0.1:3000/": "http://127.0.0.1:3000/"
+        ]
+        for (line, expected) in examples {
+            XCTAssertEqual(RunnerWebAddress.detectedURL(in: line)?.absoluteString, expected, line)
+        }
+        for line in ["See https://example.com/docs", "GET http://localhost:8080/api failed", "http://localhost:8080/api returned 404",
+                     "Listening on tcp://localhost:6379", "Local: https://localhost.example.com/",
+                     "Local: http://localhost:77777", "Local: http://localhost@elsewhere.example/"] {
+            XCTAssertNil(RunnerWebAddress.detectedURL(in: line), line)
+        }
+    }
+
+    func testRunningTaskUsesExplicitWebAddressOrLegacyPortBeforeDetectedURL() throws {
+        var task = RunnerTask(name: "Preview", command: "start", workingDirectoryPath: "/tmp",
+                              launchMode: .temporary, environment: [], port: 8080)
+        var snapshot = RunnerTaskSnapshot(id: task.id, state: .running,
+                                          detectedWebURL: URL(string: "http://localhost:5173"))
+        XCTAssertEqual(snapshot.webURL(for: task)?.absoluteString, "http://localhost:8080")
+        task.port = nil
+        XCTAssertEqual(snapshot.webURL(for: task), snapshot.detectedWebURL)
+        task.webURL = try XCTUnwrap(RunnerWebAddress.httpURL("https://preview.test/app/#dashboard"))
+        let restored = try JSONDecoder().decode(RunnerTask.self, from: JSONEncoder().encode(task))
+        XCTAssertEqual(snapshot.webURL(for: restored), task.webURL)
+        for state in [RunnerTaskState.starting, .paused, .stopped, .failed] {
+            snapshot.state = state
+            XCTAssertNil(snapshot.webURL(for: restored))
+        }
+        XCTAssertNil(RunnerWebAddress.httpURL("file:///tmp/index.html"))
+    }
+
+    func testRunningTaskDetectsSplitWebAddressOnStderrAndResetsOnRestart() async throws {
+        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("runner-\(UUID()).json")
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let store = RunnerStore(persistence: RunnerPersistence(fileURL: fileURL))
+        var task = RunnerTask(name: "Web", command: """
+            printf 'Local: https://local' >&2
+            /bin/sleep 0.1
+            printf 'host:5173/app/\\n' >&2
+            exec /bin/sleep 10
+            """, workingDirectoryPath: "/tmp", launchMode: .temporary, environment: [])
+        store.add(task)
+        store.start(task.id)
+        defer { store.stop(task.id) }
+        try await waitForRunner { store.snapshots[task.id]?.webURL(for: task)?.absoluteString == "https://localhost:5173/app/" }
+        store.clearLogs(task.id)
+        XCTAssertNotNil(store.snapshots[task.id]?.webURL(for: task))
+
+        task.command = "printf 'worker-ready\\n'; exec /bin/sleep 10"
+        store.update(task)
+        store.restart(task.id)
+        try await waitForRunner { store.snapshots[task.id]?.logs.contains { $0.message == "worker-ready" } == true }
+        XCTAssertEqual(store.snapshots[task.id]?.state, .running)
+        XCTAssertNil(store.snapshots[task.id]?.webURL(for: task))
     }
 
     func testLaunchctlRowExtractsServiceIdentifier() {

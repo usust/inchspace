@@ -125,3 +125,20 @@ nonisolated enum PortService {
         }
     }
 }
+
+nonisolated struct PortProcessTarget: Identifiable {
+    let port: OccupiedPort
+    let occupied: [OccupiedPort]
+    var id: Int32 { port.pid }
+    var name: String { "\(port.process)（PID \(id)，\(Set(occupied.map(\.port)).count) 个端口）" }
+
+    /// Keep the selected endpoint as the identity check for PortService.terminate.
+    static func targets(for selected: [OccupiedPort], all: [OccupiedPort]) -> [Self] {
+        let byProcess = Dictionary(grouping: all, by: \.pid)
+        var seen = Set<Int32>()
+        return selected.compactMap { port in
+            guard seen.insert(port.pid).inserted else { return nil }
+            return Self(port: port, occupied: byProcess[port.pid] ?? [port])
+        }
+    }
+}

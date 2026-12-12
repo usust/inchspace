@@ -14,53 +14,29 @@ struct ConfigurationBackupSettingsSection: View {
     @State private var preview: ImportPreview?
     @State private var pendingImport: ConfigurationBackup?
     @State private var message: String?
+    @State private var messageSeverity: AppSeverity = .info
     @State private var messageTitle = "配置备份"
     private let coordinator = ConfigurationImportCoordinator()
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            HStack(spacing: 14) {
-                AppIconTile(symbol: "externaldrive.badge.timemachine", size: 48)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("配置备份")
-                        .font(.title2.weight(.semibold))
-                        .accessibilityAddTraits(.isHeader)
-                    Text("导出启动台与通用设置，或从已有备份恢复。")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+        Group {
+            Section("配置备份") {
+                LabeledContent("启动台与通用设置") {
+                    Button("导出配置…", action: exportConfiguration).disabled(isBusy)
                 }
-                Spacer(minLength: 0)
-                if isBusy {
-                    ProgressView().controlSize(.small)
-                        .accessibilityLabel("正在处理配置")
+                LabeledContent("从备份恢复") {
+                    Button("导入配置…") { isChoosingFile = true }.disabled(isBusy)
                 }
+                Text("导入前可预览配置，并留存当前配置的恢复备份。实际文件与设备授权保存在本机。")
+                    .font(.callout).foregroundStyle(.secondary)
+                if isBusy { ProgressView("正在处理配置…").controlSize(.small) }
             }
-
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .top, spacing: 16) {
-                    exportCard.frame(minWidth: 230)
-                    importCard.frame(minWidth: 230)
-                }
-                VStack(spacing: 16) {
-                    exportCard
-                    importCard
-                }
+            Section("恢复记录") {
+                LabeledContent("导入前的本机备份") { Button("在 Finder 中查看", action: revealRecoveryDirectory) }
             }
-            .disabled(isBusy)
-
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 20) {
-                    recoveryLabel
-                    Spacer(minLength: 12)
-                    recoveryButton
-                }
-                VStack(alignment: .leading, spacing: 16) {
-                    recoveryLabel
-                    recoveryButton
-                }
+            if let message {
+                Section { AppBanner(messageTitle + "\n" + message, severity: messageSeverity) }
             }
-            .padding(22)
-            .appSurface()
         }
         .fileImporter(
             isPresented: $isChoosingFile,
@@ -88,82 +64,6 @@ struct ConfigurationBackupSettingsSection: View {
                 preview = nil
             }
         }
-        .alert(messageTitle, isPresented: Binding(
-            get: { message != nil },
-            set: { if !$0 { message = nil } }
-        )) {
-            Button("好") { message = nil }
-        } message: {
-            Text(message ?? "")
-        }
-    }
-
-    private var exportCard: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Image(systemName: "square.and.arrow.up")
-                .font(.system(size: 26, weight: .medium))
-                .foregroundStyle(.tint)
-                .frame(height: 32)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 6) {
-                Text("保存一份配置").font(.headline)
-                Text("导出启动台与通用设置，不含实际文件。")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Button("导出配置…", action: exportConfiguration)
-                .buttonStyle(.glassProminent)
-                .controlSize(.large)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(24)
-        .appSurface()
-    }
-
-    private var importCard: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Image(systemName: "square.and.arrow.down")
-                .font(.system(size: 26, weight: .medium))
-                .foregroundStyle(.tint)
-                .frame(height: 32)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 6) {
-                Text("从备份迁入").font(.headline)
-                Text("预览后替换现有配置，实际文件不受影响。")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Button("导入配置…") { isChoosingFile = true }
-                .buttonStyle(.glass)
-                .controlSize(.large)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(24)
-        .appSurface()
-    }
-
-    private var recoveryLabel: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: "clock.arrow.circlepath")
-                .font(.system(size: 21, weight: .medium))
-                .foregroundStyle(.secondary)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 5) {
-                Text("恢复备份").font(.headline)
-                Text("每次导入前，自动留存当前配置。")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
-    private var recoveryButton: some View {
-        Button("在 Finder 中查看", systemImage: "folder", action: revealRecoveryDirectory)
-            .controlSize(.large)
-            .disabled(isBusy)
     }
 
     private func readImport(_ url: URL) {
@@ -207,7 +107,7 @@ struct ConfigurationBackupSettingsSection: View {
                         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
                         try data.write(to: url, options: .atomic)
                     }.value
-                    showMessage("配置已导出", "已保存到：\(url.path)\n包含启动台和部分通用设置，不包含实际文件、设备授权或其他模块数据。")
+                    showMessage("配置已导出", severity: .success, "已保存到：\(url.path)\n包含启动台和部分通用设置，不包含实际文件、设备授权或其他模块数据。")
                 } catch {
                     showMessage("导出失败", error.localizedDescription)
                 }
@@ -225,7 +125,7 @@ struct ConfigurationBackupSettingsSection: View {
                 summary += "\n\(result.needsAuthorizationCount) 个程序或目录入口需要检查或重新授权。打开入口时可重新选择目标。"
             }
             summary += "\n导入前的恢复备份：\(result.recoveryURL.path)"
-            showMessage("配置已导入", summary)
+            showMessage("配置已导入", severity: .success, summary)
         } catch {
             showMessage("导入失败", error.localizedDescription)
         }
@@ -240,7 +140,8 @@ struct ConfigurationBackupSettingsSection: View {
         }
     }
 
-    private func showMessage(_ title: String, _ detail: String) {
+    private func showMessage(_ title: String, severity: AppSeverity = .error, _ detail: String) {
+        messageSeverity = severity
         messageTitle = title
         message = detail
     }
@@ -310,11 +211,10 @@ private struct ConfigurationImportPreview: View {
                 Spacer()
                 Button("取消", role: .cancel, action: cancel).keyboardShortcut(.cancelAction)
                 Button("备份当前配置并导入", action: confirm)
-                    .buttonStyle(.glassProminent).keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
             }
         }
         .padding(24)
-        .frame(minWidth: 450, idealWidth: 540, minHeight: 360, idealHeight: 480)
-        .background(AppPageBackground())
+        .frame(width: 560, height: 480)
     }
 }

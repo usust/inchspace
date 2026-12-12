@@ -30,7 +30,7 @@ enum LaunchpadOpenService {
 
         var errorDescription: String? {
             switch self {
-            case .applicationUnavailable: "找不到这个程序。你可以删除快捷方式后重新添加。"
+            case .applicationUnavailable: "找不到这个应用，它可能已移动或卸载。"
             case .directoryUnavailable: "目录不存在或授权已失效，请重新选择该目录。"
             case .invalidWebsite: "网站地址无效，请检查后重试。"
             case let .openFailed(message): "无法打开：\(message)"

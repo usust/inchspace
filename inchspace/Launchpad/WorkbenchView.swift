@@ -2,17 +2,20 @@
 //  WorkbenchView.swift
 //  inchspace
 //
-//  工作台页面：分类、添加入口、网格与分组浮层的组合层。
+//  启动台只显示用户收藏的应用、目录与网站。
 //
 
 import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct WorkbenchView: View {
+struct WorkbenchView: WorkspacePage {
     @ObservedObject var repository: LaunchpadRepository
     @StateObject private var dragCoordinator = LaunchpadDragCoordinator()
     @State private var category: LaunchItemCategory = .application
+    var openItem: @MainActor (LaunchItem) async throws -> LaunchpadOpenService.OpenedDestination = LaunchpadOpenService.open
+    @State private var openingIDs = Set<UUID>()
+    @State private var presentationID = 0
     @State private var openedGroupID: UUID?
     @State private var renameRequest: RenameRequest?
     @State private var websiteRequest: WebsiteEditRequest?
@@ -23,46 +26,29 @@ struct WorkbenchView: View {
     private var currentCapacity: Int { repository.library.layout.capacity }
     @EnvironmentObject private var visibilityController: AppVisibilityController
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.launchpadRequest) private var launchpadRequest
+    @Environment(\.isEnabled) private var isEnabled
 
-    var body: some View {
+    private func subtitle(count: Int) -> String {
+        let summary = "已收藏 \(count) 个\(category.title)"
+        let preferences = visibilityController.preferences
+        guard preferences.shortcutOpensLaunchpad, visibilityController.shortcutRegistrationError == nil else { return summary }
+        return "\(summary) · \(preferences.shortcut.displayName) 随时唤起"
+    }
+
+    private var isShowingFavorites: Bool {
+        isEnabled && category == .application && openedGroupID == nil && !dragCoordinator.state.isEditing
+    }
+
+    var pageContent: some View {
+        let count = repository.library.items.lazy.filter { $0.category == category }.count
         ZStack {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack(alignment: .center, spacing: 12) {
-                    AppFeatureTitle("启动台", subtitle: "已收藏 \(repository.library.items.count) 个快捷入口")
-                    Spacer(minLength: 8)
-                    if repository.library.items.contains(where: { $0.category == category }) {
-                        Button(category.addTitle, systemImage: "plus", action: addCurrentCategory)
-                            .buttonStyle(.glassProminent)
-                            .controlSize(.large)
-                            .keyboardShortcut("n", modifiers: .command)
-                    }
-                }
-
-                LaunchpadHeaderView(category: $category, items: repository.library.items)
-
-                LaunchpadGridView(
-                    category: category,
-                    repository: repository,
-                    dragCoordinator: dragCoordinator,
-                    openedGroupID: $openedGroupID,
-                    onOpenItem: open,
-                    onRenameItem: { item in
-                        renameRequest = RenameRequest(kind: .item(item.id), name: item.name)
-                    },
-                    onRenameGroup: { group in
-                        renameRequest = RenameRequest(kind: .group(group.id), name: group.name)
-                    },
-                    onAddItem: addCurrentCategory,
-                    onEditWebsite: { websiteRequest = WebsiteEditRequest(item: $0) },
-                    onError: present
-                )
-                .appSurface(cornerRadius: 22)
-            }
-            .padding(AppLayout.pagePadding)
-            .allowsHitTesting(openedGroupID == nil)
-            .accessibilityHidden(openedGroupID != nil)
-            .blur(radius: openedGroupID == nil ? 0 : 2)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: openedGroupID)
+            savedShortcuts
+                .frame(maxWidth: AppTokens.browserWidth).frame(maxWidth: .infinity)
+                .allowsHitTesting(openedGroupID == nil)
+                .accessibilityHidden(openedGroupID != nil)
+                .disabled(openedGroupID != nil)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: openedGroupID)
 
             if let openedGroupID,
                let group = repository.group(withID: openedGroupID) {
@@ -81,10 +67,33 @@ struct WorkbenchView: View {
                 .zIndex(2)
             }
         }
-        .onChange(of: category) { _, _ in
-            repository.cancelInteractiveMutation()
-            dragCoordinator.reset()
-            openedGroupID = nil
+        .appWindowToolbar(.workspace, subtitle: subtitle(count: count)) {
+            if count > 0 {
+                Button(category.addTitle, systemImage: "plus", action: addCurrentCategory)
+                    .appPrimaryToolbarAction().help("\(category.addTitle)（⌘N）")
+                    .disabled(openedGroupID != nil)
+            }
+        }
+        .appCommands {
+            if openedGroupID == nil {
+                AppCommand(category.addTitle, key: "n", action: addCurrentCategory)
+            }
+            if count > 0 && !dragCoordinator.state.isDragging {
+                AppCommand(dragCoordinator.state.isEditing ? "完成整理" : "整理启动台", key: "e", action: toggleEditing)
+            }
+        }
+        .onChange(of: launchpadRequest) {
+            if category == .application { resetCategoryInteraction() }
+            else { category = .application }
+        }
+        .onChange(of: category) { resetCategoryInteraction() }
+        .onChange(of: isEnabled) { if !isEnabled { presentationID += 1 } }
+        .onChange(of: isShowingFavorites, initial: true) { _, active in
+            visibilityController.isLaunchpadActive = active
+        }
+        .onDisappear {
+            presentationID += 1
+            visibilityController.isLaunchpadActive = false
         }
         .onChange(of: repository.library.layout) { _, _ in
             dragCoordinator.reset()
@@ -137,6 +146,40 @@ struct WorkbenchView: View {
         }
     }
 
+    private var savedShortcuts: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Picker("启动台分类", selection: $category) {
+                ForEach(LaunchItemCategory.allCases) { kind in
+                    Text(kind.sectionTitle).tag(kind)
+                }
+            }
+            .pickerStyle(.segmented).labelsHidden().fixedSize()
+            .accessibilityIdentifier("launchpad.section")
+            .padding(.horizontal, AppTokens.compactMargin).frame(height: 56)
+            Divider()
+            LaunchpadGridView(
+                category: category, repository: repository, dragCoordinator: dragCoordinator, openedGroupID: $openedGroupID,
+                onOpenItem: open,
+                onRenameItem: { renameRequest = RenameRequest(kind: .item($0.id), name: $0.name) },
+                onRenameGroup: { renameRequest = RenameRequest(kind: .group($0.id), name: $0.name) },
+                onAddItem: addCurrentCategory,
+                onEditWebsite: { websiteRequest = WebsiteEditRequest(item: $0) }, onError: present
+            )
+            .padding(.horizontal, 12).padding(.bottom, 12)
+        }
+    }
+
+    private func resetCategoryInteraction() {
+        presentationID += 1
+        repository.cancelInteractiveMutation()
+        dragCoordinator.reset()
+        openedGroupID = nil
+    }
+
+    private func toggleEditing() {
+        if dragCoordinator.state.isEditing { dragCoordinator.reset() } else { dragCoordinator.enterEditing() }
+    }
+
     private func addCurrentCategory() {
         switch category {
         case .application: chooseApplications()
@@ -150,7 +193,7 @@ struct WorkbenchView: View {
         // consecutive additions instead of rebuilding it with a different view mode.
         let panel = applicationOpenPanel ?? NSOpenPanel()
         applicationOpenPanel = panel
-        panel.title = "添加程序"
+        panel.title = "添加应用到收藏"
         panel.prompt = "添加"
         panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
         panel.allowedContentTypes = [.application]
@@ -165,15 +208,17 @@ struct WorkbenchView: View {
                 let displayName = (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
                     ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
                     ?? url.deletingPathExtension().lastPathComponent
-                let bookmark = try? SecurityScopedBookmarkService.makeBookmark(for: url)
                 let item = LaunchItem(
                     name: displayName,
                     category: .application,
                     target: .application(bundleIdentifier: bundleIdentifier, path: url.path),
-                    bookmarkData: bookmark
+                    bookmarkData: try? SecurityScopedBookmarkService.makeBookmark(for: url)
                 )
                 do {
                     try repository.add(item, capacity: currentCapacity)
+                    if let added = repository.item(withID: item.id) {
+                        repository.setSelectedPage(added.pageIndex, for: .application, capacity: currentCapacity)
+                    }
                 } catch {
                     present(error)
                 }
@@ -232,13 +277,19 @@ struct WorkbenchView: View {
     }
 
     private func open(_ item: LaunchItem) {
+        guard isEnabled, openingIDs.insert(item.id).inserted else { return }
+        let source = presentationID
         Task {
+            defer { openingIDs.remove(item.id) }
             do {
-                let destination = try await LaunchpadOpenService.open(item)
+                let destination = try await openItem(item)
                 repository.markOpened(itemID: item.id)
+                // A slow launch must not minimize a newer invocation or a different tool.
+                guard source == presentationID else { return }
                 visibilityController.minimizeAfterSuccessfulOpen(destination)
             } catch {
                 repository.markUnavailable(itemID: item.id)
+                guard source == presentationID else { return }
                 if item.category == .website {
                     present(error)
                 } else {
@@ -281,61 +332,6 @@ struct WorkbenchView: View {
     }
 }
 
-struct LaunchpadHeaderView: View {
-    @Binding var category: LaunchItemCategory
-    let items: [LaunchItem]
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var contrast
-
-    var body: some View {
-        HStack(spacing: 8) {
-            ForEach(LaunchItemCategory.allCases) { item in
-                let selected = category == item
-                let count = items.lazy.filter { $0.category == item }.count
-                Button {
-                    category = item
-                } label: {
-                    HStack(spacing: 9) {
-                        Image(systemName: item.librarySymbol)
-                            .font(.system(size: 16, weight: .medium))
-                            .frame(width: 20)
-                            .accessibilityHidden(true)
-                        Text(item.title)
-                            .font(.system(size: 14, weight: selected ? .semibold : .regular))
-                        Spacer(minLength: 0)
-                        Text(count, format: .number)
-                            .font(.caption.monospacedDigit().weight(.medium))
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 14)
-                    .frame(maxWidth: .infinity, minHeight: 42)
-                    .foregroundStyle(selected ? Color.accentColor : .primary)
-                    .background {
-                        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        if selected {
-                            if reduceTransparency || contrast == .increased {
-                                shape.fill(Color(nsColor: .controlBackgroundColor))
-                            } else {
-                                shape.fill(.clear).glassEffect(.regular.tint(Color.accentColor.opacity(0.12)), in: shape)
-                            }
-                            shape.strokeBorder(Color.accentColor.opacity(contrast == .increased ? 1 : 0.45))
-                        } else {
-                            shape.fill(Color.secondary.opacity(0.055))
-                        }
-                    }
-                    .contentShape(.rect(cornerRadius: 14))
-                }
-                .buttonStyle(AppCardButtonStyle())
-                .accessibilityLabel(item.title)
-                .accessibilityValue("\(count) 个快捷入口")
-                .accessibilityAddTraits(selected ? .isSelected : [])
-            }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("分类")
-    }
-}
-
 extension LaunchItemCategory {
     var librarySymbol: String {
         switch self {
@@ -372,11 +368,8 @@ struct RenameSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack(spacing: 12) {
-                AppIconTile(symbol: "pencil", size: 38)
-                AppFeatureTitle("重命名")
-            }
+        VStack(alignment: .leading, spacing: 20) {
+            AppFeatureTitle("重命名", tool: .workspace)
             TextField("名称", text: $name)
                 .textFieldStyle(.roundedBorder)
                 .controlSize(.large)
@@ -384,17 +377,17 @@ struct RenameSheet: View {
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
                     .keyboardShortcut(.cancelAction)
                 Button("保存", action: save)
-                    .buttonStyle(.glassProminent)
+                    .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .padding(24)
         .frame(width: 360)
-        .background(AppPageBackground())
+
     }
 
     private func save() {
@@ -432,17 +425,14 @@ struct WebsiteEditorSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 12) {
-                AppIconTile(symbol: "safari", size: 40)
-                AppFeatureTitle(item == nil ? "添加网站" : "编辑网站")
-            }
+            AppFeatureTitle(item == nil ? "添加网站" : "编辑网站", tool: .workspace)
             VStack(alignment: .leading, spacing: 12) {
                 websiteField("网址", text: $address, prompt: "example.com")
                 websiteField("名称（可选）", text: $name, prompt: "留空则读取网页标题")
                 websiteField("图标网址（可选）", text: $iconAddress, prompt: "留空则使用网站图标")
             }
             .padding(16)
-            .appSurface(cornerRadius: 16)
+            .appSurface(cornerRadius: AppTokens.radiusPanel)
 
             if let validationMessage {
                 Text(validationMessage)
@@ -460,21 +450,21 @@ struct WebsiteEditorSheet: View {
                 }
                 Spacer()
                 Button("取消") { dismiss() }
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
                     .keyboardShortcut(.cancelAction)
                 Button("保存", action: save)
-                    .buttonStyle(.glassProminent)
+                    .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(isResolving)
             }
         }
         .padding(24)
         .frame(width: 440)
-        .background(AppPageBackground())
+
     }
 
     private func websiteField(_ title: String, text: Binding<String>, prompt: String) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 4) {
             Text(title)
                 .font(.callout.weight(.medium))
                 .accessibilityHidden(true)

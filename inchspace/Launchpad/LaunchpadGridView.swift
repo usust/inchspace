@@ -20,10 +20,19 @@ struct LaunchpadGridView: View {
     let onEditWebsite: (LaunchItem) -> Void
     let onError: (Error) -> Void
 
+    @State private var selection = Set<UUID>()
+    @State private var anchor: UUID?
+    @State private var removal: [LaunchEntry] = []
+    @StateObject private var batch = AppBatchOperation<UUID>()
     @State private var cellFrames = LaunchpadFrameStore()
     @State private var dragSlots: LaunchpadDragSlotSnapshot?
     @State private var showsInsertionGap = false
     @State private var lastScrollTurn = Date.distantPast
+    @FocusState private var focusedEntry: UUID?
+    @State private var showsKeyboardFocus = false
+    @State private var pickedUpID: UUID?
+    @State private var pendingRemoval: LaunchItem?
+    @AppStorage("launchpad.keyboardHintSeen") private var hintSeen = false
     @State private var groupPendingDissolution: LaunchGroup?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -41,6 +50,10 @@ struct LaunchpadGridView: View {
             cellFrames = LaunchpadFrameStore()
             showsInsertionGap = false
         }
+        .onChange(of: dragCoordinator.state.isEditing) { _, editing in
+            if !editing { pickedUpID = nil; selection = []; anchor = nil }
+        }
+        .onChange(of: category) { _, _ in pickedUpID = nil }
         .onDisappear {
             if dragCoordinator.state.phase != .idle {
                 repository.cancelInteractiveMutation()
@@ -49,15 +62,26 @@ struct LaunchpadGridView: View {
             dragSlots = nil
             showsInsertionGap = false
         }
+        .confirmationDialog("移除 \(removal.count) 个启动台入口？", isPresented: Binding(get: { !removal.isEmpty }, set: { if !$0 { removal = [] } }), titleVisibility: .visible, presenting: removal) { entries in
+            Button("移除入口", role: .destructive) { run(.remove, on: entries) }
+            Button("取消", role: .cancel) { }
+        } message: { entries in
+            Text(AppBatchConfirmation.message(names: entries.map(\.displayName), consequence: "仅移除快捷入口。所选分组将解散，组内项目回到启动台。"))
+        }
+        .confirmationDialog(pendingRemoval.map { "移除“\($0.name)”？" } ?? "移除入口？", isPresented: Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }), titleVisibility: .visible, presenting: pendingRemoval) { item in
+            Button("移除入口", role: .destructive) { removeShortcut(item.id, capacity: repository.library.layout.capacity) }
+        } message: { item in
+            Text(item.category == .application ? "仅移除收藏的快捷入口，应用仍保留在 Mac 上。" : "仅移除启动台快捷入口，保留原始项目。")
+        }
         .confirmationDialog(
-            groupPendingDissolution.map { "解散“\($0.name)”？" } ?? "解散程序组？",
+            groupPendingDissolution.map { "解散“\($0.name)”？" } ?? "解散分组？",
             isPresented: Binding(
                 get: { groupPendingDissolution != nil },
                 set: { if !$0 { groupPendingDissolution = nil } }
             ),
             titleVisibility: .visible
         ) {
-            Button("解散程序组，保留里面的程序") {
+            Button("解散分组", role: .destructive) {
                 guard let group = groupPendingDissolution else { return }
                 performGroupDissolution(group.id, capacity: repository.library.layout.capacity)
                 groupPendingDissolution = nil
@@ -66,7 +90,7 @@ struct LaunchpadGridView: View {
                 groupPendingDissolution = nil
             }
         } message: {
-            Text("组内程序会按当前顺序回到启动台，程序本身不会被删除。")
+            Text("组内的快捷入口会按当前顺序回到“\(category.sectionTitle)”，原始项目会保留。")
         }
     }
 
@@ -77,6 +101,8 @@ struct LaunchpadGridView: View {
         let entries = pages[safe: currentPage]?.entries ?? []
         let displayedEntries = compactedEntries(entries)
         let availableGroups = repository.groups(in: category)
+        let selected = entries.filter { selection.contains($0.id) }
+        let editing = dragCoordinator.state.isEditing && openedGroupID == nil
 
         VStack(spacing: 8) {
             ZStack {
@@ -84,22 +110,20 @@ struct LaunchpadGridView: View {
                     emptyAreaInteractionSurface
 
                     VStack(spacing: 0) {
-                        AppIconTile(symbol: category.librarySymbol, size: 72)
+                        OverviewToolIcon(.workspace, size: 56)
                         Text("还没有收藏的\(category.title)")
                             .font(.title3.weight(.semibold))
                             .padding(.top, 12)
                         Text(category.emptyDescription)
                             .font(.callout)
                             .foregroundStyle(.secondary)
-                            .padding(.top, 6)
+                            .padding(.top, 8)
                         Button(category.addTitle, systemImage: "plus", action: onAddItem)
-                            .buttonStyle(.glassProminent)
-                            .controlSize(.large)
-                            .keyboardShortcut("n", modifiers: .command)
-                            .padding(.top, 18)
+                            .buttonStyle(WorkspacePrimaryButtonStyle())
+                            .padding(.top, 16)
                     }
                     .multilineTextAlignment(.center)
-                    .padding(18)
+                    .padding(16)
                 } else {
                     GeometryReader { viewport in
                         ScrollView(.vertical) {
@@ -111,6 +135,7 @@ struct LaunchpadGridView: View {
                                 ForEach(displayedEntries) { entry in
                                     entryCell(
                                         entry,
+                                        selected: selected,
                                         availableGroups: availableGroups,
                                         metrics: metrics,
                                         pageIndex: currentPage
@@ -149,10 +174,14 @@ struct LaunchpadGridView: View {
             }
             .contentShape(Rectangle())
             .contextMenu {
+                if editing {
+                    Button("全选当前页") { selection = Set(entries.map(\.id)) }
+                    Button("清除选择") { selection = [] }.disabled(selection.isEmpty)
+                }
                 Button(category.addTitle, systemImage: "plus", action: onAddItem)
             }
             .background {
-                ScrollWheelMonitor { direction in
+                LaunchpadInputMonitor(onKeyboardNavigation: { showsKeyboardFocus = $0 }) { direction in
                     guard !metrics.requiresScrolling,
                           !dragCoordinator.state.isDragging,
                           dragCoordinator.state.phase != .pressing,
@@ -162,16 +191,20 @@ struct LaunchpadGridView: View {
                 }
             }
 
-            if !entries.isEmpty {
+            AppBatchFeedback(operation: batch)
+            if editing && !selected.isEmpty {
+                AppBatchBar(count: selected.count, clear: { selection = [] }) {
+                    selectedActions(selected, groups: availableGroups)
+                }
+            } else if !entries.isEmpty {
                 HStack(spacing: 8) {
-                    if dragCoordinator.state.isEditing {
-                        Button("完成整理", systemImage: "checkmark", action: exitEditing)
-                            .buttonStyle(.glass)
-                            .disabled(dragCoordinator.state.isDragging)
-                    } else {
-                        Label("长按图标整理", systemImage: "hand.tap")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                    Button(dragCoordinator.state.isEditing ? "完成整理" : "整理项目", systemImage: dragCoordinator.state.isEditing ? "checkmark" : "arrow.up.and.down.and.arrow.left.and.right") {
+                        if dragCoordinator.state.isEditing { exitEditing() } else { dragCoordinator.enterEditing() }
+                    }.disabled(dragCoordinator.state.isDragging)
+                    if let carried = pickedUpID.flatMap(entry(withID:)) {
+                        Text(category == .application ? "已取起 \(carried.displayName) · 空格放置，回车成组" : "已取起 \(carried.displayName) · 空格放置").font(.caption).foregroundStyle(.secondary)
+                    } else if !hintSeen {
+                        Text("空格取起，方向键选择位置").font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 0)
                     if pages.count > 1 {
@@ -191,9 +224,88 @@ struct LaunchpadGridView: View {
                     }
                 }
                 .frame(height: 28)
-                .padding(.horizontal, 18)
-                .padding(.bottom, 10)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
             }
+        }
+        .appSelection($selection, visible: entries.map(\.id), enabled: editing && !batch.running,
+                      actions: selectedCommands(selected, groups: availableGroups))
+    }
+
+    private enum BatchAction {
+        case open, move(UUID), remove
+        var title: String {
+            switch self { case .open: "打开入口"; case .move: "移动入口"; case .remove: "移除入口" }
+        }
+    }
+
+    @ViewBuilder private func selectedActions(_ entries: [LaunchEntry], groups: [LaunchGroup]) -> some View {
+        Group {
+            Button("打开 \(entries.count) 项") { run(.open, on: entries) }
+            if category == .application {
+                Menu("移到分组…") {
+                    ForEach(groups) { group in Button(group.name) { run(.move(group.id), on: entries) } }
+                    if entries.count >= 2 && entries.allSatisfy({ repository.item(withID: $0.id) != nil }) {
+                        Button("新建分组") { createGroup(entries) }
+                    }
+                }.disabled(groups.isEmpty && (entries.count < 2 || entries.contains(where: { repository.item(withID: $0.id) == nil })))
+            }
+            Button("移除 \(entries.count) 项…", role: .destructive) { removal = entries }
+        }.disabled(batch.running)
+    }
+
+    private func selectedCommands(_ entries: [LaunchEntry], groups: [LaunchGroup]) -> [AppCommand] {
+        guard !entries.isEmpty && !batch.running else { return [] }
+        return [AppCommand("打开所选 \(entries.count) 项") { run(.open, on: entries) },
+                AppCommand("移除所选 \(entries.count) 项…") { removal = entries }] + groups.map { group in
+            AppCommand("将所选 \(entries.count) 项移到“\(group.name)”") { run(.move(group.id), on: entries) }
+        }
+    }
+
+    private func createGroup(_ entries: [LaunchEntry]) {
+        guard entries.count >= 2 else { return }
+        let capacity = repository.library.layout.capacity
+        let ids = entries.map(\.id)
+        batch.run(groups: [ids], title: "新建分组") { members in
+            guard members.allSatisfy({ id in
+                guard let item = repository.item(withID: id) else { return false }
+                return item.category == category && item.groupID == nil
+            }) else { throw AppBatchSkip("入口位置已变化，请重新选择") }
+            try repository.completeGroupDrop(draggedID: members[1], targetID: members[0], category: category, capacity: capacity)
+            if let group = repository.item(withID: members[0])?.groupID {
+                for id in members.dropFirst(2) { repository.moveItem(id, toGroup: group, category: category, capacity: capacity) }
+                focusedEntry = group
+            }
+            return [:]
+        } completion: { selection.subtract($0) }
+    }
+
+    private func run(_ action: BatchAction, on entries: [LaunchEntry]) {
+        if case .open = action, entries.count == 1, case .group(let group) = entries[0] {
+            openedGroupID = group.id
+            return
+        }
+        let capacity = repository.library.layout.capacity
+        batch.run(ids: entries.map(\.id), title: action.title) { id in
+            guard let entry = entry(withID: id) else { throw AppBatchSkip("入口已移动或移除") }
+            switch action {
+            case .remove:
+                switch entry {
+                case .item: repository.deleteItem(id, capacity: capacity)
+                case .group: repository.dissolveGroup(id, capacity: capacity)
+                }
+            case .move(let group):
+                guard case .item = entry, repository.group(withID: group) != nil else { throw AppBatchSkip("\(entry.displayName) 无法移入该分组") }
+                repository.moveItem(id, toGroup: group, category: category, capacity: capacity)
+            case .open:
+                guard case let .item(item) = entry else { throw AppBatchSkip("\(entry.displayName) 是分组，请单独打开") }
+                do { _ = try await LaunchpadOpenService.open(item); repository.markOpened(itemID: id) }
+                catch { repository.markUnavailable(itemID: id); throw error }
+            }
+        } completion: { completed in
+            selection.subtract(completed)
+            focusedEntry = repository.rootEntries(in: category).first(where: { selection.contains($0.id) })?.id
+                ?? repository.pages(in: category, capacity: capacity)[safe: repository.selectedPage(for: category, capacity: capacity)]?.entries.first?.id
         }
     }
 
@@ -222,6 +334,7 @@ struct LaunchpadGridView: View {
 
     private func entryCell(
         _ entry: LaunchEntry,
+        selected: [LaunchEntry],
         availableGroups: [LaunchGroup],
         metrics: LaunchpadGridMetrics,
         pageIndex: Int
@@ -242,15 +355,57 @@ struct LaunchpadGridView: View {
             onMoveToGroup: { groupID in
                 repository.moveItem(entry.id, toGroup: groupID, category: category, capacity: metrics.capacity)
             },
-            onDelete: { removeShortcut(entry.id, capacity: metrics.capacity) },
+            onDelete: { pendingRemoval = repository.item(withID: entry.id) },
             onReveal: { reveal(entry) },
             onEditWebsite: {
                 if case let .item(item) = entry { onEditWebsite(item) }
             },
-            onDissolveGroup: {
-                requestGroupDissolution(entry.id)
-            }
+            onDissolveGroup: { requestGroupDissolution(entry.id) },
+            isSelected: selection.contains(entry.id),
+            usesSelectionMenu: dragCoordinator.state.isEditing && selected.count > 1 && selection.contains(entry.id),
+            selectionMenu: { selectedActions(selected, groups: availableGroups) }
         )
+        .focusEffectDisabled(!showsKeyboardFocus)
+        .focused($focusedEntry, equals: entry.id)
+        .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow]) { key in
+            let delta: Int
+            switch key.key {
+            case .leftArrow: delta = -1
+            case .rightArrow: delta = 1
+            case .upArrow: delta = -metrics.columns
+            default: delta = metrics.columns
+            }
+            Task { @MainActor in moveFocus(from: entry.id, by: delta, capacity: metrics.capacity) }
+            return .handled
+        }
+        .onKeyPress(.space) {
+            Task { @MainActor in
+                if let pickedUpID { drop(pickedUpID, at: entry, group: false, capacity: metrics.capacity) }
+                else { dragCoordinator.enterEditing(); pickedUpID = entry.id; hintSeen = true }
+            }
+            return .handled
+        }
+        .onKeyPress(.return) {
+            Task { @MainActor in
+                if let pickedUpID {
+                    let canGroup = category == .application && repository.item(withID: pickedUpID) != nil
+                    drop(pickedUpID, at: entry, group: canGroup, capacity: metrics.capacity)
+                } else { open(entry) }
+            }
+            return .handled
+        }
+        .onDeleteCommand {
+            if dragCoordinator.state.isEditing && !selected.isEmpty { removal = selected }
+            else if case .group = entry { requestGroupDissolution(entry.id) } else { pendingRemoval = repository.item(withID: entry.id) }
+        }
+        .accessibilityValue(pickedUpID == entry.id ? "已取起" : "")
+        .accessibilityAction(named: Text("取起或放置")) {
+            if let pickedUpID { drop(pickedUpID, at: entry, group: false, capacity: metrics.capacity) }
+            else { dragCoordinator.enterEditing(); pickedUpID = entry.id }
+        }
+        .accessibilityAction(named: Text("与取起的应用成组")) {
+            if let pickedUpID { drop(pickedUpID, at: entry, group: true, capacity: metrics.capacity) }
+        }
         .frame(width: 112, height: 112)
         .scaleEffect(metrics.cellScale, anchor: .topLeading)
         .frame(width: metrics.cellWidth, height: metrics.cellHeight, alignment: .topLeading)
@@ -264,10 +419,35 @@ struct LaunchpadGridView: View {
                 .onChanged { value in
                     handlePointerChanged(entry: entry, value: value, metrics: metrics, pageIndex: pageIndex)
                 }
-                .onEnded { _ in
+                .onEnded { value in
+                    guard !pointerStartsOnRemoveControl(entry: entry, value: value) else { return }
                     handlePointerEnded(entry: entry, metrics: metrics)
                 }
         )
+        .allowsWindowActivationEvents(!dragCoordinator.state.isEditing)
+    }
+
+    private func moveFocus(from id: UUID, by delta: Int, capacity: Int) {
+        let entries = repository.rootEntries(in: category)
+        guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
+        let next = min(max(0, index + delta), entries.count - 1)
+        repository.setSelectedPage(next / capacity, for: category, capacity: capacity)
+        let nextID = entries[next].id
+        Task { @MainActor in await Task.yield(); focusedEntry = nextID }
+    }
+
+    private func drop(_ id: UUID, at target: LaunchEntry, group: Bool, capacity: Int) {
+        guard id != target.id else { pickedUpID = nil; return }
+        if group {
+            do { try repository.completeGroupDrop(draggedID: id, targetID: target.id, category: category, capacity: capacity) }
+            catch { onError(error) }
+        } else if let index = repository.rootEntries(in: category).firstIndex(where: { $0.id == target.id }) {
+            repository.beginInteractiveMutation()
+            repository.moveRootEntry(id: id, toFlatIndex: index, category: category, capacity: capacity)
+            repository.commitInteractiveMutation(category: category, capacity: capacity)
+            focusedEntry = id
+        }
+        pickedUpID = nil
     }
 
     private func handlePointerChanged(
@@ -343,13 +523,16 @@ struct LaunchpadGridView: View {
         if dragCoordinator.state.draggedEntryID == entry.id {
             finishDrag(metrics: metrics)
         } else {
-            let endedTrackedPress = dragCoordinator.state.pressedEntryID == entry.id
             if dragCoordinator.finishPress(entryID: entry.id) {
                 open(entry)
-            } else if !endedTrackedPress,
-                      dragCoordinator.state.phase == .editing,
-                      case .group = entry {
-                open(entry)
+            } else if dragCoordinator.state.phase == .editing {
+                let page = repository.selectedPage(for: category, capacity: metrics.capacity)
+                let ids = repository.pages(in: category, capacity: metrics.capacity)[safe: page]?.entries.map(\.id) ?? []
+                let flags = NSEvent.modifierFlags
+                selection = LaunchpadSelection.select(entry.id, visible: ids, current: selection, anchor: anchor,
+                                                      extend: flags.contains(.shift), toggle: flags.contains(.command))
+                if !flags.contains(.shift) || anchor == nil { anchor = entry.id }
+                focusedEntry = entry.id
             }
         }
     }
@@ -713,13 +896,13 @@ struct LaunchpadPageIndicator: View {
     let moveForward: () -> Void
 
     var body: some View {
-        HStack(spacing: 7) {
+        HStack(spacing: 8) {
             Button(action: moveBackward) {
                 Image(systemName: "chevron.left")
                     .frame(width: 22, height: 22)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("上一页")
+            .accessibilityLabel("上一页").help("上一页")
             .disabled(currentPage <= 0)
             .keyboardShortcut(.leftArrow, modifiers: [.command])
 
@@ -744,21 +927,22 @@ struct LaunchpadPageIndicator: View {
                     .frame(width: 22, height: 22)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("下一页")
+            .accessibilityLabel("下一页").help("下一页")
             .disabled(currentPage + 1 >= pageCount)
             .keyboardShortcut(.rightArrow, modifiers: [.command])
         }
         .foregroundStyle(.secondary)
-        .padding(.horizontal, 5)
+        .padding(.horizontal, 4)
         .background(Color.secondary.opacity(0.07), in: Capsule())
     }
 }
 
-/// 仅监听位于网格范围内的横向触控板/滚轮事件，不参与命中测试。
-private struct ScrollWheelMonitor: NSViewRepresentable {
+/// Keep the native keyboard focus indicator and horizontal page gestures scoped to this window.
+private struct LaunchpadInputMonitor: NSViewRepresentable {
+    let onKeyboardNavigation: (Bool) -> Void
     let onTurn: (Int) -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(onTurn: onTurn) }
+    func makeCoordinator() -> Coordinator { Coordinator(onKeyboardNavigation: onKeyboardNavigation, onTurn: onTurn) }
 
     func makeNSView(context: Context) -> PassiveEventView {
         let view = PassiveEventView()
@@ -768,6 +952,8 @@ private struct ScrollWheelMonitor: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: PassiveEventView, context: Context) {
+        context.coordinator.isEnabled = context.environment.isEnabled
+        context.coordinator.onKeyboardNavigation = onKeyboardNavigation
         context.coordinator.onTurn = onTurn
     }
 
@@ -777,14 +963,29 @@ private struct ScrollWheelMonitor: NSViewRepresentable {
 
     final class Coordinator {
         weak var view: NSView?
+        var isEnabled = false
+        var onKeyboardNavigation: (Bool) -> Void
         var onTurn: (Int) -> Void
         private var monitor: Any?
 
-        init(onTurn: @escaping (Int) -> Void) { self.onTurn = onTurn }
+        init(onKeyboardNavigation: @escaping (Bool) -> Void, onTurn: @escaping (Int) -> Void) {
+            self.onKeyboardNavigation = onKeyboardNavigation
+            self.onTurn = onTurn
+        }
 
         func start() {
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
-                guard let self, let view, event.window == view.window else { return event }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .keyDown, .leftMouseDown, .rightMouseDown]) { [weak self] event in
+                // Window monitors also see gestures over the tool library and group overlay.
+                guard let self, isEnabled, let view, let window = view.window, event.window === window,
+                      window.attachedSheet == nil, !view.isHiddenOrHasHiddenAncestor else { return event }
+                if event.type == .keyDown {
+                    if [48, 123, 124, 125, 126].contains(event.keyCode) { self.onKeyboardNavigation(true) }
+                    return event
+                }
+                if event.type != .scrollWheel {
+                    self.onKeyboardNavigation(false)
+                    return event
+                }
                 let point = view.convert(event.locationInWindow, from: nil)
                 guard view.bounds.contains(point) else { return event }
                 let horizontal = event.scrollingDeltaX
@@ -805,5 +1006,15 @@ private struct ScrollWheelMonitor: NSViewRepresentable {
 
     final class PassiveEventView: NSView {
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+}
+
+enum LaunchpadSelection {
+    static func select(_ id: UUID, visible: [UUID], current: Set<UUID>, anchor: UUID?, extend: Bool, toggle: Bool) -> Set<UUID> {
+        if extend, let anchor, let first = visible.firstIndex(of: anchor), let last = visible.firstIndex(of: id) {
+            let range = Set(visible[min(first, last)...max(first, last)])
+            return toggle ? current.union(range) : range
+        }
+        return toggle ? current.symmetricDifference([id]) : [id]
     }
 }

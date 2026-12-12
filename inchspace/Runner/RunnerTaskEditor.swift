@@ -4,6 +4,12 @@ import SwiftUI
 struct RunnerTaskEditorRequest: Identifiable {
     let id = UUID()
     let task: RunnerTask?
+    var initialGroupID: UUID?
+
+    var initialDraft: RunnerTask {
+        task ?? RunnerTask(name: "", command: "", workingDirectoryPath: "", launchMode: .temporary,
+                           environment: [], groupID: initialGroupID)
+    }
 
     @MainActor
     func save(_ draft: RunnerTask, to store: RunnerStore) {
@@ -20,36 +26,36 @@ struct RunnerTaskEditorRequest: Identifiable {
 struct RunnerTaskEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State private var draft: RunnerTask
-    @State private var portText: String
+    @State private var webAddress: String
     @State private var errorMessage: String?
-    let onSave: (RunnerTask) -> Void
+    private let onSave: (RunnerTask) -> Void
+    private let groups: [RunnerTaskGroup]
     private let isEditing: Bool
 
-    init(task: RunnerTask?, onSave: @escaping (RunnerTask) -> Void) {
-        isEditing = task != nil
-        _draft = State(initialValue: task ?? RunnerTask(
-            name: "",
-            command: "",
-            workingDirectoryPath: "",
-            launchMode: .temporary,
-            environment: []
-        ))
-        _portText = State(initialValue: task?.port.map(String.init) ?? "")
-        self.onSave = onSave
+    init(request: RunnerTaskEditorRequest, store: RunnerStore) {
+        let task = request.initialDraft
+        isEditing = request.task != nil
+        groups = store.taskGroups
+        _draft = State(initialValue: task)
+        _webAddress = State(initialValue: task.webURL?.absoluteString ?? task.port.map(String.init) ?? "")
+        onSave = { request.save($0, to: store) }
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                AppFeatureTitle(isEditing ? "编辑任务" : "新建任务")
-                Spacer()
-            }
-            .padding(24)
-            Divider()
+        AppEditorSheet(isEditing ? "编辑任务" : "新建任务", width: AppTokens.sheetWide, tool: .runner) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
-                    field("名称", hint: "例如：我的 API 服务") {
-                        TextField("我的 API 服务", text: $draft.name).textFieldStyle(.roundedBorder)
+                VStack(alignment: .leading, spacing: AppTokens.cardPadding) {
+                    HStack(alignment: .top, spacing: AppTokens.rowGap) {
+                        field("名称", hint: "例如：我的 API 服务") {
+                            TextField("我的 API 服务", text: $draft.name).textFieldStyle(.roundedBorder)
+                        }
+                        if !groups.isEmpty {
+                            field("分组", hint: "选择任务在运行中心所属的分组") {
+                                RunnerGroupPicker(groups: groups, selection: $draft.groupID)
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .frame(width: 180, alignment: .leading)
+                        }
                     }
                     field("运行内容", hint: "填写项目原本使用的启动命令；运行时不会显示终端窗口。") {
                         TextField("例如：go run main.go", text: $draft.command)
@@ -62,25 +68,24 @@ struct RunnerTaskEditor: View {
                                 .foregroundStyle(draft.workingDirectoryPath.isEmpty ? .secondary : .primary)
                                 .lineLimit(1).truncationMode(.middle)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 10).frame(height: 30)
-                                .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 7))
-                            Button("选择…", action: selectDirectory)
+                                .padding(.horizontal, 12).frame(height: 30)
+                                .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: AppTokens.radiusControl))
+                            Button("选择…", action: selectDirectory).buttonStyle(WorkspaceOutlineButtonStyle())
                         }
                     }
-                    field("访问端口", hint: "可选。填写后，运行时可以一键在浏览器中打开。") {
-                        TextField("例如：8080", text: $portText).textFieldStyle(.roundedBorder)
+                    field("网页地址（可选）", hint: "留空时从启动日志识别本机网址，也可以指定端口或完整的 HTTP、HTTPS 网址。") {
+                        TextField("自动识别，也可填写 8080 或 https://localhost:8443/app", text: $webAddress)
+                            .textFieldStyle(.roundedBorder)
                     }
 
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("启动方式").font(.headline)
-                        HStack(spacing: 10) {
-                            ForEach(RunnerLaunchMode.allCases) { mode in
-                                launchModeCard(mode)
-                            }
-                        }
+                    VStack(alignment: .leading, spacing: 8) {
+                        Picker("启动方式", selection: $draft.launchMode) {
+                            ForEach(RunnerLaunchMode.allCases) { mode in Text(mode.title).tag(mode) }
+                        }.pickerStyle(.segmented)
+                        Text(draft.launchMode.detail).font(.callout).foregroundStyle(.secondary)
                     }
 
-                    VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 12) {
                         HStack {
                             Text("环境变量").font(.headline)
                             Text("可选").font(.caption).foregroundStyle(.secondary)
@@ -96,83 +101,27 @@ struct RunnerTaskEditor: View {
                                 Button(role: .destructive) {
                                     draft.environment.removeAll { $0.id == variable.id }
                                 } label: { Image(systemName: "minus.circle.fill") }
-                                .buttonStyle(.borderless)
+                                .buttonStyle(.borderless).help("移除变量").accessibilityLabel("移除变量")
                             }
                         }
                     }
 
                     if let errorMessage {
-                        Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption).foregroundStyle(.red)
+                        AppBanner(errorMessage, severity: .error)
                     }
                 }
-                .padding(AppLayout.pagePadding)
+                .padding(.horizontal, AppTokens.compactMargin).padding(.bottom, AppTokens.cardPadding)
             }
-            Divider()
-            HStack {
-                Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("保存", action: save)
-                    .buttonStyle(.glassProminent)
-                    .keyboardShortcut(.defaultAction)
-            }
-            .padding(.horizontal, AppLayout.pagePadding)
-            .padding(.vertical, 16)
+            .frame(height: 360)
+        } footer: {
+            Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+            Button("保存", action: save).buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
         }
-        .frame(width: 610, height: 510)
-        .background(AppPageBackground())
-    }
-
-    private func launchModeCard(_ mode: RunnerLaunchMode) -> some View {
-        let isSelected = draft.launchMode == mode
-        let symbol: String = switch mode {
-        case .temporary: "play.fill"
-        case .background: "arrow.triangle.2.circlepath"
-        case .login: "power"
-        }
-        return Button {
-            draft.launchMode = mode
-        } label: {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Image(systemName: symbol)
-                        .font(.system(size: 17, weight: .semibold))
-                    Spacer()
-                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 15))
-                }
-                .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-                Text(mode.title)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
-                Text(mode.detail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .frame(height: 32, alignment: .topLeading)
-            }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                isSelected ? Color.accentColor.opacity(0.09) : Color(nsColor: .controlBackgroundColor),
-                in: RoundedRectangle(cornerRadius: 12)
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: 12)
-                    .strokeBorder(isSelected ? Color.accentColor.opacity(0.7) : Color.primary.opacity(0.1), lineWidth: 1)
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 12))
-        }
-        .buttonStyle(.plain)
-        .help(mode.detail)
-        .accessibilityLabel(mode.title)
-        .accessibilityValue(mode.detail)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private func field<Content: View>(_ title: String, hint: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Text(title).font(.subheadline.weight(.medium))
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.body.weight(.medium))
             content()
         }
         .help(hint)
@@ -201,14 +150,15 @@ struct RunnerTaskEditor: View {
             return
         }
         draft.environment.removeAll { $0.key.trimmingCharacters(in: .whitespaces).isEmpty }
-        if portText.trimmingCharacters(in: .whitespaces).isEmpty {
-            draft.port = nil
-        } else if let port = Int(portText), (1...65535).contains(port) {
-            draft.port = port
-        } else {
-            errorMessage = "端口应为 1 到 65535 之间的数字。"
+        let address = webAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        let port = Int(address).flatMap { (1...65535).contains($0) ? $0 : nil }
+        let url = RunnerWebAddress.httpURL(address)
+        guard address.isEmpty || port != nil || url != nil else {
+            errorMessage = "请输入 1 到 65535 之间的端口，或完整的 HTTP、HTTPS 网址。"
             return
         }
+        draft.port = port
+        draft.webURL = url
         onSave(draft)
         dismiss()
     }

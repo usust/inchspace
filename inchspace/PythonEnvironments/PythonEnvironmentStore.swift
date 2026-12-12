@@ -47,8 +47,13 @@ final class PythonEnvironmentStore: ObservableObject {
 
     /// Removes only the saved record, never the environment directory or its contents.
     func remove(_ environment: PythonEnvironment) throws {
+        try remove(ids: [environment.id])
+    }
+
+    func remove(ids: Set<UUID>) throws {
+        guard !ids.isEmpty else { return }
         try perform {
-            let updated = environments.filter { $0.id != environment.id }
+            let updated = environments.filter { !ids.contains($0.id) }
             try persist(updated)
             environments = updated
         }

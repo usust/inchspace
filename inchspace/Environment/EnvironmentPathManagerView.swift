@@ -22,7 +22,7 @@ struct EnvironmentPathManagerView: View {
                     HStack(spacing: 12) {
                         Image(systemName: "line.3.horizontal")
                             .foregroundStyle(.tertiary)
-                        VStack(alignment: .leading, spacing: 3) {
+                        VStack(alignment: .leading, spacing: 4) {
                             Text(entry.path).font(.body.monospaced()).lineLimit(1)
                                 .truncationMode(.middle).help(entry.path)
                             Label(entry.exists ? "目录存在" : "目录不存在", systemImage: entry.exists ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
@@ -73,13 +73,12 @@ struct EnvironmentPathManagerView: View {
                     Spacer()
                     Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                     Button("保存 PATH") { save() }
-                        .buttonStyle(.glassProminent).keyboardShortcut(.defaultAction)
+                        .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
                 }
             }
-            .padding(AppLayout.pagePadding)
+            .padding(AppTokens.pageMargin)
         }
         .frame(minWidth: 510, idealWidth: 640, minHeight: 360, idealHeight: 470)
-        .background(AppPageBackground())
         .onAppear { entries = service.pathEntries(from: source.value) }
     }
 

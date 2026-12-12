@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import Combine
 import Foundation
 import UniformTypeIdentifiers
@@ -19,7 +20,7 @@ enum ArchiveActivity: Equatable {
 
 /// Which rows of the file list are shown.
 enum ArchiveEntryFilter: String, CaseIterable, Identifiable {
-    case all, live, moved, renamed, unplaced, failed
+    case all, live, moved, renamed, unplaced, failed, skipped
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -29,6 +30,7 @@ enum ArchiveEntryFilter: String, CaseIterable, Identifiable {
         case .renamed: "已改名"
         case .unplaced: "未归位"
         case .failed: "失败"
+        case .skipped: "已跳过"
         }
     }
 }
@@ -80,8 +82,9 @@ struct ArchiveFolderStats: Equatable {
     var completed = 0
     var unplaced = 0
     var failed = 0
+    var skipped = 0
 
-    var total: Int { processing + waiting + completed + unplaced + failed }
+    var total: Int { processing + waiting + completed + unplaced + failed + skipped }
 
     mutating func add(_ status: ArchiveFileActivity.Status) {
         switch status {
@@ -89,7 +92,8 @@ struct ArchiveFolderStats: Equatable {
         case .queued: waiting += 1
         case .completed: completed += 1
         case .unplaced: unplaced += 1
-        case .skipped, .failed: failed += 1
+        case .skipped: skipped += 1
+        case .failed: failed += 1
         }
     }
 
@@ -99,6 +103,7 @@ struct ArchiveFolderStats: Equatable {
         if failed > 0 { return .failed }
         if unplaced > 0 { return .unplaced }
         if waiting > 0 { return .queued }
+        if skipped > 0 { return .skipped }
         return completed > 0 ? .completed : nil
     }
 
@@ -106,6 +111,7 @@ struct ArchiveFolderStats: Equatable {
         var parts: [String] = []
         if processing > 0 { parts.append("\(processing) 个处理中") }
         if waiting > 0 { parts.append("\(waiting) 个等待") }
+        if skipped > 0 { parts.append("\(skipped) 个已跳过") }
         if failed > 0 { parts.append("\(failed) 个失败") }
         if unplaced > 0 { parts.append("\(unplaced) 个未归位") }
         if completed > 0 { parts.append("\(completed) 个已整理") }
@@ -181,7 +187,15 @@ final class ArchiveViewModel: ObservableObject {
     @Published private(set) var entries: [ArchiveFileEntry] = []
     @Published var filter: ArchiveEntryFilter = .all
     @Published var searchText = ""
-    @Published var selectedPath: String?
+    @Published var selectedPaths: Set<String> = []
+    var selectedPath: String? {
+        get { selectedPaths.count == 1 ? selectedPaths.first : nil }
+        set { selectedPaths = newValue.map { [$0] } ?? [] }
+    }
+    @Published var pendingAction: ArchiveBatchRequest?
+    @Published private(set) var listingReady = false
+    let batch = AppBatchOperation<String>()
+    private var editingFiles = false
     /// The folder the browser shows, relative to the workspace; empty for the workspace itself.
     @Published private(set) var browserFolder = ""
     /// What is in `browserFolder` right now, read from disk.
@@ -270,6 +284,7 @@ final class ArchiveViewModel: ObservableObject {
     }
 
     func chooseFolder() {
+        guard !batch.running, !editingFiles else { return }
         let panel = NSOpenPanel()
         panel.title = "选择要整理的文件夹"
         panel.prompt = "选择"
@@ -281,7 +296,7 @@ final class ArchiveViewModel: ObservableObject {
     }
 
     private func adopt(_ selected: URL) async {
-        guard let service else { return }
+        guard !batch.running, !editingFiles, let service else { return }
         stopWatching()
         runTask?.cancel()
         do {
@@ -318,16 +333,9 @@ final class ArchiveViewModel: ObservableObject {
 
     // MARK: Running
 
-    func organize() {
-        guard runTask == nil, let service else {
-            rerunRequested = runTask != nil
-            return
-        }
-        guard let settings, let configuration = try? settings.configuration.validated(),
-              let key = try? settings.apiKey(for: configuration.baseURL) else {
-            // Nothing runs without a model; the status strip says so and offers the settings.
-            objectWillChange.send()
-            return
+    private func configuredAutopilot(_ service: ArchiveService) throws -> ArchiveAutopilot {
+        guard let settings, let configuration = try? settings.configuration.validated(), let key = try? settings.apiKey(for: configuration.baseURL) else {
+            throw ArchiveNeedsReview("请先在模型设置中配置可用的模型。")
         }
         let tuning = ArchiveAITuning.tuning(for: configuration)
         let planner = ArchiveStagePlanner.ai(configuration: configuration, apiKey: key, tuning: tuning) { [weak self] received in
@@ -335,20 +343,27 @@ final class ArchiveViewModel: ObservableObject {
             guard let current = self?.progress?.receivedCharacters, received < current || received - current >= 20 else { return }
             self?.progress?.receivedCharacters = received
         }
+        var autopilot = ArchiveAutopilot(service: service, planner: planner)
+        autopilot.batchSize = tuning.batchSize
+        autopilot.reviewBatch = tuning.reviewBatch
+        autopilot.keywordLimit = tuning.keywordLimit
+        autopilot.siblingLimit = tuning.siblingLimit
+        autopilot.cooldown = .milliseconds(Int(tuning.cooldown * 1_000))
+        autopilot.sortsByType = true
+        autopilot.candidateLimit = tuning.candidateLimit
+        autopilot.report = { [weak self] updates in self?.record(updates) }
+        return autopilot
+    }
+
+    func organize() {
+        guard !batch.running, !editingFiles else { return }
+        guard runTask == nil, let service else { rerunRequested = runTask != nil; return }
+        guard let autopilot = try? configuredAutopilot(service) else { objectWillChange.send(); return }
         progress = ArchiveRunProgress()
         runStartedAt = Date()
         activity = .working(title(for: ArchiveRunProgress()))
         // Utility priority: the model and the disk get their breathing room, the UI stays first.
         runTask = Task(priority: .utility) { [weak self] in
-            var autopilot = ArchiveAutopilot(service: service, planner: planner)
-            autopilot.batchSize = tuning.batchSize
-            autopilot.reviewBatch = tuning.reviewBatch
-            autopilot.keywordLimit = tuning.keywordLimit
-            autopilot.siblingLimit = tuning.siblingLimit
-            autopilot.cooldown = .milliseconds(Int(tuning.cooldown * 1_000))
-            autopilot.sortsByType = true
-            autopilot.candidateLimit = tuning.candidateLimit
-            autopilot.report = { [weak self] updates in self?.record(updates) }
             var failure: String?
             var summary: ArchiveRunSummary?
             do {
@@ -387,7 +402,8 @@ final class ArchiveViewModel: ObservableObject {
             switch item.status {
             case .completed: counts.completed += 1
             case .unplaced: counts.unplaced += 1
-            case .skipped, .failed: counts.failed += 1
+            case .skipped: break
+            case .failed: counts.failed += 1
             case .queued, .processing: counts.waiting += 1
             }
         }
@@ -463,7 +479,8 @@ final class ArchiveViewModel: ObservableObject {
             case .moved: guard entry.isMoved else { return false }
             case .renamed: guard entry.isRenamed else { return false }
             case .unplaced: guard entry.status == .unplaced else { return false }
-            case .failed: guard entry.status == .failed || entry.status == .skipped else { return false }
+            case .failed: guard entry.status == .failed else { return false }
+            case .skipped: guard entry.status == .skipped else { return false }
             }
             guard !needle.isEmpty else { return true }
             return entry.name.lowercased().contains(needle) || entry.folder.lowercased().contains(needle)
@@ -486,6 +503,8 @@ final class ArchiveViewModel: ObservableObject {
     var isBrowsing: Bool { filter == .all && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     /// Search and filter results as browser rows.
+    var visibleItems: [ArchiveBrowserItem] { isBrowsing ? browserItems : resultItems }
+    var selectedItems: [ArchiveBrowserItem] { visibleItems.filter { selectedPaths.contains($0.path) } }
     var resultItems: [ArchiveBrowserItem] { filteredEntries.map(item(for:)) }
 
     /// The folder's path from the workspace down, for the path bar: (name, relative path).
@@ -554,6 +573,7 @@ final class ArchiveViewModel: ObservableObject {
         canGoBack = !backStack.isEmpty
         canGoForward = !forwardStack.isEmpty
         selectedPath = nil
+        listingReady = false
         browserItems = []
         scheduleListing(immediately: true)
     }
@@ -580,6 +600,7 @@ final class ArchiveViewModel: ObservableObject {
                 return item
             }
             if items != self.browserItems { self.browserItems = items }
+            self.listingReady = true
         }
     }
 
@@ -686,7 +707,7 @@ final class ArchiveViewModel: ObservableObject {
     // MARK: Undo and reset
 
     func undo(_ plan: ArchiveAIPlan) async {
-        guard let service, runTask == nil else { return }
+        guard let service, runTask == nil, !batch.running, !editingFiles else { return }
         let wasWatching = isWatching
         stopWatching()
         activity = .working("正在撤销…")
@@ -706,18 +727,50 @@ final class ArchiveViewModel: ObservableObject {
 
     /// Puts one file back where it was, leaving the rest of its batch alone.
     func undoFile(_ entry: ArchiveFileEntry) async {
-        guard let service, runTask == nil, let operation = undoableOperation(for: entry) else { return }
+        guard !batch.running, !isRunning, let operation = undoableOperation(for: entry) else { return }
+        do { try await changeFile(.undo, path: entry.path); selectedPath = operation.source.path }
+        catch { activity = .failed(error.localizedDescription) }
+    }
+
+    func request(_ action: ArchiveBatchAction, paths: Set<String>) {
+        let rows = visibleItems.filter { paths.contains($0.path) }
+        guard !rows.isEmpty, !isRunning, !batch.running, !editingFiles else { return }
+        pendingAction = ArchiveBatchRequest(action: action, rows: rows)
+    }
+
+    func apply(_ request: ArchiveBatchRequest) {
+        batch.run(ids: request.rows.map(\.path), title: request.action.title, operation: { path in
+            try await self.changeFile(request.action, path: path)
+        }, completion: { self.selectedPaths.subtract($0) })
+    }
+
+    private func changeFile(_ action: ArchiveBatchAction, path: String) async throws {
+        guard !editingFiles, !isRunning, let service else { throw ArchiveNeedsReview("归档服务忙碌，请稍后重试。") }
         let wasWatching = isWatching
+        editingFiles = true
         stopWatching()
-        activity = .working("正在撤销…")
-        defer { if wasWatching { startWatching() } }
+        defer { editingFiles = false; if wasWatching { startWatching() } }
         do {
-            try await undoOperation(operation, service: service)
-            activity = .idle
-        } catch { activity = .failed(error.localizedDescription) }
-        fileActivity.removeAll { ($0.record?.path ?? $0.path) == entry.path || $0.path == operation.source.path }
-        selectedPath = operation.source.path
-        state = await service.snapshot()
+            switch action {
+            case .undo:
+                guard let entry = entryIndex[path], let operation = undoableOperation(for: entry) else { throw AppBatchSkip("\((path as NSString).lastPathComponent) · 没有可撤销的移动") }
+                try await undoOperation(operation, service: service)
+                fileActivity.removeAll { ($0.record?.path ?? $0.path) == path || $0.path == operation.source.path }
+            case .retry:
+                guard entryIndex[path]?.status == .failed else { throw AppBatchSkip("\((path as NSString).lastPathComponent) · 不是失败项") }
+                let autopilot = try configuredAutopilot(service)
+                try await autopilot.retryFile(path)
+                guard let updated = fileActivity.first(where: { $0.path == path }), [.completed, .skipped, .unplaced].contains(updated.status) else {
+                    throw ArchiveNeedsReview("文件发生变化，请检查后重试。")
+                }
+            case .skip:
+                let url = URL(fileURLWithPath: path)
+                guard let item = visibleItems.first(where: { $0.path == path }), !item.isDirectory, item.status != .completed, item.status != .skipped else { throw AppBatchSkip("\(url.lastPathComponent) · 当前状态不能跳过") }
+                try await service.skipFile(url)
+                record([ArchiveFileActivity(path: path, status: .skipped, detail: "已标记跳过")])
+            }
+            state = await service.snapshot()
+        } catch { state = await service.snapshot(); throw error }
     }
 
     private func undoOperation(_ operation: ArchiveOperation, service: ArchiveService) async throws {
@@ -728,7 +781,7 @@ final class ArchiveViewModel: ObservableObject {
     }
 
     func reorganizeEverything() async {
-        guard let service, runTask == nil else { return }
+        guard let service, runTask == nil, !batch.running, !editingFiles else { return }
         do {
             try await service.clearSettled()
             fileActivity = []
@@ -774,5 +827,33 @@ final class ArchiveViewModel: ObservableObject {
         NotificationCenter.default.post(name: .inchspaceOpenSettings, object: nil, userInfo: ["tab": SettingsTab.ai.rawValue])
     }
 
+    func revealSelection(_ paths: Set<String>) {
+        let urls = visibleItems.filter { paths.contains($0.path) }.map(\.url)
+        guard !urls.isEmpty else { return }
+        NSWorkspace.shared.activateFileViewerSelecting(urls)
+        selectedPaths.subtract(paths)
+        AccessibilityNotification.Announcement("已在访达中显示 \(urls.count) 项").post()
+    }
+
     func reveal(_ url: URL) { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+}
+
+
+enum ArchiveBatchAction { case undo, retry, skip
+    var title: String {
+        switch self { case .undo: "撤销文件整理"; case .retry: "重试失败文件"; case .skip: "标记跳过" }
+    }
+    var consequence: String {
+        switch self {
+        case .undo: "会将有撤销记录的文件恢复到原名称和位置，其他项目会跳过。"
+        case .retry: "仅重新整理选中的失败文件。模型可能移动或重命名这些文件。"
+        case .skip: "文件保留在原处；内容未变化时，后续整理会跳过该文件。"
+        }
+    }
+}
+
+struct ArchiveBatchRequest: Identifiable {
+    let id = UUID()
+    let action: ArchiveBatchAction
+    let rows: [ArchiveBrowserItem]
 }

@@ -6,6 +6,7 @@ import ServiceManagement
 @MainActor
 final class RunnerStore: ObservableObject {
     @Published private(set) var tasks: [RunnerTask] = []
+    @Published private(set) var taskGroups: [RunnerTaskGroup] = []
     @Published private(set) var snapshots: [UUID: RunnerTaskSnapshot] = [:]
     @Published private(set) var localServices: [RunnerService] = []
     @Published private(set) var discoverableLocalServices: [RunnerService] = []
@@ -27,7 +28,8 @@ final class RunnerStore: ObservableObject {
         self.persistence = persistence
         do {
             let library = try persistence.load()
-            tasks = library.tasks
+            taskGroups = library.taskGroups
+            tasks = library.tasks.map(taskWithValidGroup)
             servers = library.servers
             managedLocalServices = library.managedServices
             snapshots = Dictionary(uniqueKeysWithValues: library.tasks.map { ($0.id, RunnerTaskSnapshot(id: $0.id)) })
@@ -39,7 +41,7 @@ final class RunnerStore: ObservableObject {
     deinit { metricsTask?.cancel() }
 
     var runningCount: Int {
-        snapshots.values.filter { $0.state == .running || $0.state == .paused || $0.state == .starting }.count
+        snapshots.values.filter { $0.state.isActive }.count
     }
 
     var cpuPercent: Double { snapshots.values.reduce(0) { $0 + $1.cpuPercent } }
@@ -61,15 +63,32 @@ final class RunnerStore: ObservableObject {
     }
 
     func add(_ task: RunnerTask) {
-        tasks.append(task)
+        tasks.append(taskWithValidGroup(task))
         snapshots[task.id] = RunnerTaskSnapshot(id: task.id)
         save()
         if task.launchMode == .login { enableLoginItem() }
     }
 
+    func duplicate(_ task: RunnerTask) {
+        var copy = task
+        copy.id = UUID()
+        copy.createdAt = Date()
+        copy.name += " 副本"
+        add(copy)
+    }
+
+    func revealDirectory(for task: RunnerTask) {
+        do {
+            let url = try resolvedDirectory(for: task)
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } catch { present(error) }
+    }
+
     func update(_ task: RunnerTask) {
         guard let index = tasks.firstIndex(where: { $0.id == task.id }) else { return }
-        tasks[index] = task
+        tasks[index] = taskWithValidGroup(task)
         save()
         if task.launchMode == .login { enableLoginItem() }
     }
@@ -88,6 +107,75 @@ final class RunnerStore: ObservableObject {
         guard let index = tasks.firstIndex(where: { $0.id == id }) else { return }
         tasks[index].isFavorite.toggle()
         save()
+    }
+
+    func taskSections(favoritesOnly: Bool) -> [RunnerTaskSection] {
+        let filtering = favoritesOnly && tasks.contains(where: \.isFavorite)
+        let visible = filtering ? tasks.filter(\.isFavorite) : tasks
+        let grouped = Dictionary(grouping: visible, by: \.groupID)
+        var sections = taskGroups.compactMap { group -> RunnerTaskSection? in
+            let members = grouped[group.id] ?? []
+            guard !filtering || !members.isEmpty else { return nil }
+            return RunnerTaskSection(group: group, tasks: members)
+        }
+        if let ungrouped = grouped[nil] {
+            sections.append(RunnerTaskSection(group: nil, tasks: ungrouped))
+        }
+        return sections
+    }
+
+    func saveGroup(_ draft: RunnerGroupDraft) throws {
+        let name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { throw RunnerError.invalidGroup("请输入分组名称。") }
+        guard name != RunnerTaskGroup.ungroupedName,
+              !taskGroups.contains(where: { $0.id != draft.groupID && $0.name.localizedCaseInsensitiveCompare(name) == .orderedSame }) else {
+            throw RunnerError.invalidGroup("分组名称已被使用，请换一个名称。")
+        }
+
+        var updated = library
+        let group = RunnerTaskGroup(id: draft.groupID ?? UUID(), name: name)
+        if draft.groupID == nil {
+            updated.taskGroups.append(group)
+        } else if let index = updated.taskGroups.firstIndex(where: { $0.id == group.id }) {
+            updated.taskGroups[index] = group
+        } else {
+            throw RunnerError.invalidGroup("该分组已删除。")
+        }
+        for index in updated.tasks.indices {
+            if draft.taskIDs.contains(updated.tasks[index].id) {
+                updated.tasks[index].groupID = group.id
+            } else if updated.tasks[index].groupID == group.id {
+                updated.tasks[index].groupID = nil
+            }
+        }
+        try saveGrouping(updated)
+    }
+
+    func deleteGroup(_ id: UUID) {
+        var updated = library
+        updated.taskGroups.removeAll { $0.id == id }
+        for index in updated.tasks.indices where updated.tasks[index].groupID == id {
+            updated.tasks[index].groupID = nil
+        }
+        do { try saveGrouping(updated) } catch { present(error) }
+    }
+
+    func moveTask(_ id: UUID, to groupID: UUID?) {
+        guard let index = tasks.firstIndex(where: { $0.id == id }), tasks[index].groupID != groupID else { return }
+        guard groupID == nil || taskGroups.contains(where: { $0.id == groupID }) else {
+            present(RunnerError.invalidGroup("目标分组已删除。"))
+            return
+        }
+        var updated = library
+        updated.tasks[index].groupID = groupID
+        do { try saveGrouping(updated) } catch { present(error) }
+    }
+
+    private func taskWithValidGroup(_ task: RunnerTask) -> RunnerTask {
+        guard let id = task.groupID, !taskGroups.contains(where: { $0.id == id }) else { return task }
+        var ungrouped = task
+        ungrouped.groupID = nil
+        return ungrouped
     }
 
     func start(_ id: UUID) {
@@ -141,18 +229,8 @@ final class RunnerStore: ObservableObject {
             }
             try process.run()
             // Each stream has one reader. Wait for both to reach EOF before publishing the exit status.
-            managed.outputTask = Task.detached(priority: .utility) { [weak self] in
-                let handle = outputPipe.fileHandleForReading
-                while let data = try? handle.read(upToCount: 4096), !data.isEmpty {
-                    await self?.appendOutput(id, String(decoding: data, as: UTF8.self), isError: false)
-                }
-            }
-            managed.errorTask = Task.detached(priority: .utility) { [weak self] in
-                let handle = errorPipe.fileHandleForReading
-                while let data = try? handle.read(upToCount: 4096), !data.isEmpty {
-                    await self?.appendOutput(id, String(decoding: data, as: UTF8.self), isError: true)
-                }
-            }
+            managed.outputTask = readOutput(from: outputPipe, id: id, isError: false)
+            managed.errorTask = readOutput(from: errorPipe, id: id, isError: true)
             snapshots[id]?.state = .running
             snapshots[id]?.pid = process.processIdentifier
             snapshots[id]?.startedAt = Date()
@@ -331,9 +409,41 @@ final class RunnerStore: ObservableObject {
         return URL(fileURLWithPath: path, isDirectory: true)
     }
 
+    private func readOutput(from pipe: Pipe, id: UUID, isError: Bool) -> Task<Void, Never> {
+        Task.detached(priority: .utility) { [weak self] in
+            let handle = pipe.fileHandleForReading
+            var pending = Data()
+            while true {
+                // An idle pipe must not block other tasks' stdout or stderr readers.
+                let chunk: Data = await withCheckedContinuation { continuation in
+                    DispatchQueue.global(qos: .utility).async {
+                        continuation.resume(returning: handle.availableData)
+                    }
+                }
+                pending.append(chunk)
+                let end: Data.Index
+                if let newline = pending.lastIndex(where: { $0 == 10 || $0 == 13 }) {
+                    end = pending.index(after: newline)
+                } else if chunk.isEmpty || pending.count >= 16 * 1024 {
+                    end = pending.endIndex
+                } else {
+                    continue
+                }
+                let output = String(decoding: pending[..<end], as: UTF8.self)
+                pending.removeSubrange(..<end)
+                await self?.appendOutput(id, output, isError: isError)
+                if chunk.isEmpty { break }
+            }
+        }
+    }
+
     private func appendOutput(_ id: UUID, _ output: String, isError: Bool) {
-        for line in output.split(whereSeparator: \Character.isNewline) where !line.isEmpty {
-            appendLog(id, String(line), isError: isError)
+        for line in output.split(whereSeparator: \Character.isNewline) {
+            let message = String(line)
+            if snapshots[id]?.detectedWebURL == nil, let url = RunnerWebAddress.detectedURL(in: message) {
+                snapshots[id]?.detectedWebURL = url
+            }
+            appendLog(id, message, isError: isError)
         }
     }
 
@@ -356,6 +466,7 @@ final class RunnerStore: ObservableObject {
         snapshots[id]?.cpuPercent = 0
         snapshots[id]?.memoryBytes = 0
         snapshots[id]?.lastExitCode = code
+        snapshots[id]?.detectedWebURL = nil
         let failed = code != 0 && !managed.stopRequested
         snapshots[id]?.state = failed ? .failed : .stopped
         appendLog(id, failed ? "任务异常结束（代码 \(code)）。" : "任务已停止。", isError: failed)
@@ -404,8 +515,18 @@ final class RunnerStore: ObservableObject {
         }
     }
 
+    private var library: RunnerLibrary {
+        RunnerLibrary(tasks: tasks, taskGroups: taskGroups, servers: servers, managedServices: managedLocalServices)
+    }
+
+    private func saveGrouping(_ updated: RunnerLibrary) throws {
+        try persistence.save(updated)
+        taskGroups = updated.taskGroups
+        tasks = updated.tasks
+    }
+
     private func save() {
-        do { try persistence.save(RunnerLibrary(tasks: tasks, servers: servers, managedServices: managedLocalServices)) }
+        do { try persistence.save(library) }
         catch { present(error) }
     }
 

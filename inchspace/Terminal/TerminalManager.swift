@@ -10,6 +10,11 @@ final class TerminalManager: ObservableObject {
     let preferences: TerminalPreferences
     let aiSettings: TerminalAISettings
     let aiCopilot: TerminalAICopilotController
+    private enum LaunchConfiguration {
+        case local(directory: String, shell: String, python: PythonEnvironment?)
+        case ssh(Server, SSHCredential?, jumpHost: Server?)
+    }
+    private var launchConfigurations: [UUID: LaunchConfiguration] = [:]
     private var sessionObservers: [UUID: AnyCancellable] = [:]
 
     init(preferences: TerminalPreferences? = nil, aiSettings: TerminalAISettings? = nil) {
@@ -68,11 +73,26 @@ final class TerminalManager: ObservableObject {
                 jumpHost: jumpHost
             )
         }
+        launchConfigurations[session.id] = .ssh(server, credential, jumpHost: jumpHost)
         sessions.append(session)
         observe(session)
         configureAI(for: session)
         selectedSessionID = session.id
         return session
+    }
+
+    func sshCommand(for session: TerminalSession) -> String? {
+        guard case let .ssh(server, credential, jump)? = launchConfigurations[session.id] else { return nil }
+        return ServerManager.sshCommand(server: server, credential: credential, jumpHost: jump)
+    }
+
+    @discardableResult func duplicate(_ session: TerminalSession) -> TerminalSession? {
+        switch launchConfigurations[session.id] {
+        case let .ssh(server, credential, jump): return openRemoteSession(server: server, credential: credential, jumpHost: jump)
+        case let .local(directory, shell, python):
+            return makeLocalSession(directory: session.workingDirectory ?? directory, selects: true, pythonEnvironment: python, requestedShell: shell)
+        case nil: return nil
+        }
     }
 
     func select(_ id: UUID) {
@@ -87,6 +107,7 @@ final class TerminalManager: ObservableObject {
         sessions.remove(at: index)
         aiCopilot.removeConversation(for: session.id)
         sessionObservers[session.id] = nil
+        launchConfigurations[session.id] = nil
         if selectedSessionID == session.id {
             selectedSessionID = sessions.indices.contains(index)
                 ? sessions[index].id
@@ -138,9 +159,9 @@ final class TerminalManager: ObservableObject {
 
     private func makeLocalSession(
         directory: String?, selects: Bool,
-        pythonEnvironment: PythonEnvironment? = nil, scriptCommand: String? = nil
+        pythonEnvironment: PythonEnvironment? = nil, scriptCommand: String? = nil, requestedShell: String? = nil
     ) -> TerminalSession {
-        let shell = preferences.resolvedShell
+        let shell = requestedShell ?? preferences.resolvedShell
         let shellName = URL(fileURLWithPath: shell).lastPathComponent
         let resolvedDirectory = directory ?? preferences.workingDirectory
         let sessionPreferences = preferences
@@ -191,6 +212,7 @@ final class TerminalManager: ObservableObject {
                 resource: nil
             )
         }
+        launchConfigurations[session.id] = .local(directory: resolvedDirectory, shell: shell, python: pythonEnvironment)
         sessions.append(session)
         observe(session)
         configureAI(for: session)

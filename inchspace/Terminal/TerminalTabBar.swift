@@ -2,111 +2,94 @@ import SwiftUI
 
 struct TerminalTabBar: View {
     @ObservedObject var manager: TerminalManager
-    @ObservedObject private var preferences: TerminalPreferences
-    @Environment(\.colorScheme) private var colorScheme
+    let sessions: [TerminalSession]
+    let move: (UUID, UUID) -> Void
     let requestClose: (TerminalSession) -> Void
 
-    init(manager: TerminalManager, requestClose: @escaping (TerminalSession) -> Void) {
-        self.manager = manager
-        self.preferences = manager.preferences
-        self.requestClose = requestClose
-    }
-
     var body: some View {
-        let appearance = TerminalAppearance(
-            theme: manager.preferences.theme, resolvedDark: colorScheme == .dark, preferences: manager.preferences
-        )
-        ScrollViewReader { reader in
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 5) {
-                    ForEach(manager.sessions) { session in
-                        TerminalTab(
-                            session: session,
-                            appearance: appearance,
-                            selected: manager.selectedSessionID == session.id,
-                            select: { manager.select(session.id) },
-                            close: { requestClose(session) }
-                        )
-                        .id(session.id)
+        HStack(spacing: 4) {
+            ScrollViewReader { reader in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(sessions) { session in
+                            TerminalTab(session: session, selected: manager.selectedSessionID == session.id,
+                                        select: { manager.select(session.id) }, close: { requestClose(session) })
+                                .id(session.id)
+                                .draggable(session.id.uuidString)
+                                .dropDestination(for: String.self) { values, _ in
+                                    guard let value = values.first, let source = UUID(uuidString: value),
+                                          sessions.contains(where: { $0.id == source }) else { return false }
+                                    move(source, session.id)
+                                    return true
+                                }
+                        }
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
+                .onChange(of: manager.selectedSessionID, initial: true) { _, id in
+                    if let id { reader.scrollTo(id) }
+                }
             }
-            .onChange(of: manager.selectedSessionID, initial: true) { _, id in
-                if let id { reader.scrollTo(id) }
+            Menu("所有会话", systemImage: "chevron.down") {
+                ForEach(sessions) { session in
+                    Button(session.title, systemImage: session.id == manager.selectedSessionID ? "checkmark" : session.kind.symbol) {
+                        manager.select(session.id)
+                    }
+                }
             }
+            .labelStyle(.iconOnly).menuStyle(.borderlessButton).fixedSize()
+            .help("选择终端会话")
         }
-        .background(Color(nsColor: appearance.background))
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(Color(nsColor: appearance.foreground).opacity(0.12)).frame(height: 1)
-        }
+        .frame(height: 28)
+        .padding(.horizontal, 8)
+        Divider()
     }
 }
 
 private struct TerminalTab: View {
     @ObservedObject var session: TerminalSession
-    let appearance: TerminalAppearance
     let selected: Bool
     let select: () -> Void
     let close: () -> Void
-    @State private var isHovering = false
+    @State private var hovering = false
+    @FocusState private var closeFocused: Bool
 
     var body: some View {
-        HStack(spacing: 0) {
+        HStack(spacing: 4) {
             Button(action: select) {
-                HStack(spacing: 7) {
-                    Image(systemName: session.kind.symbol)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Color(nsColor: selected ? appearance.cursor : appearance.foreground))
-                    if session.kind.isRemote {
-                        Circle().fill(statusColor).frame(width: 6, height: 6)
-                            .accessibilityLabel(session.connectionState.title)
-                    }
-                    Text(session.title)
-                        .font(.subheadline.weight(selected ? .semibold : .regular))
-                        .lineLimit(1)
-                }
-                .padding(.leading, 12).padding(.trailing, 7)
-                .frame(height: 30)
-                .contentShape(Capsule())
+                Label(session.title, systemImage: session.kind.symbol)
+                    .font(.callout.weight(selected ? .semibold : .regular)).lineLimit(1)
             }
             .buttonStyle(.plain)
             .accessibilityAddTraits(selected ? .isSelected : [])
-            Button(action: close) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 9, weight: .semibold))
-                    .frame(width: 22, height: 22)
-                    .background(Color(nsColor: appearance.foreground).opacity(isHovering ? 0.10 : 0), in: Circle())
+            if session.kind.isRemote {
+                AppStatusBadge(session.connectionState.title, severity: session.connectionState.severity)
             }
-            .buttonStyle(.plain)
-            .opacity(isHovering || selected ? 0.85 : 0.45)
-            .padding(.trailing, 4)
-            .help("关闭 \(session.title)")
-            .accessibilityLabel("关闭 \(session.title)")
+            Button(action: close) { Image(systemName: "xmark").font(.caption) }
+                .buttonStyle(.borderless)
+                .focused($closeFocused)
+                .opacity(hovering || closeFocused ? 1 : 0)
+                .help("关闭 \(session.title)").accessibilityLabel("关闭 \(session.title)")
         }
-        .foregroundStyle(Color(nsColor: appearance.foreground).opacity(selected ? 1 : 0.75))
-        .background(Color(nsColor: appearance.foreground).opacity(selected ? 0.12 : (isHovering ? 0.07 : 0)), in: Capsule())
-        .overlay {
-            Capsule().strokeBorder(Color(nsColor: appearance.foreground).opacity(selected ? 0.2 : 0))
-                .allowsHitTesting(false)
-        }
-        .onHover { isHovering = $0 }
+        .padding(.horizontal, 8)
+        .frame(height: 24)
+        .background(.primary.opacity(selected ? 0.08 : hovering ? 0.04 : 0), in: .rect(cornerRadius: 6))
+        .onHover { hovering = $0 }
         .contextMenu {
             if session.kind.isRemote {
                 Button("重新连接", systemImage: "arrow.clockwise") { session.activePane.reconnect() }
-                Divider()
             }
-            Button("关闭终端", systemImage: "xmark", action: close)
+            Button("关闭会话", systemImage: "xmark", action: close)
         }
     }
+}
 
-    private var statusColor: Color {
-        switch session.connectionState {
-        case .connected: .green
-        case .connecting, .starting: .orange
-        case .disconnected: .secondary
-        case .error: Color(nsColor: .systemRed)
+extension TerminalConnectionState {
+    var severity: AppSeverity {
+        switch self {
+        case .starting, .connecting: .inProgress
+        case .connected: .success
+        case .disconnected: .neutral
+        case .error: .error
         }
     }
 }

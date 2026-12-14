@@ -3,6 +3,24 @@
     <channel>
         <title>inchspace</title>
         <item>
+            <title>0.0.21</title>
+            <pubDate>Mon, 14 Dec 2026 21:55:44 +0800</pubDate>
+            <link>https://github.com/usust/inchspace</link>
+            <sparkle:version>21</sparkle:version>
+            <sparkle:shortVersionString>0.0.21</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>26.5</sparkle:minimumSystemVersion>
+            <description sparkle:format="markdown"><![CDATA[# inchspace 0.0.21
+
+- 新增独立的「AI 对话」入口。可使用本机 Ollama 或已配置的云端模型连续提问，切换到其他工具时回答会继续生成。对话和草稿保存在本机，支持搜索、置顶和导出 Markdown。
+- 输入框新增「只读助手」和「智能助手」。支持工具调用的模型可申请使用 18 个模块的 47 项工具，包括 27 项查询和 20 项操作。可按模块或单项开关工具，也可以从菜单插入提问示例。
+- 在对话中查看文件同步状态，从直连服务器向 Mac 拉取一次，暂停或恢复自动计划，或取消指定传输。可预览待归档文件数量、发起增量整理，或清理 ZIP 并另存副本。
+- 可检查 Hosts、PATH、Shell 变量和本机端口，查看任务资源占用、服务器缓存状态和 Python 环境，打开内置终端，或控制运行中心已有任务。
+- 新对话默认使用普通对话。每次读取或执行都需单独确认，工具摘要发给对话模型前可预览并拒绝。同步覆盖和增量归档需额外确认，归档可能将文件信息发送给单独配置的默认模型。
+- 改进运行中心的重启行为。停止任务会取消待执行的重启，延迟重启前会重新核对任务配置。
+]]></description>
+            <enclosure url="https://github.com/usust/inchspace/releases/download/v0.0.21/inchspace-0.0.21.dmg" length="20226955" type="application/octet-stream" sparkle:edSignature="lq6bVsFCLSuH4X8s/Qe1s2knGIvQH76TUbxx0Dlpw+6F1v2THbwt/fcymmJ5uhcXuQFvsraqY9AJbUfExbx8Ag=="/>
+        </item>
+        <item>
             <title>0.0.20</title>
             <pubDate>Sat, 12 Dec 2026 23:15:29 +0800</pubDate>
             <link>https://github.com/usust/inchspace</link>

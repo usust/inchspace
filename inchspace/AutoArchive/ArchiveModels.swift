@@ -15,7 +15,7 @@ nonisolated enum ArchiveFolderRole: String, Codable, CaseIterable, Identifiable,
     }
 }
 
-nonisolated struct ArchiveFolder: Codable, Identifiable, Sendable {
+nonisolated struct ArchiveFolder: Codable, Equatable, Identifiable, Sendable {
     var id = UUID()
     var role: ArchiveFolderRole
     var url: URL
@@ -23,7 +23,7 @@ nonisolated struct ArchiveFolder: Codable, Identifiable, Sendable {
     var directoryPermission: ArchiveDirectoryPermission?
 }
 
-nonisolated struct ArchiveConfiguration: Codable, Sendable {
+nonisolated struct ArchiveConfiguration: Codable, Equatable, Sendable {
     var folders: [ArchiveFolder] = []
     var stableSeconds: TimeInterval = 2
     var sampleLimit = 100

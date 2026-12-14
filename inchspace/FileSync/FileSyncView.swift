@@ -129,7 +129,9 @@ struct FileSyncView: WorkspacePage {
             } else if let trust = store.pendingTrust {
                 VStack(spacing: 0) {
                     if let error = store.errorMessage { AppBanner(error, severity: .error) }
-                    AppTrustSheet(request: trust, confirmTitle: "信任并同步", cancel: store.dismissTrust, confirm: store.acceptTrust)
+                    AppTrustSheet(request: trust, confirmTitle: "信任并同步", cancel: store.dismissTrust) {
+                        store.acceptTrust(trust)
+                    }
                 }
             }
         }

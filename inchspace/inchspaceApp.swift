@@ -19,7 +19,7 @@ struct inchspaceApp: App {
 
     var body: some Scene {
         Window("寸空间", id: "main") {
-            ContentView(repository: repository, terminalManager: terminalManager)
+            ContentView(repository: repository, terminalManager: terminalManager, aiChat: appDelegate.aiChat)
                 // The unified toolbar contributes 52 pt to the outer window height.
                 .frame(minWidth: 960, minHeight: 568)
                 .environmentObject(visibilityController)

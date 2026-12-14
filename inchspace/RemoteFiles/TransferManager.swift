@@ -41,7 +41,7 @@ final class TransferManager: ObservableObject {
 
     func retry(_ id: UUID) {
         guard operations[id] != nil || transfers.first(where: { $0.id == id })?.state == .failed else { return }
-        update(id) { $0.state = .waiting; $0.error = nil; $0.transferredBytes = 0; $0.bytesPerSecond = 0 }
+        update(id) { $0.attemptID = UUID(); $0.state = .waiting; $0.error = nil; $0.transferredBytes = 0; $0.bytesPerSecond = 0 }
         schedule()
     }
 

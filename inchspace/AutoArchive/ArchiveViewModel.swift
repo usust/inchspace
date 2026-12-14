@@ -170,7 +170,9 @@ final class ArchiveViewModel: ObservableObject {
         static let layout = "archive.browser.layout"
     }
 
-    @Published private(set) var state = ArchiveState() { didSet { rebuildEntries() } }
+    @Published private(set) var state = ArchiveState() {
+        didSet { workspaceRevision = UUID(); rebuildEntries() }
+    }
     @Published private(set) var isReady = false
     @Published private(set) var loadError: String?
     @Published var onboardingStep: ArchiveOnboardingStep = .welcome
@@ -178,7 +180,7 @@ final class ArchiveViewModel: ObservableObject {
     /// Live detail for the status card while a run is in progress.
     @Published private(set) var progress: ArchiveRunProgress?
     @Published private(set) var runStartedAt: Date?
-    @Published private(set) var isWatching = false
+    @Published private(set) var isWatching = false { didSet { workspaceRevision = UUID() } }
     @Published private(set) var lastSummary: ArchiveRunSummary?
     @Published private(set) var lastRunAt: Date?
     /// Files seen by recent runs, the ones still in flight first, then newest result first.
@@ -214,19 +216,47 @@ final class ArchiveViewModel: ObservableObject {
     private var listingTask: Task<Void, Never>?
 
     private let defaults: UserDefaults
+    private let planner: ArchiveStagePlanner?
     private var service: ArchiveService?
     private var settings: TerminalAISettings?
     private var settingsObserver: AnyCancellable?
-    private var runTask: Task<Void, Never>?
+    private var runTask: Task<Void, Never>? { didSet { workspaceRevision = UUID() } }
+    private var changingWorkspace = false
+    private(set) var workspaceScope: ArchiveWorkspaceScope?
+    private(set) var workspaceRevision = UUID()
     private var rerunRequested = false
     private lazy var watcher = ArchiveFolderWatcher { [weak self] in self?.folderChanged() }
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, planner: ArchiveStagePlanner? = nil) {
         self.defaults = defaults
+        self.planner = planner
         browserLayout = defaults.string(forKey: Keys.layout).flatMap(ArchiveBrowserLayout.init(rawValue:)) ?? .list
     }
 
     var workspace: ArchiveFolder? { state.configuration.folders.first { $0.role == .workspace } }
+    var workspaceStats: ArchiveFolderStats { workspace.flatMap { folderStats[$0.url.path] } ?? ArchiveFolderStats() }
+    var hasArchiveConsent: Bool { defaults.bool(forKey: Keys.consent) }
+    var canCancelRun: Bool { runTask?.isCancelled == false }
+    var canInspectWorkspace: Bool {
+        if case .working = activity { return false }
+        return isReady && !changingWorkspace && !isRunning && !editingFiles && !batch.running && pendingAction == nil
+    }
+    /// Display the actual destination without touching Keychain. The planner reads the key only on launch.
+    var archiveProvider: TerminalAIProviderProfile? {
+        guard let settings, var profile = settings.providerProfiles.first(where: { $0.id == settings.activeProviderID }),
+              profile.configuration == settings.configuration, let configuration = try? settings.configuration.validated() else { return nil }
+        profile.configuration = configuration
+        return profile
+    }
+
+    // Keep the native onboarding page and the chat confirmation explicit about the same data and service.
+    static let dataNotice = "自动归档可能把目录结构、相对路径、文件名、元数据（如作者、访达注释和下载来源）、内容关键词和整理偏好发送给默认模型。"
+    static let changesNotice = "归档会在工作区内移动或重命名文件和文件夹，也可能合并目录、新建目录或移除空目录。"
+    var archiveModelDisclosure: String? {
+        guard let provider = archiveProvider, let url = try? ArchiveAIClient.endpoint(for: provider.configuration) else { return nil }
+        return "归档服务 · \(url.absoluteString)\n归档模型 · \(provider.name) · \(provider.configuration.model)"
+    }
+
     var isOnboarded: Bool { defaults.bool(forKey: Keys.onboarded) || defaults.bool(forKey: Keys.consent) }
     var isRunning: Bool { runTask != nil }
 
@@ -260,15 +290,18 @@ final class ArchiveViewModel: ObservableObject {
 
     // MARK: Lifecycle
 
-    func bootstrap() async {
+    func bootstrap(service suppliedService: ArchiveService? = nil) async {
         guard !isReady else { return }
         loadError = nil
         do {
-            let service = try await Task.detached(priority: .utility) { try ArchiveService() }.value
+            let service: ArchiveService
+            if let suppliedService { service = suppliedService }
+            else { service = try await Task.detached(priority: .utility) { try ArchiveService() }.value }
             self.service = service
             try await service.recoverAIDirectories()
             if !(await service.snapshot()).operations.isEmpty { try await service.recover() }
             state = await service.snapshot()
+            if hasArchiveConsent, workspace != nil { workspaceScope = try? await service.workspaceScope() }
             isReady = true
             if screen == .dashboard, defaults.object(forKey: Keys.watching) as? Bool ?? true {
                 startWatching()
@@ -296,9 +329,14 @@ final class ArchiveViewModel: ObservableObject {
     }
 
     private func adopt(_ selected: URL) async {
-        guard !batch.running, !editingFiles, let service else { return }
+        guard !batch.running, !editingFiles, !changingWorkspace, let service else { return }
+        changingWorkspace = true
+        defer { changingWorkspace = false }
         stopWatching()
-        runTask?.cancel()
+        if let runTask {
+            runTask.cancel()
+            await runTask.value
+        }
         do {
             let started = selected.startAccessingSecurityScopedResource()
             defer { if started { selected.stopAccessingSecurityScopedResource() } }
@@ -314,6 +352,7 @@ final class ArchiveViewModel: ObservableObject {
             forwardStack = []
             navigate(to: "")
             state = await service.snapshot()
+            workspaceScope = try? await service.workspaceScope()
             activity = .idle
             lastSummary = nil
             if onboardingStep == .folder { onboardingStep = .privacy }
@@ -338,7 +377,7 @@ final class ArchiveViewModel: ObservableObject {
             throw ArchiveNeedsReview("请先在模型设置中配置可用的模型。")
         }
         let tuning = ArchiveAITuning.tuning(for: configuration)
-        let planner = ArchiveStagePlanner.ai(configuration: configuration, apiKey: key, tuning: tuning) { [weak self] received in
+        let planner = self.planner ?? ArchiveStagePlanner.ai(configuration: configuration, apiKey: key, tuning: tuning) { [weak self] received in
             // Chunks arrive far faster than the eye can follow; publish roughly 20 characters at a time.
             guard let current = self?.progress?.receivedCharacters, received < current || received - current >= 20 else { return }
             self?.progress?.receivedCharacters = received
@@ -359,6 +398,28 @@ final class ArchiveViewModel: ObservableObject {
         guard !batch.running, !editingFiles else { return }
         guard runTask == nil, let service else { rerunRequested = runTask != nil; return }
         guard let autopilot = try? configuredAutopilot(service) else { objectWillChange.send(); return }
+        beginRun(autopilot)
+    }
+
+    func previewWorkspace(_ scope: ArchiveWorkspaceScope) async throws -> ArchiveWorkspacePreview {
+        guard canInspectWorkspace, workspaceScope == scope, let service else { throw ArchiveError("归档工作区不可用。") }
+        return try await service.previewWorkspace(scope)
+    }
+
+    func isCurrentWorkspace(_ scope: ArchiveWorkspaceScope) async -> Bool {
+        guard let service, workspaceScope == scope else { return false }
+        return (try? await service.workspaceScope(matching: scope)) == scope
+    }
+
+    /// Launch only the approved pass. Do not enable watching, clear settled files or queue a second pass.
+    func organizeOnce(_ scope: ArchiveWorkspaceScope) throws {
+        guard canInspectWorkspace, hasArchiveConsent, workspaceScope == scope, let service else {
+            throw ArchiveError("归档工作区不可用。")
+        }
+        beginRun(try configuredAutopilot(service), scope: scope)
+    }
+
+    private func beginRun(_ autopilot: ArchiveAutopilot, scope: ArchiveWorkspaceScope? = nil) {
         progress = ArchiveRunProgress()
         runStartedAt = Date()
         activity = .working(title(for: ArchiveRunProgress()))
@@ -367,15 +428,18 @@ final class ArchiveViewModel: ObservableObject {
             var failure: String?
             var summary: ArchiveRunSummary?
             do {
-                summary = try await autopilot.run { progress in
-                    guard let self else { return }
-                    self.progress = progress
-                    self.activity = .working(self.title(for: progress))
+                summary = try await ArchiveWorkspaceScope.$current.withValue(scope) {
+                    try Task.checkCancellation()
+                    return try await autopilot.run { progress in
+                        guard let self else { return }
+                        self.progress = progress
+                        self.activity = .working(self.title(for: progress))
+                    }
                 }
             } catch is CancellationError {
             } catch let error as URLError where error.code == .cancelled {
             } catch { failure = error.localizedDescription }
-            await self?.finishRun(summary: summary, failure: failure)
+            await self?.finishRun(summary: summary, failure: failure, singlePass: scope != nil)
         }
     }
 
@@ -659,11 +723,11 @@ final class ArchiveViewModel: ObservableObject {
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
-    private func finishRun(summary: ArchiveRunSummary?, failure: String?) async {
-        runTask = nil
+    private func finishRun(summary: ArchiveRunSummary?, failure: String?, singlePass: Bool) async {
         progress = nil
         runStartedAt = nil
         if let service { state = await service.snapshot() }
+        runTask = nil
         if let failure {
             activity = .failed(failure)
             rerunRequested = false
@@ -673,8 +737,9 @@ final class ArchiveViewModel: ObservableObject {
         if let summary {
             lastRunAt = Date()
             lastSummary = summary.isEmpty ? lastSummary : summary
-            if summary.hasMore { organize(); return }
+            if summary.hasMore && !singlePass && !Task.isCancelled { organize(); return }
         }
+        if Task.isCancelled { rerunRequested = false }
         if rerunRequested, isWatching {
             rerunRequested = false
             organize()

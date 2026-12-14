@@ -100,6 +100,8 @@ struct FileTransfer: Identifiable, Sendable {
     var bytesPerSecond: Double
     var state: TransferState
     var error: String?
+    // Retrying preserves the queue row, while a cancellation approval belongs to one attempt.
+    var attemptID = UUID()
 
     var progress: Double { totalBytes > 0 ? min(1, Double(transferredBytes) / Double(totalBytes)) : 0 }
     var eta: TimeInterval? { bytesPerSecond > 1024 ? Double(max(0, totalBytes - transferredBytes)) / bytesPerSecond : nil }

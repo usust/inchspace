@@ -28,7 +28,22 @@ final class WorkspaceNavigationTests: XCTestCase {
         XCTAssertNil(rows.current)
         XCTAssertFalse(rows.shortcuts.contains(.workspace))
         XCTAssertFalse(rows.favorites.contains(.workspace))
-        XCTAssertEqual(SidebarDestination.workspaceItems, [.overview, .workspace])
+        XCTAssertEqual(SidebarDestination.workspaceItems, [.overview, .workspace, .aiChat])
+    }
+
+    func testAIChatIsPermanentSearchableAndParticipatesInNavigation() {
+        let pins = PinnedTools(rawValue: "aiChat,terminal")
+        XCTAssertEqual(pins.destinations, [.terminal])
+        XCTAssertNil(WorkspaceSidebarItems(selection: .aiChat, pins: pins).current)
+        XCTAssertEqual(SidebarDestination.aiChat.systemImage, "sparkles")
+        for term in ["AI", "问答", "聊天", "Chat", "Ollama"] {
+            XCTAssertEqual(OverviewToolLibrary.matches(term).first, .aiChat, term)
+        }
+        var history = WorkspaceHistory()
+        history.visit(from: .workspace, to: .aiChat)
+        history.visit(from: .aiChat, to: .codexChats)
+        XCTAssertEqual(history.move(.back), .aiChat)
+        XCTAssertEqual(history.move(.forward), .codexChats)
     }
 
     func testConfirmingLaunchpadAfterInlineEditingPreservesHistoryInBothDirections() {
@@ -54,7 +69,7 @@ final class WorkspaceNavigationTests: XCTestCase {
 
     func testSidebarContainsEveryDestinationOnce() {
         let items = SidebarDestination.workspaceItems + ToolSection.allCases.flatMap(\.destinations)
-        XCTAssertEqual(items.count, 19)
+        XCTAssertEqual(items.count, 20)
         XCTAssertEqual(Set(items), Set(SidebarDestination.allCases))
     }
 

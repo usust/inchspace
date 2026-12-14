@@ -21,6 +21,13 @@ final class RunnerStore: ObservableObject {
     private let persistence: RunnerPersistence
     private let localServiceManager = LocalRunnerServiceManager()
     private var processes: [UUID: ManagedRunnerProcess] = [:]
+    // The same request remains cancellable while the old process exits and during the restart delay.
+    private struct PendingRestart {
+        let token = UUID()
+        let task: RunnerTask
+        let directory: RunnerApprovedDirectory?
+    }
+    private var pendingRestarts: [UUID: PendingRestart] = [:]
     private var metricsTask: Task<Void, Never>?
     private var hasBootstrapped = false
 
@@ -98,6 +105,7 @@ final class RunnerStore: ObservableObject {
             present(RunnerError.processFailed("请先停止任务，再将它删除。"))
             return
         }
+        pendingRestarts[id] = nil
         tasks.removeAll { $0.id == id }
         snapshots[id] = nil
         save()
@@ -180,12 +188,40 @@ final class RunnerStore: ObservableObject {
 
     func start(_ id: UUID) {
         guard processes[id] == nil, let task = tasks.first(where: { $0.id == id }) else { return }
+        pendingRestarts[id] = nil
+        do { try launch(task) } catch { present(error) }
+    }
+
+    func startApproved(_ id: UUID) throws {
+        try startApproved(id, matching: nil)
+    }
+
+    private func startApproved(_ id: UUID, matching expected: RunnerApprovedDirectory?) throws {
+        guard !isStopping(id) else { throw RunnerError.processFailed("任务正在停止或等待重启。") }
+        guard processes[id] == nil else { throw RunnerError.processFailed("任务已在运行。") }
+        let task = try uniqueTask(id)
+        try launch(task) { url in
+            let current = try RunnerApprovedDirectory(savedPath: task.workingDirectoryPath, resolvedURL: url)
+            if let expected, current != expected { throw RunnerError.accessExpired }
+        }
+    }
+
+    private func uniqueTask(_ id: UUID) throws -> RunnerTask {
+        let matches = tasks.filter { $0.id == id }
+        guard matches.count == 1, let task = matches.first else { throw RunnerError.invalidTask }
+        return task
+    }
+
+    private func validateLaunch(_ task: RunnerTask) throws {
         guard !task.name.trimmingCharacters(in: .whitespaces).isEmpty,
               !task.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            present(RunnerError.invalidTask)
-            return
+            throw RunnerError.invalidTask
         }
+    }
 
+    private func launch(_ task: RunnerTask, verifyDirectory: (URL) throws -> Void = { _ in }) throws {
+        try validateLaunch(task)
+        let id = task.id
         snapshots[id, default: RunnerTaskSnapshot(id: id)].state = .starting
         appendLog(id, "正在启动“\(task.name)”…", isError: false)
 
@@ -227,6 +263,7 @@ final class RunnerStore: ObservableObject {
                     await self?.processDidExit(id, code: process.terminationStatus)
                 }
             }
+            try verifyDirectory(directoryURL)
             try process.run()
             // Each stream has one reader. Wait for both to reach EOF before publishing the exit status.
             managed.outputTask = readOutput(from: outputPipe, id: id, isError: false)
@@ -241,31 +278,55 @@ final class RunnerStore: ObservableObject {
             processes[id] = nil
             snapshots[id]?.state = .failed
             appendLog(id, error.localizedDescription, isError: true)
-            present(error)
+            throw (error as? RunnerError) ?? RunnerError.processFailed(error.localizedDescription)
         }
+    }
+
+    func isStopping(_ id: UUID) -> Bool {
+        processes[id]?.stopRequested == true || pendingRestarts[id] != nil
     }
 
     func stop(_ id: UUID) {
+        pendingRestarts[id] = nil
+        requestTermination(id, logStop: true)
+    }
+
+    private func requestTermination(_ id: UUID, logStop: Bool = false) {
         guard let managed = processes[id], managed.process.isRunning else { return }
+        let wasPaused = !managed.stopRequested && snapshots[id]?.state == .paused
         managed.stopRequested = true
-        appendLog(id, "正在停止任务…", isError: false)
+        if logStop { appendLog(id, "正在停止任务…", isError: false) }
         managed.process.terminate()
+        // A suspended process may need to run its TERM handler before it can exit.
+        if wasPaused && managed.process.isRunning { _ = managed.process.resume() }
     }
 
     func restart(_ id: UUID) {
-        guard let managed = processes[id] else {
+        guard processes[id] != nil else {
             start(id)
             return
         }
-        managed.restartWhenFinished = true
-        if managed.process.isRunning {
-            managed.stopRequested = true
-            managed.process.terminate()
+        pendingRestarts[id] = tasks.first { $0.id == id }.map { PendingRestart(task: $0, directory: nil) }
+        requestTermination(id)
+    }
+
+    func restartApproved(_ id: UUID) throws {
+        guard let managed = processes[id], managed.process.isRunning, !managed.stopRequested else {
+            throw RunnerError.processFailed("当前没有可重启的运行任务。")
         }
+        let task = try uniqueTask(id)
+        try validateLaunch(task)
+        // Refuse a moved project before interrupting the user's running process.
+        let url = try resolvedDirectory(for: task)
+        let granted = url.startAccessingSecurityScopedResource()
+        defer { if granted { url.stopAccessingSecurityScopedResource() } }
+        let directory = try RunnerApprovedDirectory(savedPath: task.workingDirectoryPath, resolvedURL: url)
+        pendingRestarts[id] = PendingRestart(task: task, directory: directory)
+        requestTermination(id)
     }
 
     func togglePause(_ id: UUID) {
-        guard let managed = processes[id] else { return }
+        guard !isStopping(id), let managed = processes[id], managed.process.isRunning else { return }
         if snapshots[id]?.state == .paused {
             if managed.process.resume() {
                 snapshots[id]?.state = .running
@@ -470,10 +531,16 @@ final class RunnerStore: ObservableObject {
         let failed = code != 0 && !managed.stopRequested
         snapshots[id]?.state = failed ? .failed : .stopped
         appendLog(id, failed ? "任务异常结束（代码 \(code)）。" : "任务已停止。", isError: failed)
-        if managed.restartWhenFinished {
+        if let target = pendingRestarts[id] {
             Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(250))
-                self?.start(id)
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                guard let self, pendingRestarts[id]?.token == target.token else { return }
+                pendingRestarts[id] = nil
+                // Never run a replacement command under an earlier restart confirmation.
+                guard tasks.first(where: { $0.id == id }) == target.task, processes[id] == nil else { return }
+                if let directory = target.directory {
+                    do { try startApproved(id, matching: directory) } catch { present(error) }
+                } else { start(id) }
             }
         }
     }
@@ -554,7 +621,6 @@ private final class ManagedRunnerProcess: @unchecked Sendable {
     var outputTask: Task<Void, Never>?
     var errorTask: Task<Void, Never>?
     var stopRequested = false
-    var restartWhenFinished = false
 
     init(process: Process, outputPipe: Pipe, errorPipe: Pipe, securityScopedURL: URL?) {
         self.process = process

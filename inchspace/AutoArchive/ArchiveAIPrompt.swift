@@ -101,14 +101,19 @@ nonisolated struct ArchiveAITuning: Equatable, Sendable {
 struct ArchiveAIClient {
     var tuning: ArchiveAITuning?
 
-    func request(system: String, user: String, configuration: TerminalAIConfiguration, apiKey: String,
-                 maxTokens: Int = 6_000) throws -> URLRequest {
-        let configuration = try configuration.validated()
-        let tuning = tuning ?? ArchiveAITuning.tuning(for: configuration)
+    static func endpoint(for configuration: TerminalAIConfiguration) throws -> URL {
         let url = try configuration.endpoint("chat/completions")
         guard url.scheme == "https" || ["localhost", "127.0.0.1", "::1"].contains(url.host ?? "") else {
             throw ArchiveError("归档 AI 仅允许 HTTPS 服务或本机 HTTP 模型。")
         }
+        return url
+    }
+
+    func request(system: String, user: String, configuration: TerminalAIConfiguration, apiKey: String,
+                 maxTokens: Int = 6_000) throws -> URLRequest {
+        let configuration = try configuration.validated()
+        let tuning = tuning ?? ArchiveAITuning.tuning(for: configuration)
+        let url = try Self.endpoint(for: configuration)
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = tuning.idleTimeout

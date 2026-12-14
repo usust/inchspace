@@ -28,14 +28,14 @@ enum ToolSection: String, CaseIterable, Identifiable {
 }
 
 enum SidebarDestination: String, CaseIterable, Identifiable, Codable, Transferable, Sendable {
-    case overview, workspace
+    case overview, workspace, aiChat
     case terminal, runner, pythonEnvironments, environmentVariables, codexChats
     case servers, remoteFiles, fileSync, autoArchive, archiveCleaner
     case developer, portManager, hotspot, appLanguage, appRepair, sleepConfiguration
     case screenTranslation
 
     var id: Self { self }
-    static let workspaceItems: [Self] = [.overview, .workspace]
+    static let workspaceItems: [Self] = [.overview, .workspace, .aiChat]
 
     static var transferRepresentation: some TransferRepresentation {
         CodableRepresentation(contentType: UTType(exportedAs: "vip.lylab.inchspace.tool", conformingTo: .json))
@@ -50,6 +50,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Codable, Transferab
         switch self {
         case .overview: "总览"
         case .workspace: "启动台"
+        case .aiChat: "AI 对话"
         case .terminal: "终端"
         case .runner: "运行中心"
         case .pythonEnvironments: "Python 环境"
@@ -74,6 +75,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Codable, Transferab
         switch self {
         case .overview: "rectangle.3.group"
         case .workspace: "square.grid.3x3"
+        case .aiChat: "sparkles"
         case .terminal: "apple.terminal"
         case .runner: "play.square.stack"
         case .pythonEnvironments: "shippingbox"
@@ -98,6 +100,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Codable, Transferab
         switch self {
         case .overview: "查看收藏、工具与资源"
         case .workspace: "快速打开收藏的应用、目录与网站"
+        case .aiChat: "使用本地或云端模型连续问答，管理聊天记录"
         case .terminal: "本地 Shell 与 SSH 会话"
         case .runner: "管理命令任务与后台服务"
         case .pythonEnvironments: "创建环境与管理依赖包"
@@ -127,6 +130,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Codable, Transferab
         case .fileSync: "rsync 同步任务"
         case .pythonEnvironments: "venv pip python3"
         case .terminal: "terminal zsh 命令行 控制台 AI"
+        case .aiChat: "AI 聊天 对话 问答 会话 chat chatbot Ollama OpenAI ChatGPT DeepSeek 大模型"
         case .codexChats: "会话 历史记录 归档 chat thread session"
         case .portManager: "TCP UDP port"
         case .hotspot: "互联网共享 网络共享 无线 WiFi 访客 上网 Internet Sharing hotspot"

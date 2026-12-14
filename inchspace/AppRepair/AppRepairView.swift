@@ -8,6 +8,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct AppRepairView: WorkspacePage {
+    var onInspection: ((Int, Int, Int) -> Void)?
     @StateObject private var model = AppRepairViewModel()
     @State private var isDropTargeted = false
     @State private var showsRepairConfirmation = false
@@ -50,6 +51,11 @@ struct AppRepairView: WorkspacePage {
                 .appPrimaryToolbarAction()
                 .disabled(busy).help(busy ? "正在处理当前应用" : "选择本机应用以检测")
                 .accessibilityLabel(model.report == nil ? "选择要检测的应用" : "更换检测应用")
+        }
+        .onChange(of: model.working) { _, working in
+            guard !working, !model.urls.isEmpty else { return }
+            let issues = model.reports.values.filter { !$0.removalPassedValidation }.count
+            onInspection?(model.reports.count, issues, model.failures.count)
         }
         .onChange(of: model.phase) { previous, phase in
             if previous == .inspecting, let url = selectedURLs.first, selectedURLs.count == 1 { model.showReport(for: url) }

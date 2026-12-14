@@ -91,8 +91,13 @@ private struct ArchiveOnboardingView: View {
 
     private var privacy: some View {
         VStack(alignment: .leading, spacing: AppTokens.pageMargin) {
-            CardHeader(title: "由 AI 来整理",
-                       subtitle: "AI 只会收到文件名、所在文件夹和少量关键词，不会收到文件正文。本机模型（如 Ollama 中的 Qwen）数据不出这台 Mac。")
+            CardHeader(title: "由 AI 来整理", subtitle: ArchiveViewModel.dataNotice)
+            if let disclosure = model.archiveModelDisclosure {
+                Text(verbatim: disclosure).font(.callout).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text(ArchiveViewModel.changesNotice + "完成设置会开启持续监听，可在自动归档中暂停。")
+                .font(.callout).foregroundStyle(.secondary)
             if let folder = model.workspace {
                 Label(folder.url.lastPathComponent, systemImage: "folder")
                     .font(.callout).foregroundStyle(.secondary).lineLimit(1)

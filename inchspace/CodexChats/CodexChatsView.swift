@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 
 struct CodexChatsView: WorkspacePage {
+    var onCounts: ((Int, Int) -> Void)?
     private enum Scope: String, CaseIterable {
         case all = "全部", current = "未归档", archived = "已归档"
     }
@@ -164,6 +165,7 @@ struct CodexChatsView: WorkspacePage {
         do {
             let source = try CodexChatService.installed()
             chats = try await source.list()
+            onCounts?(chats.count, chats.filter(\.isArchived).count)
             service = source
             errorMessage = nil
         } catch is CancellationError {
@@ -180,6 +182,7 @@ struct CodexChatsView: WorkspacePage {
             catch { throw SystemToolError(message: "\(titles[id] ?? "对话")（\(id.uuidString.lowercased())）· \(error.localizedDescription)") }
         }, completion: { removed in
             chats.removeAll { removed.contains($0.id) }
+            onCounts?(chats.count, chats.filter(\.isArchived).count)
             selection.subtract(removed)
             lastDeletedCount = removed.count
             tableFocused = true

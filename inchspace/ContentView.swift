@@ -16,11 +16,13 @@ struct ContentView: View {
     @StateObject private var xenStore = XenStore()
     @StateObject private var serverManager = ServerManager()
     @ObservedObject var terminalManager: TerminalManager
+    let aiChat: AIChatStore
     @StateObject private var remoteFileModel = RemoteFileViewModel()
     @StateObject private var fileSyncStore = FileSyncStore()
     @StateObject private var pythonEnvironmentStore = PythonEnvironmentStore()
     @StateObject private var archiveModel = ArchiveViewModel.shared
     @State private var environmentService = EnvironmentVariableService()
+    @State private var pageCounts = AIChatPageCounts()
     @AppStorage("navigation.destination") private var destination: SidebarDestination = .overview
     @AppStorage("settings.category") private var settingsTab: SettingsTab = .general
     @Environment(\.scenePhase) private var scenePhase
@@ -37,7 +39,21 @@ struct ContentView: View {
             .onReceive(NotificationCenter.default.publisher(for: .inchspaceSelectTerminal)) { notification in
                 if let directory = notification.object as? URL { terminalManager.openLocalSession(directory: directory.path) }
             }
-            .onAppear { configureTerminalIntegration() }
+            .onAppear {
+                configureTerminalIntegration()
+                aiChat.toolExecutor = AIChatToolExecutor(
+                    runner: runnerStore, servers: serverManager, terminal: terminalManager, python: pythonEnvironmentStore,
+                    sync: AIChatSyncTools(store: fileSyncStore, servers: serverManager),
+                    archive: AIChatArchiveTools(model: archiveModel),
+                    developer: AIChatDeveloperTools(environment: environmentService),
+                    remote: AIChatRemoteTools(model: remoteFileModel), system: AIChatSystemTools(xen: xenStore),
+                    workspace: AIChatWorkspaceTools(library: repository.configurationSnapshot, counts: pageCounts),
+                    showSyncEditor: { [fileSyncStore] id in
+                        guard !fileSyncStore.showsEditor, fileSyncStore.pendingTrust == nil else { return false }
+                        NotificationCenter.default.post(name: .inchspaceCreateFileSync, object: id)
+                        return true
+                    })
+            }
             .onDisappear { remoteFileModel.disconnect() }
             .task { fileSyncStore.start(manager: serverManager) }
             .onReceive(NotificationCenter.default.publisher(for: .inchspaceCreateFileSync)) { notification in
@@ -61,8 +77,12 @@ struct ContentView: View {
             WorkspaceOverview(runner: runnerStore, servers: serverManager, sync: fileSyncStore)
         case .workspace:
             WorkbenchView(repository: repository)
+        case .aiChat:
+            AIChatView(store: aiChat, settings: terminalManager.aiSettings)
         case .appRepair:
-            AppRepairView()
+            AppRepairView(onInspection: { checked, warnings, failed in
+                pageCounts.inspections = (checked, warnings, failed)
+            })
         case .appLanguage:
             AppLanguageView()
         case .autoArchive:
@@ -82,7 +102,7 @@ struct ContentView: View {
         case .environmentVariables:
             EnvironmentVariableView(service: environmentService, terminalManager: terminalManager)
         case .codexChats:
-            CodexChatsView()
+            CodexChatsView(onCounts: { total, archived in pageCounts.codex = (total, archived) })
         case .terminal:
             TerminalView(manager: terminalManager, serverManager: serverManager)
         case .sleepConfiguration:
@@ -122,7 +142,7 @@ extension Notification.Name {
 #if DEBUG
 struct ContentView_Previews: PreviewProvider {
     static var previews: some View {
-        ContentView(repository: LaunchpadRepository(), terminalManager: TerminalManager())
+        ContentView(repository: LaunchpadRepository(), terminalManager: TerminalManager(), aiChat: AIChatStore())
             .environmentObject(AppVisibilityController.shared)
     }
 }

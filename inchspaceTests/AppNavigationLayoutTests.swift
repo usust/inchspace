@@ -55,7 +55,7 @@ final class AppNavigationLayoutTests: XCTestCase {
             XCTAssertEqual(toolbarSearchFields(in: window).count, 1, destination.title)
             XCTAssertEqual(ids.contains("overview-options"), destination == .overview, destination.title)
             XCTAssertEqual(ids.contains("workspace-pin"), destination.section != nil, destination.title)
-            XCTAssertEqual(ids.contains("workspace-library"), destination == .workspace, destination.title)
+            XCTAssertEqual(ids.contains("workspace-library"), [.workspace, .aiChat].contains(destination), destination.title)
             XCTAssertEqual(ids.filter { $0.hasPrefix("test-action-") }, [actionID], destination.title)
         }
     }

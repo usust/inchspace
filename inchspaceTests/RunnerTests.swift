@@ -420,10 +420,15 @@ final class RunnerTests: XCTestCase {
 
     func testManualStopPreservesExitCodeWithoutReportingFailure() async throws {
         try await withStoppableTask { store, task in
+            XCTAssertFalse(store.isStopping(task.id))
             store.stop(task.id)
+            XCTAssertTrue(store.isStopping(task.id))
+            store.togglePause(task.id)
+            XCTAssertEqual(store.snapshots[task.id]?.state, .running)
             try await self.waitForRunner { store.snapshots[task.id]?.lastExitCode != nil }
 
             let snapshot = try XCTUnwrap(store.snapshots[task.id])
+            XCTAssertFalse(store.isStopping(task.id))
             XCTAssertEqual(snapshot.state, .stopped)
             XCTAssertEqual(snapshot.lastExitCode, 143)
             XCTAssertNil(snapshot.pid)
@@ -431,6 +436,70 @@ final class RunnerTests: XCTestCase {
             XCTAssertEqual(snapshot.logs.last?.message, "任务已停止。")
             XCTAssertEqual(snapshot.logs.last?.isError, false)
             XCTAssertFalse(snapshot.logs.contains { $0.message.contains("任务异常结束") })
+        }
+    }
+
+    func testStopOfPausedTaskAllowsTerminationHandlerWithoutUserResume() async throws {
+        try await withStoppableTask { store, task in
+            store.togglePause(task.id)
+            XCTAssertEqual(store.snapshots[task.id]?.state, .paused)
+            store.stop(task.id)
+            XCTAssertTrue(store.isStopping(task.id))
+            store.togglePause(task.id)
+            XCTAssertEqual(store.snapshots[task.id]?.state, .paused)
+            try await self.waitForRunner { store.snapshots[task.id]?.lastExitCode != nil }
+            XCTAssertEqual(store.snapshots[task.id]?.lastExitCode, 143)
+            XCTAssertEqual(store.snapshots[task.id]?.state, .stopped)
+            XCTAssertFalse(store.isStopping(task.id))
+        }
+    }
+
+    func testStopCancelsApprovedRestartBeforeOldProcessExits() async throws {
+        try await withStoppableTask { store, task in
+            let startedAt = try XCTUnwrap(store.snapshots[task.id]?.startedAt)
+            try store.restartApproved(task.id)
+            XCTAssertTrue(store.isStopping(task.id))
+            store.togglePause(task.id)
+            XCTAssertEqual(store.snapshots[task.id]?.state, .running)
+            store.stop(task.id)
+            XCTAssertTrue(store.isStopping(task.id))
+            try await self.waitForRunner { store.snapshots[task.id]?.lastExitCode != nil }
+            XCTAssertFalse(store.isStopping(task.id))
+            try await Task.sleep(for: .milliseconds(400))
+            XCTAssertEqual(store.snapshots[task.id]?.startedAt, startedAt)
+            XCTAssertEqual(store.snapshots[task.id]?.state, .stopped)
+        }
+    }
+
+    func testStopCancelsManualRestartAfterExitDuringDelay() async throws {
+        try await withStoppableTask { store, task in
+            let startedAt = try XCTUnwrap(store.snapshots[task.id]?.startedAt)
+            store.restart(task.id)
+            try await self.waitForRunner { store.snapshots[task.id]?.lastExitCode != nil }
+            XCTAssertNil(store.snapshots[task.id]?.pid)
+            XCTAssertTrue(store.isStopping(task.id))
+            XCTAssertThrowsError(try store.startApproved(task.id)) { XCTAssertTrue($0 is RunnerError) }
+            store.stop(task.id)
+            XCTAssertFalse(store.isStopping(task.id))
+            try await Task.sleep(for: .milliseconds(400))
+            XCTAssertEqual(store.snapshots[task.id]?.startedAt, startedAt)
+            XCTAssertEqual(store.snapshots[task.id]?.state, .stopped)
+        }
+    }
+
+    func testManualStartDuringRestartDelayOnlyLaunchesOnce() async throws {
+        try await withStoppableTask { store, task in
+            var updated = task
+            updated.command = "printf 'manual-start\\n'"
+            store.update(updated)
+            try store.restartApproved(task.id)
+            try await self.waitForRunner { store.snapshots[task.id]?.lastExitCode != nil }
+            XCTAssertTrue(store.isStopping(task.id))
+            store.start(task.id)
+            XCTAssertFalse(store.isStopping(task.id))
+            try await self.waitForRunner { store.snapshots[task.id]?.lastExitCode == 0 }
+            try await Task.sleep(for: .milliseconds(400))
+            XCTAssertEqual(store.snapshots[task.id]?.logs.filter { $0.message == "manual-start" }.count, 1)
         }
     }
 
@@ -449,6 +518,105 @@ final class RunnerTests: XCTestCase {
             XCTAssertEqual(failures.count, 1)
             XCTAssertEqual(failures.first?.message, "任务异常结束（代码 7）。")
             XCTAssertEqual(failures.first?.isError, true)
+        }
+    }
+
+    func testRestartNeverExecutesAChangedCommandUnderThePreviousConfirmation() async throws {
+        try await withStoppableTask { store, task in
+            store.restart(task.id)
+            var changed = task
+            changed.command = "exit 7"
+            store.update(changed)
+            try await self.waitForRunner { store.snapshots[task.id]?.lastExitCode != nil }
+            try await Task.sleep(for: .milliseconds(500))
+            XCTAssertEqual(store.snapshots[task.id]?.state, .stopped)
+            XCTAssertEqual(store.snapshots[task.id]?.lastExitCode, 143)
+            XCTAssertFalse(store.isStopping(task.id))
+        }
+    }
+
+    func testApprovedStartRequiresTheBookmarkedDirectoryToMatchTheDisplayedPath() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("runner-\(UUID())", isDirectory: true)
+        let project = root.appendingPathComponent("selected directory", isDirectory: true)
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = RunnerStore(persistence: RunnerPersistence(fileURL: root.appendingPathComponent("tasks.json")))
+        var task = RunnerTask(name: "Approved", command: "printf 'approved-start\\n'", workingDirectoryPath: root.path,
+                              workingDirectoryBookmark: try SecurityScopedBookmarkService.makeWritableBookmark(for: project),
+                              launchMode: .temporary, environment: [.init(key: "ZDOTDIR", value: root.path)])
+        store.add(task)
+        XCTAssertThrowsError(try store.startApproved(task.id)) { XCTAssertTrue($0 is RunnerError) }
+        XCTAssertNil(store.snapshots[task.id]?.pid)
+        XCTAssertNil(store.snapshots[task.id]?.startedAt)
+        XCTAssertThrowsError(try store.startApproved(UUID())) { XCTAssertTrue($0 is RunnerError) }
+
+        // Ordinary starts retain the original bookmark-following behavior.
+        store.start(task.id)
+        try await waitForRunner { store.snapshots[task.id]?.lastExitCode != nil }
+        XCTAssertEqual(store.snapshots[task.id]?.lastExitCode, 0)
+        task.workingDirectoryPath = project.path + "/"
+        store.update(task)
+        try store.startApproved(task.id)
+        try await waitForRunner { store.snapshots[task.id]?.lastExitCode != nil }
+        XCTAssertEqual(store.snapshots[task.id]?.logs.filter { $0.message == "approved-start" }.count, 2)
+    }
+
+    func testApprovedStartRefusesInvalidBookmarksAndSymlinkedPaths() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("runner-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = RunnerStore(persistence: RunnerPersistence(fileURL: root.appendingPathComponent("tasks.json")))
+        var task = RunnerTask(name: "Invalid", command: "exit 1", workingDirectoryPath: root.path,
+                              workingDirectoryBookmark: Data([1]), launchMode: .temporary, environment: [])
+        store.add(task)
+        XCTAssertThrowsError(try store.startApproved(task.id)) { XCTAssertTrue($0 is RunnerError) }
+        let link = root.appendingPathComponent("link", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: root)
+        task.workingDirectoryBookmark = nil
+        task.workingDirectoryPath = link.path
+        store.update(task)
+        XCTAssertThrowsError(try store.startApproved(task.id)) { XCTAssertTrue($0 is RunnerError) }
+        XCTAssertNil(store.snapshots[task.id]?.startedAt)
+    }
+
+    func testApprovedRestartChecksDirectoryBeforeStoppingTheExistingProcess() async throws {
+        try await withStoppableTask { store, task in
+            let root = URL(fileURLWithPath: task.workingDirectoryPath, isDirectory: true)
+            let other = root.appendingPathComponent("different", isDirectory: true)
+            try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
+            var changed = task
+            changed.workingDirectoryBookmark = try SecurityScopedBookmarkService.makeWritableBookmark(for: other)
+            store.update(changed)
+            let pid = try XCTUnwrap(store.snapshots[task.id]?.pid)
+            XCTAssertThrowsError(try store.restartApproved(task.id)) { XCTAssertTrue($0 is RunnerError) }
+            XCTAssertEqual(store.snapshots[task.id]?.pid, pid)
+            XCTAssertEqual(store.snapshots[task.id]?.state, .running)
+
+            changed.workingDirectoryPath = other.path
+            changed.command = "printf 'approved-restart\\n'"
+            store.update(changed)
+            try store.restartApproved(task.id)
+            try await self.waitForRunner { store.snapshots[task.id]?.lastExitCode == 0 }
+            XCTAssertTrue(store.snapshots[task.id]?.logs.contains { $0.message == "approved-restart" } == true)
+        }
+    }
+
+    func testApprovedRestartRefusesReplacementAtTheSamePathDuringShutdown() async throws {
+        try await withStoppableTask { store, task in
+            let root = URL(fileURLWithPath: task.workingDirectoryPath, isDirectory: true)
+            let project = root.appendingPathComponent("project", isDirectory: true)
+            try FileManager.default.createDirectory(at: project, withIntermediateDirectories: false)
+            var update = task
+            update.workingDirectoryPath = project.path
+            update.command = "printf 'unexpected-restart\\n'"
+            store.update(update)
+            try store.restartApproved(task.id)
+            try FileManager.default.moveItem(at: project, to: root.appendingPathComponent("previous"))
+            try FileManager.default.createDirectory(at: project, withIntermediateDirectories: false)
+            try await self.waitForRunner { store.presentedError != nil }
+            XCTAssertEqual(store.snapshots[task.id]?.state, .failed)
+            XCTAssertNil(store.snapshots[task.id]?.pid)
+            XCTAssertFalse(store.snapshots[task.id]?.logs.contains { $0.message == "unexpected-restart" } == true)
         }
     }
 

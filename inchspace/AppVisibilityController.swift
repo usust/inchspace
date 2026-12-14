@@ -696,6 +696,7 @@ enum AppInstancePolicy {
 
 final class InchspaceApplicationDelegate: NSObject, NSApplicationDelegate {
     private var isDuplicateInstance = false
+    let aiChat = AIChatStore()
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         NSWindow.allowsAutomaticWindowTabbing = false
@@ -748,5 +749,25 @@ final class InchspaceApplicationDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard aiChat.selected != nil else { return .terminateNow }
+        Task {
+            await aiChat.prepareForTermination()
+            if let error = aiChat.writes.error {
+                let alert = NSAlert()
+                alert.messageText = "本地对话记录无法保存"
+                alert.informativeText = error + "\n退出会丢失尚未写入的更改。"
+                alert.addButton(withTitle: "取消退出")
+                alert.addButton(withTitle: "仍然退出")
+                guard alert.runModal() == .alertSecondButtonReturn else {
+                    sender.reply(toApplicationShouldTerminate: false)
+                    return
+                }
+            }
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 }

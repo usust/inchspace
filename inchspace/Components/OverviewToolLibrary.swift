@@ -17,7 +17,7 @@ struct OverviewToolLibrary: View {
     private let columns = [GridItem(.adaptive(minimum: 190), spacing: AppTokens.rowGap)]
 
     static func matches(_ query: String) -> [SidebarDestination] {
-        let tools = [SidebarDestination.workspace] + ToolSection.allCases.flatMap(\.destinations)
+        let tools = SidebarDestination.workspaceItems.filter { $0 != .overview } + ToolSection.allCases.flatMap(\.destinations)
         guard !query.isEmpty else { return tools }
         // Return opens the first result. Favor names over matches in descriptions and aliases.
         return tools.filter { $0.matches(query) }.sorted {
@@ -53,7 +53,7 @@ struct OverviewToolLibrary: View {
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: AppTokens.compactMargin) {
-                        tool(.workspace)
+                        ForEach(SidebarDestination.workspaceItems.filter { $0 != .overview }) { tool($0) }
                         ForEach(ToolSection.allCases) { section in
                             AppSection(section.title) {
                                 LazyVGrid(columns: columns, spacing: AppTokens.inlineGap) {
@@ -77,7 +77,7 @@ struct OverviewToolLibrary: View {
                 OverviewToolIcon(item, size: query.isEmpty ? 34 : 44)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(item.title).font(.headline)
-                    if !query.isEmpty || item == .workspace {
+                    if !query.isEmpty || item.section == nil {
                         Text(item.summary).font(.callout).foregroundStyle(.secondary)
                     }
                 }
@@ -85,13 +85,13 @@ struct OverviewToolLibrary: View {
                     Spacer()
                     Label("回车打开", systemImage: "return").font(.callout).foregroundStyle(Color.accentColor)
                         .padding(.trailing, 12)
-                } else if item == .workspace {
+                } else if item.section == nil {
                     Spacer()
                     Image(systemName: "chevron.right").foregroundStyle(.secondary)
                 }
             }
             .padding(.leading, AppTokens.rowGap)
-            .padding(.trailing, item == .workspace ? AppTokens.cardPadding : 38)
+            .padding(.trailing, item.section == nil ? AppTokens.cardPadding : 38)
             .frame(maxWidth: .infinity, minHeight: query.isEmpty ? 56 : 72, alignment: .leading)
             .appSurface()
             .overlay {

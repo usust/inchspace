@@ -80,7 +80,7 @@ struct AppToolbar: ToolbarContent {
                         .foregroundStyle(.tertiary).accessibilityHidden(true)
                     if browsing {
                         Text("全部工具").fontWeight(.semibold)
-                    } else if destination == .workspace {
+                    } else if destination.section == nil {
                         Text(destination.title).fontWeight(.semibold)
                     } else {
                         categoryMenu

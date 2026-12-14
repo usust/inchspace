@@ -27,6 +27,8 @@ struct FileSyncTask: Identifiable, Codable {
     var log = "尚未同步"
     // Absent in older configurations: preserve scheduled behavior when decoding.
     var realtime: FileSyncRealtimeConfiguration?
+    // Only automatic schedules resumed through a confirmation card carry this restriction.
+    var approvedTarget: FileSyncTransferTarget?
 
     var mode: FileSyncMode {
         get { realtime == nil ? .scheduled : .realtime }
@@ -41,6 +43,7 @@ struct FileSyncTask: Identifiable, Codable {
         draft.name += " 副本"
         draft.localPath = ""
         draft.localBookmark = nil
+        draft.approvedTarget = nil
         draft.lastAttempt = nil
         draft.lastSuccess = nil
         draft.log = "尚未同步"

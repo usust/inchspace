@@ -357,6 +357,7 @@ actor ArchiveService {
     }
 
     func commit(_ next: ArchiveState) throws {
+        try ArchiveWorkspaceScope.current?.checkConfiguration(next.configuration)
         try persistence.save(next)
         state = next
     }
@@ -369,6 +370,7 @@ actor ArchiveService {
     }
 
     func withAccess<T>(_ config: ArchiveConfiguration, body: (ArchiveConfiguration) throws -> T) throws -> T {
+        try ArchiveWorkspaceScope.current?.checkConfiguration(config)
         var accessed: [URL] = []
         defer { for url in accessed { url.stopAccessingSecurityScopedResource() } }
         var resolved = config
@@ -381,6 +383,7 @@ actor ArchiveService {
             if url.startAccessingSecurityScopedResource() { accessed.append(url) }
             resolved.folders[index].url = url
         }
+        try ArchiveWorkspaceScope.current?.checkDirectory()
         return try body(resolved)
     }
 }

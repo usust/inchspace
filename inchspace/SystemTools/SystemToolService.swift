@@ -31,30 +31,48 @@ nonisolated struct SleepConfiguration: Sendable {
         "sudo pmset -b sleep \(batterySleep) displaysleep \(batteryDisplay)\nsudo pmset -c sleep \(powerSleep) displaysleep \(powerDisplay)\npmset -g custom"
     }
 
-    static func parse(_ output: String) -> SleepConfiguration {
-        var result = SleepConfiguration()
+    /// pmset may omit a power source or an individual field. Only the settings editor needs defaults.
+    nonisolated struct Times: Sendable {
+        var sleep: Int?
+        var display: Int?
+    }
+
+    static func readings(_ output: String) -> (battery: Times, power: Times) {
+        var result = (battery: Times(), power: Times())
         var source = ""
         for line in output.components(separatedBy: .newlines) {
             if line.contains("Battery Power:") { source = "battery" }
             else if line.contains("AC Power:") { source = "power" }
+            else if line.trimmingCharacters(in: .whitespaces).hasSuffix(":") { source = "" }
             let fields = line.split(whereSeparator: { $0.isWhitespace })
             guard fields.count >= 2, let value = Int(fields[1]) else { continue }
             if fields[0] == "sleep" {
-                if source == "battery" { result.batterySleep = value }
-                if source == "power" { result.powerSleep = value }
+                if source == "battery" { result.battery.sleep = value }
+                if source == "power" { result.power.sleep = value }
             } else if fields[0] == "displaysleep" {
-                if source == "battery" { result.batteryDisplay = value }
-                if source == "power" { result.powerDisplay = value }
+                if source == "battery" { result.battery.display = value }
+                if source == "power" { result.power.display = value }
             }
         }
         return result
     }
 
-    static func load() throws -> SleepConfiguration {
+    static func parse(_ output: String) -> SleepConfiguration {
+        let times = readings(output)
+        let defaults = SleepConfiguration()
+        return SleepConfiguration(batterySleep: times.battery.sleep ?? defaults.batterySleep,
+                                  batteryDisplay: times.battery.display ?? defaults.batteryDisplay,
+                                  powerSleep: times.power.sleep ?? defaults.powerSleep,
+                                  powerDisplay: times.power.display ?? defaults.powerDisplay)
+    }
+
+    static func loadOutput() throws -> String {
         let (status, output) = try SystemToolCommand.run("/usr/bin/pmset", ["-g", "custom"])
         guard status == 0 else { throw SystemToolError(message: output) }
-        return parse(output)
+        return output
     }
+
+    static func load() throws -> SleepConfiguration { try parse(loadOutput()) }
 
     func apply() throws {
         guard [batterySleep, batteryDisplay, powerSleep, powerDisplay].allSatisfy({ (0...1440).contains($0) }) else {

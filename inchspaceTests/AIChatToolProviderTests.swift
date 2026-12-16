@@ -38,9 +38,71 @@ nonisolated final class AIChatToolProviderTests: XCTestCase {
         XCTAssertEqual(textBody["messages"] as? [[String: String]], [["role": "user", "content": "统计任务"]])
     }
 
+    func testNoArgumentVariantsAreNormalizedOnlyForAdvertisedParameterlessFunctions() throws {
+        func frame(_ name: String, _ field: String) -> String {
+            #"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_b","type":"function","function":{"name":"\#(name)"\#(field)}}]}}]}"#
+        }
+        for field in ["", #","arguments":null"#, #","arguments":"""#, #","arguments":" \n""#, #","arguments":{}"#] {
+            XCTAssertEqual(try decode([frame("runner_status", field), finish]), [taskCall])
+        }
+        for name in ["local_port_status", "sleep_settings", "unknown"] {
+            XCTAssertThrowsError(try decode([frame(name, ""), finish]))
+        }
+        for field in [#","arguments":{"path":"private"}"#, #","arguments":[]"#, #","arguments":"{""#, #","arguments":"\u00a0""#] {
+            XCTAssertThrowsError(try decode([frame("runner_status", field), finish]))
+        }
+        let compact = AIChatToolSchema(name: "runner_status", description: "统计任务", takesPort: false, compact: true)
+        var response = AIChatToolResponse()
+        _ = try response.receive(frame("runner_status", ""))
+        _ = try response.receive(finish)
+        XCTAssertEqual(try response.completedCalls(done: true, previousIDs: [], tools: [compact]), [taskCall])
+        XCTAssertThrowsError(try decode([frame("runner_status", "")]))
+    }
+
+    func testUnindexedFragmentsCanOnlyDescribeOneCall() throws {
+        let start = #"{"choices":[{"delta":{"tool_calls":[{"id":"call_b","function":{"name":"runner_status","arguments":"{"}}]},"finish_reason":""}]}"#
+        let end = #"{"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"}"}}]}}]}"#
+        XCTAssertEqual(try decode([start, end, finish]), [taskCall])
+        let placeholders = #"{"choices":[{"delta":{"tool_calls":[{"id":"","function":{"name":"","arguments":"}"}}]}}]}"#
+        XCTAssertEqual(try decode([start, placeholders, finish]), [taskCall])
+        XCTAssertThrowsError(try decode([start, end]))
+        let newID = #"{"choices":[{"delta":{"tool_calls":[{"id":"other_call","function":{"arguments":"}"}}]}}]}"#
+        XCTAssertThrowsError(try decode([start, newID, finish]))
+        let indexed = #"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c","type":"function","function":{"name":"sleep_settings","arguments":"{}"}}]}}]}"#
+        XCTAssertThrowsError(try decode([start, end, indexed, finish]))
+        XCTAssertThrowsError(try decode([indexed, start, end, finish]))
+    }
+
+    func testEmptyTypeIsOnlyAnArgumentContinuation() throws {
+        let start = #"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_b","type":"function","function":{"name":"runner_status","arguments":""}}]}}]}"#
+        let args = #"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"","type":"","function":{"name":"","arguments":"{}"}}]}}]}"#
+        XCTAssertEqual(try decode([start, args, finish]), [taskCall])
+        XCTAssertThrowsError(try decode([start, args]))
+        XCTAssertThrowsError(try decode([start.replacingOccurrences(of: #""type":"function""#, with: #""type":"""#), args, finish]))
+        for change in [(#""type":"""#, #""type":"custom""#), (#""id":"""#, #""id":"b""#),
+                       (#""name":"""#, #""name":"other""#), (#""index":0"#, #""index":1"#)] {
+            XCTAssertThrowsError(try decode([start, args.replacingOccurrences(of: change.0, with: change.1), finish]))
+        }
+    }
+
+    func testFinalToolMessageCanConfirmButNeverChangeTheStreamedCall() throws {
+        let call = #"{"index":0,"id":"call_b","type":"function","function":{"name":"runner_status","arguments":"{}"}}"#
+        let delta = #"{"choices":[{"delta":{"tool_calls":[\#(call)]}}]}"#
+        let summary = #"{"choices":[{"message":{"role":"assistant","tool_calls":[\#(call)]},"finish_reason":"tool_calls"}]}"#
+        XCTAssertEqual(try decode([delta, summary]), [taskCall])
+        XCTAssertThrowsError(try decode([summary]))
+        XCTAssertThrowsError(try decode([delta, summary, summary]))
+        for change in [("call_b", "other"), ("runner_status", "sleep_settings"), ("{}", #"{\"port\":80}"#),
+                       (#""index":0"#, #""index":1"#), ("assistant", "user"), (call, call + "," + call),
+                       (#""role":"assistant""#, #""role":"assistant","refusal":"拒绝""#)] {
+            XCTAssertThrowsError(try decode([delta, summary.replacingOccurrences(of: change.0, with: change.1)]))
+        }
+    }
+
     func testMalformedBatchesAreRejectedAtomically() {
         let first = #"{"index":0,"id":"a","type":"function","function":{"name":"runner_status","arguments":"{}"}}"#
         let duplicateID = first.replacingOccurrences(of: "\"index\":0", with: "\"index\":1")
+        let second = #"{"index":1,"id":"b","type":"function","function":{"name":"sleep_settings","arguments":"{}"}}"#
         func frame(_ calls: String) -> String { #"{"choices":[{"delta":{"tool_calls":[\#(calls)]}}]}"# }
         let incomplete = first.replacingOccurrences(of: "{}", with: "{")
         let valid = frame(first)
@@ -48,7 +110,8 @@ nonisolated final class AIChatToolProviderTests: XCTestCase {
             [frame(first + "," + duplicateID)], [frame(first + "," + first)], [frame(duplicateID)],
             [frame(first.replacingOccurrences(of: "\"index\":0", with: "\"index\":4"))],
             [frame(first.replacingOccurrences(of: "\"index\":0", with: "\"index\":false"))],
-            [frame(first.replacingOccurrences(of: "\"index\":0,", with: ""))],
+            [frame(first.replacingOccurrences(of: "\"index\":0,", with: "") + "," + second)],
+            [frame(first.replacingOccurrences(of: "\"id\":\"a\",", with: ""))],
             [frame(first.replacingOccurrences(of: "\"a\"", with: "\" \""))],
             [frame(first.replacingOccurrences(of: "\"function\"", with: "\"custom\""))],
             [frame(first.replacingOccurrences(of: "runner_status", with: ""))],
@@ -87,7 +150,7 @@ nonisolated final class AIChatToolProviderTests: XCTestCase {
     private func decode(_ chunks: [String], done: Bool = true, previous: Set<String> = []) throws -> [AIChatToolCall] {
         var response = AIChatToolResponse()
         for chunk in chunks { _ = try response.receive(chunk) }
-        return try response.completedCalls(done: done, previousIDs: previous)
+        return try response.completedCalls(done: done, previousIDs: previous, tools: tools)
     }
 }
 
@@ -184,7 +247,7 @@ extension AIChatToolProviderTests {
     }
 }
 
-private nonisolated final class ChatToolStreamProtocol: URLProtocol, @unchecked Sendable {
+nonisolated final class ChatToolStreamProtocol: URLProtocol, @unchecked Sendable {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
@@ -201,6 +264,22 @@ private nonisolated final class ChatToolStreamProtocol: URLProtocol, @unchecked 
         let finish = #"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#
         var frames = [call, finish, "[DONE]"]
         switch route {
+        // Krill sends empty identity/type placeholders with the arguments, then a complete message.
+        case "krill": frames = [
+            #"{"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}"#,
+            #"{"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"","tool_calls":[{"index":0,"id":"call_b","type":"function","function":{"name":"runner_status","arguments":""}}]},"finish_reason":null}]}"#,
+            #"{"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"","tool_calls":[{"index":0,"id":"","type":"","function":{"name":"","arguments":"{}"}}]},"finish_reason":null}]}"#,
+            #"{"object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"","tool_calls":[{"index":0,"id":"call_b","type":"function","function":{"name":"runner_status","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"total_tokens":75}}"#,
+            "[DONE]"
+        ]
+        case "sleepQuery": frames = [
+            #"{"choices":[{"delta":{"tool_calls":[{"id":"call_sleep","type":"function","function":{"name":"sleep_settings","arguments":""}}]}}]}"#,
+            finish, "[DONE]"
+        ]
+        case "taskQuery": frames = [
+            #"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_b","function":{"name":"runner_status","arguments":{}}}]},"finish_reason":""}]}"#,
+            finish, "[DONE]"
+        ]
         case "parallel": frames = [
             #"{"model":"resolved-model","choices":[{"index":0,"delta":{"role":"assistant","content":"先查询"}}]}"#,
             #"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_b","type":"function","function":{"name":"runner_status","arguments":"{"}},{"index":0,"id":"call_","type":"function","function":{"name":"local_","arguments":"{\"port\":"}}]}}]}"#,

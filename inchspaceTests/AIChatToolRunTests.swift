@@ -10,13 +10,15 @@ final class AIChatToolRunTests: XCTestCase {
     private let executor = RecordingExecutor()
     private let suite = "AIChatToolRun.\(UUID())"
 
-    private func launch(remote: Bool = false) async throws -> (AIChatStore, AIChatSession) {
+    private func launch(remote: Bool = false, provider: (any AIChatToolProvider)? = nil) async throws
+        -> (AIChatStore, AIChatSession) {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         let settings = TerminalAISettings(defaults: defaults, keyStore: NoToolKeys())
         try settings.apply(.init(service: remote ? .custom : .ollama,
                                  baseURL: remote ? "https://models.example/v1" : TerminalAIService.ollama.defaultBaseURL,
                                  model: "test-model"), apiKeyDraft: "")
-        let store = AIChatStore(database: AIChatPersistence(fileURL: directory.appending(path: "chat.sqlite"))) { [provider] _ in provider }
+        let source = provider ?? self.provider
+        let store = AIChatStore(database: AIChatPersistence(fileURL: directory.appending(path: "chat.sqlite"))) { _ in source }
         store.toolExecutor = executor
         store.approvalTimeout = .seconds(4)
         await store.start(settings: settings)
@@ -264,6 +266,89 @@ final class AIChatToolRunTests: XCTestCase {
             let rows = try await store.database.messages(in: chat.id)
             XCTAssertEqual(rows.last?.toolRecords?.last?.summary, expected)
             XCTAssertFalse(String(decoding: try JSONEncoder().encode(rows), as: UTF8.self).contains(output))
+        }
+    }
+
+    func testSleepQueryStreamRequiresApprovalBeforeReading() async throws {
+        try await checkQueryApproval("查看本机的睡眠设置", route: "sleepQuery", tool: .sleepSettings)
+    }
+
+    func testTaskQueryStreamRequiresApprovalBeforeReading() async throws {
+        try await checkQueryApproval("帮我查询运行中心有多少个任务", route: "taskQuery", tool: .tasks)
+    }
+
+    func testKrillFinalMessageRepeatsCallWithoutRepeatingReadOrSharingDeniedResult() async throws {
+        let requests = ToolRequestCounter()
+        let (store, chat) = try await launchQuery("krill", delegate: requests)
+        let task = try send(store, chat, "帮我查询运行中心有多少个任务")
+        let read = try await card(chat)
+        XCTAssertEqual(read.action.tool, .tasks)
+        XCTAssertNil(read.preview)
+        XCTAssertTrue(executor.actions.isEmpty)
+        store.respond(to: read, in: chat, allow: true)
+
+        let share = try await card(chat)
+        XCTAssertEqual(share.recordID, read.recordID)
+        XCTAssertEqual(share.preview, "仅限工具 1")
+        XCTAssertEqual(executor.actions.map(\.tool), [.tasks])
+        XCTAssertEqual(requests.count, 1)
+        store.respond(to: share, in: chat, allow: false)
+        await task.value
+
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(executor.actions.map(\.tool), [.tasks])
+        XCTAssertEqual(chat.messages.last?.state, .stopped)
+        await store.flush()
+        let messages = try await store.database.messages(in: chat.id)
+        let records = try XCTUnwrap(messages.last?.toolRecords)
+        XCTAssertEqual(records.map(\.id), [read.recordID])
+        XCTAssertEqual(records.first?.state, .completed)
+        XCTAssertEqual(records.first?.summary, share.preview)
+        XCTAssertEqual(records.first?.sharing, .withheld)
+    }
+
+    private func launchQuery(_ route: String, delegate: (any URLSessionTaskDelegate)? = nil) async throws
+        -> (AIChatStore, AIChatSession) {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ChatToolStreamProtocol.self]
+        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+        addTeardownBlock { session.invalidateAndCancel() }
+        let endpoint = TerminalAIConfiguration(service: .custom, baseURL: "https://tools.invalid/\(route)", model: "test-model")
+        let stream = OpenAICompatibleProvider(configuration: endpoint, apiKey: "", session: session, requiresStreamEnd: true)
+        let (store, chat) = try await launch(remote: true, provider: stream)
+        chat.mode = .assistant
+        return (store, chat)
+    }
+
+    private func checkQueryApproval(_ prompt: String, route: String, tool: AIChatTool) async throws {
+        let (store, chat) = try await launchQuery(route)
+        let task = try send(store, chat, prompt)
+        let read = try await card(chat)
+        XCTAssertEqual(read.action.tool, tool)
+        XCTAssertFalse(read.action.tool.isOperation)
+        XCTAssertNil(read.preview)
+        XCTAssertTrue(read.canApprove)
+        XCTAssertEqual(chat.messages.last?.toolRecords?.map(\.state), [.waiting])
+        XCTAssertTrue(executor.actions.isEmpty)
+        store.respond(to: read, in: chat, allow: false)
+        await task.value
+        XCTAssertEqual(chat.messages.last?.toolRecords?.map(\.state), [.denied])
+        XCTAssertNil(chat.messages.last?.error)
+        XCTAssertTrue(executor.actions.isEmpty)
+    }
+
+    func testInvalidFirstToolReplyFailsBeforeApproval() async throws {
+        let (store, chat) = try await launch()
+        chat.mode = .assistant
+        for invalidStream in [true, false] {
+            if invalidStream { provider.queue([], error: TerminalAIError.invalidResponse) }
+            else { provider.queue([.text(" \n")]) }
+            await (try send(store, chat)).value
+            XCTAssertEqual(chat.messages.last?.state, .failed)
+            XCTAssertEqual(chat.messages.last?.error, AIChatToolError.invalidReply.localizedDescription)
+            XCTAssertNil(chat.approval)
+            XCTAssertNil(chat.messages.last?.toolRecords)
+            XCTAssertTrue(executor.actions.isEmpty)
         }
     }
 
@@ -599,6 +684,15 @@ private struct NoToolKeys: TerminalAIKeyStore {
     func apiKey(account: String) throws -> String { "" }
     func saveAPIKey(_ key: String, account: String) throws { XCTFail() }
     func deleteAPIKey(account: String) throws { XCTFail() }
+}
+
+private nonisolated final class ToolRequestCounter: NSObject, URLSessionTaskDelegate {
+    private let created = Mutex(0)
+    var count: Int { created.withLock { $0 } }
+
+    func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
+        created.withLock { $0 += 1 }
+    }
 }
 
 private nonisolated final class ToolScript: AIChatToolProvider {

@@ -75,7 +75,7 @@ struct TerminalSettingsSection: View {
             Toggle(isOn: $preferences.cleanShellStartup) {
                 SettingsPreferenceLabel(
                     title: "干净启动新会话",
-                    description: "zsh/bash 不载入旧配置输出与历史文件；每个 Tab 使用独立 PTY",
+                    description: "跳过 zsh/bash 启动脚本和历史文件。需要加载 nvm 等工具时，请关闭此项并新建会话。",
                     systemImage: "sparkles"
                 )
             }

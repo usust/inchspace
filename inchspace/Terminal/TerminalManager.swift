@@ -183,8 +183,9 @@ final class TerminalManager: ObservableObject {
             environment["LANG"] = environment["LANG"] ?? "en_US.UTF-8"
             environment["HOME"] = environment["HOME"] ?? FileManager.default.homeDirectoryForCurrentUser.path
             environment["USER"] = environment["USER"] ?? NSUserName()
-            environment["PATH"] = environment["PATH"]
-                ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+            environment["PATH"] = Self.localShellPath(
+                environment["PATH"], cleanStartup: sessionPreferences.cleanShellStartup || pythonEnvironment != nil
+            )
             let prompt = Self.prompt(for: shellName, preferences: sessionPreferences)
             environment["PS1"] = prompt
             environment["PROMPT"] = prompt
@@ -218,6 +219,20 @@ final class TerminalManager: ObservableObject {
         configureAI(for: session)
         if selects { selectedSessionID = session.id }
         return session
+    }
+
+    static func localShellPath(_ inherited: String?, cleanStartup: Bool) -> String {
+        let defaults = [
+            "/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/local/sbin",
+            "/usr/bin", "/bin", "/usr/sbin", "/sbin"
+        ]
+        guard let inherited, !inherited.isEmpty else { return defaults.joined(separator: ":") }
+        guard cleanStartup else { return inherited }
+
+        // GUI launches can have a system-only PATH. Clean shells skip path_helper
+        // and brew shellenv, so append missing directories after user-managed paths.
+        let existing = Set(inherited.split(separator: ":").map(String.init))
+        return ([inherited] + defaults.filter { !existing.contains($0) }).joined(separator: ":")
     }
 
     private static func shellArguments(for shellName: String, cleanStartup: Bool) -> [String] {

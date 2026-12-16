@@ -49,8 +49,12 @@ extension AIChatStore {
                     case .calls(let batch): calls = batch
                     }
                 }
-            } catch TerminalAIError.invalidResponse where round > 0 {
-                throw AIChatToolError.incompleteReply
+                try validate(run)
+                if calls == nil && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    throw TerminalAIError.invalidResponse
+                }
+            } catch TerminalAIError.invalidResponse {
+                throw round == 0 ? AIChatToolError.invalidReply : AIChatToolError.incompleteReply
             } catch {
                 let detail = error.localizedDescription.lowercased()
                 let status = (error as? TerminalAIHTTPError)?.status
@@ -60,15 +64,8 @@ extension AIChatStore {
                 }
                 throw error
             }
-            try validate(run)
             presentPending(in: chat, request: request)
-            guard let calls else {
-                guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                    if round > 0 { throw AIChatToolError.incompleteReply }
-                    throw TerminalAIError.invalidResponse
-                }
-                return
-            }
+            guard let calls else { return }
             guard !schema.isEmpty, (1...4).contains(calls.count), ids.count + calls.count <= 8 else { throw AIChatToolError.limit }
             // Validate the entire batch before the first permission or side effect.
             let actions = try calls.map { call in

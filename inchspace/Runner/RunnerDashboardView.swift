@@ -191,8 +191,6 @@ private struct RunnerTaskCard: View {
     let delete: () -> Void
 
     @State private var confirmsDeletion = false
-    @State private var confirmsStop = false
-    @State private var confirmsRestart = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: AppTokens.rowGap) {
@@ -209,10 +207,11 @@ private struct RunnerTaskCard: View {
                 if let url = snapshot.webURL(for: task) {
                     actionButton("打开网页", systemImage: "safari", iconSize: 16) { openURL(url) }
                 }
-                actionButton(isActive ? "停止任务" : "启动任务",
-                             systemImage: isActive ? "stop.fill" : "play.fill",
-                             color: isActive ? .red : .accentColor) {
-                    if isActive { confirmsStop = true } else { start() }
+                if isActive {
+                    actionButton("重启任务", systemImage: "arrow.clockwise", iconSize: 14, action: restart)
+                    actionButton("停止任务", systemImage: "stop.fill", color: .red, action: stop)
+                } else {
+                    actionButton("启动任务", systemImage: "play.fill", action: start)
                 }
             }
         }
@@ -231,12 +230,6 @@ private struct RunnerTaskCard: View {
         .confirmationDialog("删除“\(task.name)”？", isPresented: $confirmsDeletion, titleVisibility: .visible) {
             Button("删除任务", role: .destructive, action: delete)
         } message: { Text("将移除此任务的配置与运行记录，工作目录及文件会保留。") }
-        .confirmationDialog("停止“\(task.name)”？", isPresented: $confirmsStop, titleVisibility: .visible) {
-            Button("停止任务", role: .destructive, action: stop)
-        } message: { Text("任务进程将结束，使用此任务的工作会中断。") }
-        .confirmationDialog("重启“\(task.name)”？", isPresented: $confirmsRestart, titleVisibility: .visible) {
-            Button("重启任务", action: restart)
-        } message: { Text("当前任务进程会先结束，然后重新启动。") }
     }
 
     private var header: some View {
@@ -293,9 +286,8 @@ private struct RunnerTaskCard: View {
     @ViewBuilder private var actions: some View {
         Button("查看日志", systemImage: "doc.text", action: logs)
         Button(showsDetails ? "收起详情" : "运行详情", systemImage: "info.circle") { showsDetails.toggle() }
-        if isActive {
-            Button("重启…") { confirmsRestart = true }
-            if snapshot.state != .starting { Button(snapshot.state == .paused ? "继续" : "暂停", action: pause) }
+        if isActive && snapshot.state != .starting {
+            Button(snapshot.state == .paused ? "继续" : "暂停", action: pause)
         }
         Button("运行一次", systemImage: "play", action: start).disabled(isActive)
         Button("在访达中显示工作目录", systemImage: "folder", action: reveal)

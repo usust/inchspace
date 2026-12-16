@@ -237,6 +237,10 @@ nonisolated struct AIChatToolSchema: Encodable, Sendable {
     private let type = "function"
     private let function: Function
 
+    func isParameterless(named name: String) -> Bool {
+        function.name == name && (function.parameters?.properties.isEmpty ?? true)
+    }
+
     init(name: String, description: String, takesPort: Bool, compact: Bool = false) {
         // Chat Completions defines an omitted parameters field as a zero-argument function.
         // Keep the full port schema. The local validator still checks every call, including {}.
@@ -289,7 +293,7 @@ nonisolated struct AIChatToolOutput: Sendable {
 }
 
 nonisolated enum AIChatToolError: LocalizedError {
-    case staleTarget, unavailable, executionFailed, invalidCall, unsupported, limit, timeout, oversized, incompleteReply
+    case staleTarget, unavailable, executionFailed, invalidCall, unsupported, limit, timeout, oversized, invalidReply, incompleteReply
 
     var errorDescription: String? {
         switch self {
@@ -301,6 +305,7 @@ nonisolated enum AIChatToolError: LocalizedError {
         case .limit: "模型请求了重复操作或超出本轮调用上限，已停止后续调用。"
         case .timeout: "等待确认或执行工具超时。已提交的操作可能继续，请先核实结果。"
         case .oversized: "工具结果超过本轮限制，未发送给模型。"
+        case .invalidReply: "未收到有效的回答或工具请求，本次未执行工具。请检查模型和接口是否支持流式工具调用。"
         case .incompleteReply: "模型没有返回完整回答。请先查看上方的工具记录，已提交的操作不会自动重试。"
         }
     }

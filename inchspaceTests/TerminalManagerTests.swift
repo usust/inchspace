@@ -128,6 +128,53 @@ final class TerminalManagerTests: XCTestCase {
         XCTAssertTrue(session.terminalView.findNext("😀"), "SwiftTerm Grapheme Store 缺少 Emoji")
     }
 
+    func testLocalShellPathPreservesPriorityAndLeavesLoginPathAlone() {
+        let inherited = "/custom/node/bin:/usr/local/bin:/usr/bin:/opt/homebrew/bin:/bin"
+        let clean = TerminalManager.localShellPath(inherited, cleanStartup: true)
+        XCTAssertTrue(clean.hasPrefix(inherited))
+        XCTAssertEqual(TerminalManager.localShellPath(clean, cleanStartup: true), clean)
+        XCTAssertEqual(TerminalManager.localShellPath(inherited, cleanStartup: false), inherited)
+    }
+
+    func testLocalShellPathFallsBackForMissingOrEmptyPath() {
+        let fallback = TerminalManager.localShellPath(nil, cleanStartup: true)
+        XCTAssertEqual(TerminalManager.localShellPath("", cleanStartup: true), fallback)
+        let entries = fallback.components(separatedBy: ":")
+        XCTAssertFalse(entries.contains(""))
+        XCTAssertTrue(entries.contains("/opt/homebrew/bin"))
+        XCTAssertTrue(entries.contains("/usr/local/bin"))
+        XCTAssertTrue(entries.contains("/usr/bin"))
+    }
+
+    func testCleanZshAddsHomebrewToMinimalAppPath() async throws {
+        let store = AppEnvironmentStore.shared
+        let previous = store.environment(merging: [:])
+        defer { store.replaceOverrides(with: previous) }
+        let inherited = "/usr/bin:/bin:/usr/sbin:/sbin:/custom/tools"
+        store.replaceOverrides(with: ["PATH": inherited])
+
+        let (preferences, suiteName) = makePreferences()
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        preferences.shellOverride = "/bin/zsh"
+        preferences.cleanShellStartup = true
+        let manager = TerminalTestSupport.makeManager(preferences: preferences, testCase: self)
+        let session = manager.openLocalSession(directory: "/tmp")
+        session.startIfNeeded()
+        defer { session.terminate() }
+
+        try session.insert(command: "printf '%s\\n' \"$PATH\"; printf 'PATH_%s\\n' DONE\r")
+        for _ in 0..<60 {
+            if session.recentOutput?.contains("PATH_DONE") == true { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let output = try XCTUnwrap(session.recentOutput)
+        let path = try XCTUnwrap(output.split(whereSeparator: \.isNewline).first { $0.hasPrefix(inherited) })
+        let entries = path.split(separator: ":")
+        XCTAssertTrue(entries.contains("/opt/homebrew/bin"))
+        XCTAssertTrue(entries.contains("/usr/local/bin"))
+        XCTAssertEqual(entries.count, Set(entries).count)
+    }
+
     func testNewLocalTerminalReceivesLatestManagedEnvironment() async throws {
         let root = FileManager.default.temporaryDirectory
             .appending(path: "inchspace-terminal-env-\(UUID().uuidString)", directoryHint: .isDirectory)

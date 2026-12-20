@@ -3,6 +3,26 @@
     <channel>
         <title>inchspace</title>
         <item>
+            <title>0.0.23</title>
+            <pubDate>Sun, 20 Dec 2026 20:37:04 +0800</pubDate>
+            <link>https://github.com/usust/inchspace</link>
+            <sparkle:version>23</sparkle:version>
+            <sparkle:shortVersionString>0.0.23</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>26.5</sparkle:minimumSystemVersion>
+            <description sparkle:format="markdown"><![CDATA[# inchspace 0.0.23
+
+- 侧栏新增「已打开」，可快速切换或关闭工具页。原先的「服务器」「文件同步」和「终端」入口移至「全部工具」，常用工具可固定到收藏。
+- 「远程文件」可用多个标签同时连接不同服务器，支持单层跳板机，也能与同一服务器的 SSH 终端互相切换。可拖放上传、下载，批量处理同名文件。非空普通文件支持暂停，退出应用后重连原服务器即可续传。
+- 可用系统文本编辑器修改不超过 4 MiB 的远程 UTF-8 文本。保存后由你确认回传，应用会先检查远端内容是否有变化。断开连接后，编辑副本仍保留在本机。
+- 新增「桌面宠物」，可从 19 个内置角色中挑选或导入自己的图片。支持专注计时、拖放处理文件，以及邮件、日程、下载和任务进度提醒。各项提醒默认关闭，部分功能需授予相应的 macOS 权限。
+- 新增「Bitwarden」。安装官方 CLI 并登录解锁后，可从独立页面或对话顶部的钥匙按钮查找登录项。显示或复制密码需验证 Mac 身份。切换页面后密码库仍保持解锁，离开设备前请手动锁定。
+- 「AI 对话」默认开启「智能助手」，可使用 19 个模块的 48 项工具。模型发起的工具调用和结果分享仍需分别确认。Bitwarden 查询结果不会发给模型，但在聊天中提问时，只有看到「仅本机」才表示问题也会留在本机。请勿在聊天中输入密码。
+- 新增「进制计算器」，支持 8、16、32 和 64 位整数运算、逐位编辑、二进制与十进制小数互转，以及按不同字节序解读整数和浮点数。
+- 「睡眠配置」可设置屏幕保护程序的启动时间。屏幕可能在屏保启动前休眠时，应用会提示你调整设置。
+]]></description>
+            <enclosure url="https://github.com/usust/inchspace/releases/download/v0.0.23/inchspace-0.0.23.dmg" length="35637835" type="application/octet-stream" sparkle:edSignature="xpL/AR4Z2ZDELE1xkg93JLUthsJ1yaTrrPK5poXwbynehaWCFEkF0sIbDpLL6oY4qRrBJuU+eqVV220uuZaJCg=="/>
+        </item>
+        <item>
             <title>0.0.22</title>
             <pubDate>Wed, 16 Dec 2026 21:07:31 +0800</pubDate>
             <link>https://github.com/usust/inchspace</link>
@@ -35,25 +55,6 @@
 - 改进运行中心的重启行为。停止任务会取消待执行的重启，延迟重启前会重新核对任务配置。
 ]]></description>
             <enclosure url="https://github.com/usust/inchspace/releases/download/v0.0.21/inchspace-0.0.21.dmg" length="20226955" type="application/octet-stream" sparkle:edSignature="lq6bVsFCLSuH4X8s/Qe1s2knGIvQH76TUbxx0Dlpw+6F1v2THbwt/fcymmJ5uhcXuQFvsraqY9AJbUfExbx8Ag=="/>
-        </item>
-        <item>
-            <title>0.0.20</title>
-            <pubDate>Sat, 12 Dec 2026 23:15:29 +0800</pubDate>
-            <link>https://github.com/usust/inchspace</link>
-            <sparkle:version>20</sparkle:version>
-            <sparkle:shortVersionString>0.0.20</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>26.5</sparkle:minimumSystemVersion>
-            <description sparkle:format="markdown"><![CDATA[# inchspace 0.0.20
-
-- 重新设计总览与启动台。可在总览查看服务器、同步状态和运行中的任务，固定常用工具，或在启动台分组整理收藏的应用、目录和网站。
-- 新增截图与划词翻译。框选屏幕、打开图片或粘贴英文，即可在本机翻译为简体中文。首次使用可能需要下载系统语言包。
-- 新增压缩包清理。可一次拖入多个 ZIP 文件，移除 `.DS_Store`、`__MACOSX` 等 macOS 元数据，选择修改原包或另存副本。
-- 新增 Codex 对话管理，可按标题、工作目录或对话 ID 搜索本机记录，按归档状态筛选，并在确认后批量删除。
-- 新增热点助手，可查看上网接口、可用共享端口和连接示意图，直接前往系统设置配置互联网共享。
-- 服务器、同步任务、Hosts、环境变量和应用语言等工具支持多选与批量操作。可粘贴 SSH 地址快速连接，也可从远程目录直接创建同步任务。
-- 运行中心支持按组管理命令任务，可从启动日志识别本地 Web 服务地址，在浏览器中直接打开。
-]]></description>
-            <enclosure url="https://github.com/usust/inchspace/releases/download/v0.0.20/inchspace-0.0.20.dmg" length="19000562" type="application/octet-stream" sparkle:edSignature="xGRnZYVqh7YiUA5m88VPzWQEm2o8UM5QAfiGHpZotL9erwmQkJeNyN9hVD0An13cAV8fHQUv0TGfKBC2yIwNBA=="/>
         </item>
     </channel>
 </rss>

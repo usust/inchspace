@@ -9,14 +9,27 @@ struct AIChatConversationView: View {
     @State private var isComposing = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(BitwardenStore.self) private var bitwarden: BitwardenStore?
 
-    private var empty: Bool { chat.info.messageCount == 0 }
+    private var empty: Bool { chat.info.messageCount == 0 && chat.bitwardenLookup == nil }
+    private var enteringCredentials: Bool {
+        guard chat.bitwardenLookup != nil, let bitwarden else { return false }
+        switch bitwarden.phase {
+        case .checking, .locked, .signedOut, .signingIn: return true
+        default: return false
+        }
+    }
     private var available: Bool {
         guard let model = store.model(for: chat) else { return false }
         return store.service?.isAvailable(model) == true
     }
 
+    private func send() {
+        store.send(chat, bitwardenUnlockID: bitwarden?.unlockID)
+    }
+
     var body: some View {
+        let localLookup = bitwarden?.unlockID != nil && chat.directBitwardenSite != nil
         VStack(spacing: 0) {
             if empty {
                 Spacer(minLength: 12)
@@ -38,10 +51,10 @@ struct AIChatConversationView: View {
                     AIChatApprovalCard(store: store, chat: chat, approval: approval)
                         .id(approval.id)
                 }
-                composer
-                if !available {
+                composer(localLookup: localLookup).disabled(enteringCredentials)
+                if !available && !localLookup {
                     HStack(spacing: 6) {
-                        Text(store.model(for: chat) == nil ? "选择模型后即可发送。" : "服务配置已变更，请重新选择模型。")
+                        Text(store.model(for: chat) == nil ? "选择模型后即可向 AI 提问。" : "服务配置已变更，请重新选择模型。")
                             .foregroundStyle(.secondary)
                         Button("前往 AI 设置") { AIChatView.openSettings() }.buttonStyle(.link)
                     }.font(.callout)
@@ -56,36 +69,40 @@ struct AIChatConversationView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .animation(reduceMotion ? nil : AppMotion.feedback, value: empty)
-        .onChange(of: focusRequest) { focused = true }
+        .onChange(of: focusRequest) { if chat.bitwardenLookup == nil { focused = true } }
+        .onChange(of: chat.bitwardenLookup?.id) { focused = chat.bitwardenLookup?.unlockID != nil || chat.bitwardenLookup == nil }
         .onChange(of: available) { chat.inputError = nil }
     }
 
-    private var composer: some View {
+    private func composer(localLookup: Bool) -> some View {
         let generating = chat.info.isGenerating
-        let canSend = !isComposing && available && !chat.needsPage && store.writes.error == nil
+        let canSend = !isComposing && (localLookup || available) && !chat.needsPage && store.writes.error == nil
             && !chat.info.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let shape = RoundedRectangle(cornerRadius: AppTokens.radiusFloating, style: .continuous)
         return VStack(spacing: AppTokens.inlineGap) {
             AIChatTextEditor(text: Binding(get: { chat.info.draft }, set: { store.updateDraft($0, in: chat) }),
                              placeholder: empty ? "输入你的问题…" : "输入问题，继续对话…", isFocused: $focused,
-                             isComposing: $isComposing, onSubmit: { store.send(chat) }, onCancel: { store.stop(chat) })
+                             isComposing: $isComposing, onSubmit: send, onCancel: { store.stop(chat) })
                 .padding(.horizontal, 6)
             HStack(spacing: AppTokens.inlineGap) {
                 AIChatModelPicker(store: store, chat: chat, settings: settings, compact: true)
-                AIChatModeMenu(chat: chat) { prompt in
-                    guard !isComposing, !chat.info.isGenerating else { return }
+                AIChatAssistantToggle(chat: chat) { prompt in
+                    guard !isComposing, !chat.info.isGenerating, chat.assistantEnabled else { return }
                     store.updateDraft(prompt + chat.info.draft, in: chat)
                     focused = true
                 }
                 Spacer(minLength: 0)
                 if generating {
                     Text(chat.approval == nil ? "正在生成" : "等待确认").font(.callout).foregroundStyle(.secondary).fixedSize()
+                } else if localLookup {
+                    Label("仅本机", systemImage: "lock.shield").font(.caption).foregroundStyle(.secondary).fixedSize()
+                        .help("这次查询由本机的 Bitwarden 处理，问题和结果不会发给模型。")
                 } else if focused {
                     Text("⇧↩ 换行").font(.caption).foregroundStyle(.tertiary).fixedSize()
                 }
                 Button {
                     if generating { store.stop(chat) }
-                    else if !isComposing { store.send(chat) }
+                    else if !isComposing { send() }
                     focused = true
                 } label: {
                     Image(systemName: generating ? "stop.fill" : "arrow.up")
@@ -119,41 +136,19 @@ struct AIChatConversationView: View {
         ("开发方案", "list.bullet.rectangle", "帮我制定一份开发方案，需求如下：\n")
     ]
 
-    private var prompts: [Prompt] {
-        guard chat.mode != .chat else { return Self.prompts }
-        let available = chat.availableTools
-        let priority: [AIChatTool] = chat.mode == .assistant
-            ? [.syncRun, .archivePreview, .hostsSummary, .openTerminal, .zipClean]
-            : [.syncStatus, .archivePreview, .hostsSummary, .pathSummary, .port]
-        let candidates = priority.filter(available.contains) + available.filter { !priority.contains($0) }
-        return candidates.prefix(5).map { tool in
-            let title: String = switch tool {
-            case .syncStatus: "同步状态"
-            case .syncRun: "同步一次"
-            case .archivePreview: "归档预览"
-            case .hostsSummary: "检查 Hosts"
-            case .pathSummary: "检查 PATH"
-            case .port: "端口占用"
-            case .zipClean: "清理 ZIP"
-            case .openTerminal: "打开终端"
-            default: tool.title
-            }
-            return (title, tool.destination.systemImage, tool.example)
-        }
-    }
+    private static let assistantPrompts: [Prompt] = [
+        ("查询任务", AIChatTool.tasks.destination.systemImage, AIChatTool.tasks.example),
+        ("同步状态", AIChatTool.syncStatus.destination.systemImage, AIChatTool.syncStatus.example),
+        ("端口占用", AIChatTool.port.destination.systemImage, AIChatTool.port.example)
+    ] + prompts.prefix(3)
 
     @ViewBuilder private var suggestions: some View {
-        let items = prompts
-        if items.isEmpty {
-            Text("当前没有可用工具。点击模式菜单，在「可申请的工具」中勾选。")
-                .foregroundStyle(.secondary).font(.callout)
-        } else {
-            ViewThatFits(in: .horizontal) {
-                suggestionRow(items[...])
-                if items.count > 3 { suggestionRows(items, columns: 3) }
-                if items.count > 2 { suggestionRows(items, columns: 2) }
-                suggestionRows(items, columns: 1)
-            }
+        let items = chat.assistantEnabled ? Self.assistantPrompts : Self.prompts
+        ViewThatFits(in: .horizontal) {
+            suggestionRow(items[...])
+            suggestionRows(items, columns: 3)
+            suggestionRows(items, columns: 2)
+            suggestionRows(items, columns: 1)
         }
     }
 

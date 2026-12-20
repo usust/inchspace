@@ -202,7 +202,7 @@ nonisolated struct AIChatToolResponse {
             // Empty fragments are common at the beginning of an argument stream. Only
             // normalize after a valid finish, using the schemas sent in this very request.
             if call.arguments.trimmingCharacters(in: CharacterSet(charactersIn: " \t\r\n")).isEmpty,
-               tools.contains(where: { $0.isParameterless(named: call.name) }) {
+               tools.contains(where: { $0.acceptsEmptyArguments(named: call.name) }) {
                 call.arguments = "{}"
             }
             guard (try? JSONSerialization.jsonObject(with: Data(call.arguments.utf8))) is [String: Any]

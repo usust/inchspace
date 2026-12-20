@@ -71,6 +71,10 @@ struct Server: Codable, Identifiable, Hashable, Sendable {
     var updatedAt = Date()
 
     var endpoint: String { "\(user)@\(host):\(port)" }
+    func savedConnection(in servers: [Server]) -> Server? {
+        servers.first { $0.id == id && $0.endpoint == endpoint && $0.jumpHostID == jumpHostID }
+    }
+
     var sshCommand: String {
         var values = ["ssh"]
         if port != 22 { values += ["-p", String(port)] }

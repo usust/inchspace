@@ -50,16 +50,17 @@ final class AIChatToolRunTests: XCTestCase {
         return try XCTUnwrap(chat.approval, chat.messages.last?.error ?? "未出现授权")
     }
 
-    func testModesSchemaAndStrictArgumentsRejectCoercionAndExtraProperties() throws {
+    func testToolRegistryAndStrictArgumentsRejectCoercionAndExtraProperties() throws {
         let tools = AIChatTool.allCases
-        XCTAssertEqual(tools.filter(AIChatMode.chat.allows), [])
         let queries: Set<AIChatTool> = [.tasks, .port, .environments, .terminals, .servers, .zipPreview,
             .syncStatus, .syncDetail, .archiveStatus, .archivePreview, .hostsSummary, .environmentSummary, .pathSummary,
             .sleepSettings, .portSummary, .pythonValidate, .taskDetail, .serviceSummary, .serverDetail, .remoteSummary,
             .xenSummary, .hotspotStatus, .translationStatus, .launchpadSummary, .codexSummary, .appLanguages, .inspectionSummary]
-        XCTAssertEqual(Set(tools.filter(AIChatMode.readOnly.allows)), queries)
-        XCTAssertEqual(tools.filter(AIChatMode.assistant.allows).count, 47)
-        XCTAssertEqual(Set(tools.map(\.destination)), Set(ToolSection.allCases.flatMap(\.destinations) + [.workspace]))
+        XCTAssertEqual(Set(tools.filter { !$0.isOperation }), queries)
+        XCTAssertEqual(tools.count, 48)
+        // 桌宠和进制计算器仅供本机使用，不向对话模型提供信息或控制入口。
+        let destinations = Set(ToolSection.allCases.flatMap(\.destinations) + [.workspace])
+        XCTAssertEqual(Set(tools.map(\.destination)), destinations.subtracting([.desktopPet, .radixCalculator]))
         XCTAssertTrue(tools.allSatisfy { !$0.example.isEmpty && !$0.detail.isEmpty })
         let schema = try JSONEncoder().encode(tools.map(\.schema))
         let definitions = try XCTUnwrap(JSONSerialization.jsonObject(with: schema) as? [[String: Any]])
@@ -69,6 +70,10 @@ final class AIChatToolRunTests: XCTestCase {
             let parameters = try XCTUnwrap(function["parameters"] as? [String: Any])
             XCTAssertEqual(parameters["additionalProperties"] as? Bool, false)
             XCTAssertEqual(parameters["required"] as? [String], tool == .port ? ["port"] : [])
+            let properties = try XCTUnwrap(parameters["properties"] as? [String: Any])
+            let keys = tool == .port ? ["port"] : tool == .openBitwarden ? ["query"] : []
+            XCTAssertEqual(properties.keys.sorted(), keys, tool.rawValue)
+            XCTAssertEqual(tool.schema.acceptsEmptyArguments(named: tool.rawValue), tool != .port)
         }
         for json in ["", "{}", "[]", #"{"port":0}"#, #"{"port":65536}"#, #"{"port":-1}"#,
                      #"{"port":"80"}"#, #"{"port":1.0}"#, #"{"port":true}"#, #"{"port":80,"port":81}"#,
@@ -85,23 +90,28 @@ final class AIChatToolRunTests: XCTestCase {
         XCTAssertThrowsError(try AIChatToolAction(call: .init(id: "i", name: "unknown", arguments: "{}"), allowed: tools))
     }
 
-    func testPlainChatNeverExposesToolsAndTextCannotImpersonateAFunction() async throws {
+    func testAssistantOffersAllToolsByDefaultAndSwitchesToPlainChatAndBack() async throws {
         let (store, chat) = try await launch()
-        XCTAssertEqual(chat.mode, .chat)
-        chat.mode = .assistant
-        chat.disabledTools = [.connect]
-        store.newChat()
-        XCTAssertEqual(chat.mode, .chat)
-        XCTAssertTrue(chat.disabledTools.isEmpty)
-        await (try send(store, chat)).value
-        XCTAssertTrue(provider.requests[0].plain)
+        XCTAssertTrue(chat.assistantEnabled)
+        XCTAssertEqual(chat.availableTools, AIChatTool.allCases)
+        provider.queue([.text("你好！")])
+        await (try send(store, chat, "你好")).value
+        XCTAssertEqual(provider.requests.first?.toolCount, AIChatTool.allCases.count)
+        XCTAssertEqual(chat.messages.last?.content, "你好！")
+        XCTAssertNil(chat.messages.last?.toolRecords)
+
+        chat.assistantEnabled = false
+        XCTAssertTrue(chat.availableTools.isEmpty)
+        await (try send(store, chat, "继续")).value
+        XCTAssertEqual(provider.requests.last?.plain, true)
+        XCTAssertEqual(provider.requests.last?.toolCount, 0)
         XCTAssertNil(chat.messages.last?.answeredWithoutTools)
-        XCTAssertEqual(provider.requests[0].messages.first?.content, AIChatContextBuilder.system)
-        chat.mode = .readOnly
-        chat.disabledTools = [.port]
+        XCTAssertEqual(provider.requests.last?.messages.first?.content, AIChatContextBuilder.system)
+
+        chat.assistantEnabled = true
         provider.queue([.text("```json\n{\"tool_calls\":[{\"name\":\"open_terminal\"}]}\n```")])
         await (try send(store, chat)).value
-        XCTAssertEqual(provider.requests.last?.toolCount, 26)
+        XCTAssertEqual(provider.requests.last?.toolCount, AIChatTool.allCases.count)
         XCTAssertFalse(provider.requests.last?.messages.first?.content.contains("无法直接操作") == true)
         XCTAssertNil(chat.approval)
         XCTAssertEqual(chat.messages.last?.state, .complete)
@@ -109,40 +119,80 @@ final class AIChatToolRunTests: XCTestCase {
         XCTAssertTrue(executor.actions.isEmpty)
     }
 
-    func testReadOnlyModuleSelectionLeavesHiddenOperationPreferencesAlone() async throws {
-        let (_, chat) = try await launch()
-        chat.mode = .readOnly
-        chat.disabledTools = [.syncStatus, .syncRun, .archiveOrganize]
-        chat.enableOnly(.fileSync)
-        XCTAssertEqual(chat.availableTools, [.syncStatus, .syncDetail])
-        chat.mode = .assistant
-        XCTAssertFalse(chat.availableTools.contains(.syncRun))
-        XCTAssertFalse(chat.availableTools.contains(.archiveOrganize))
-        XCTAssertTrue(chat.availableTools.contains(.restartTask))
-        chat.enableOnly(.autoArchive)
-        XCTAssertEqual(chat.availableTools, [.archiveStatus, .archivePreview, .archiveOrganize, .archiveCancel, .archivePause])
+    func testAssistantSelectionIsPerChatAndResetsForReusedBlankChat() async throws {
+        let (store, chat) = try await launch()
+        chat.assistantEnabled = false
+        store.newChat()
+        XCTAssertTrue(store.selected === chat)
+        XCTAssertTrue(chat.assistantEnabled)
+
+        store.updateDraft("保留这条草稿", in: chat)
+        chat.inputError = AIChatToolError.unavailable.localizedDescription
+        chat.assistantEnabled = false
+        XCTAssertNil(chat.inputError)
+        store.newChat()
+        let other = try XCTUnwrap(store.selected)
+        XCTAssertFalse(other === chat)
+        XCTAssertTrue(other.assistantEnabled)
+        store.select(chat)
+        XCTAssertFalse(chat.assistantEnabled)
+        XCTAssertEqual(chat.info.draft, "保留这条草稿")
+        XCTAssertTrue(provider.requests.isEmpty)
     }
 
-    func testSmallContextKeepsEveryPermittedFunctionAndPortBounds() throws {
-        let enabled = AIChatTool.allCases.filter { $0 != .connect }
+    func testInsufficientToolBudgetKeepsDraftUntilUserSwitchesToPlainChat() async throws {
+        let (store, chat) = try await launch()
+        var model = try XCTUnwrap(chat.info.model)
+        model.contextWindow = 1024
+        XCTAssertEqual(store.choose(model, in: chat), .applied)
+        let prompt = "请解释这段代码。"
+        store.updateDraft(prompt, in: chat)
+        store.send(chat)
+        XCTAssertEqual(chat.inputError, AIChatToolError.insufficientContext.localizedDescription)
+        XCTAssertTrue(chat.assistantEnabled)
+        XCTAssertEqual(chat.info.draft, prompt)
+        XCTAssertTrue(provider.requests.isEmpty)
+
+        chat.assistantEnabled = false
+        store.send(chat)
+        await chat.generation?.task?.value
+        XCTAssertEqual(provider.requests.count, 1)
+        XCTAssertEqual(provider.requests.first?.plain, true)
+        XCTAssertEqual(provider.requests.first?.messages.last?.content, prompt)
+        XCTAssertEqual(chat.messages.last?.state, .complete)
+    }
+
+    func testSmallContextKeepsEveryPermittedFunctionAndBothParameterSchemas() throws {
+        let enabled = AIChatTool.allCases
         var context = try AIChatContextBuilder(question: "检查文件同步和自动归档状态", window: 4096, tools: enabled)
         let encoded = try JSONEncoder().encode(context.schemas)
         let entries = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [[String: Any]])
         let functions = entries.compactMap { $0["function"] as? [String: Any] }
         XCTAssertEqual(functions.compactMap { $0["name"] as? String }, enabled.map(\.rawValue))
-        let parameters = functions.compactMap { $0["parameters"] as? [String: Any] }
-        XCTAssertEqual(parameters.count, 1)
-        let port = try XCTUnwrap(parameters.first?["properties"] as? [String: [String: Any]])
-        XCTAssertEqual(port["port"]?["minimum"] as? Int, 1)
-        XCTAssertEqual(port["port"]?["maximum"] as? Int, 65535)
-        try context.reserve(620)
+        let parameterized = functions.filter { $0["parameters"] != nil }
+        XCTAssertEqual(parameterized.compactMap { $0["name"] as? String }, [AIChatTool.port.rawValue, AIChatTool.openBitwarden.rawValue])
+        for function in parameterized {
+            let parameters = try XCTUnwrap(function["parameters"] as? [String: Any])
+            let properties = try XCTUnwrap(parameters["properties"] as? [String: [String: Any]])
+            XCTAssertEqual(parameters["additionalProperties"] as? Bool, false)
+            if function["name"] as? String == AIChatTool.port.rawValue {
+                XCTAssertEqual(parameters["required"] as? [String], ["port"])
+                XCTAssertEqual(properties["port"]?["minimum"] as? Int, 1)
+                XCTAssertEqual(properties["port"]?["maximum"] as? Int, 65535)
+            } else {
+                XCTAssertEqual(parameters["required"] as? [String], [])
+                XCTAssertEqual(properties["query"]?["type"] as? String, "string")
+                XCTAssertEqual(properties["query"]?["minLength"] as? Int, 1)
+                XCTAssertEqual(properties["query"]?["maxLength"] as? Int, 128)
+            }
+        }
+        try context.reserve(512)
         XCTAssertThrowsError(try AIChatToolAction(call: call(.archiveOrganize, "one", #"{"folder":"/test"}"#), allowed: enabled))
-        XCTAssertThrowsError(try AIChatToolAction(call: call(.connect), allowed: enabled))
+        XCTAssertThrowsError(try AIChatToolAction(call: call(.connect), allowed: [.servers]))
     }
 
     func testArchiveAndSyncNeedAcknowledgementPerTargetThenSeparateSharing() async throws {
         let (store, chat) = try await launch()
-        chat.mode = .assistant
         let local = try AIChatToolTarget.Snapshot(id: UUID(), title: "private-target", detail: "private-location",
                                                    configuration: [1], disclosure: "private-archive-endpoint")
         for tool in [AIChatTool.archiveOrganize, .syncRun, .syncResume] {
@@ -181,22 +231,26 @@ final class AIChatToolRunTests: XCTestCase {
         XCTAssertFalse(String(decoding: try JSONEncoder().encode(messages), as: UTF8.self).contains("private-"))
     }
 
-    func testMixedBatchCannotIncludeDisabledOrWriteToolsInReadOnlyMode() async throws {
+    func testAssistantRequiresSeparateConsentForQueriesAndOperationsInOneBatch() async throws {
         let (store, chat) = try await launch()
-        chat.mode = .readOnly
-        chat.disabledTools = [.pathSummary]
-        for tool in [AIChatTool.syncRun, .syncResume, .archiveOrganize, .cancelTransfer, .pathSummary, .openFavorite] {
-            provider.queue([.calls([call(.syncStatus), call(tool, "second")])])
-            await (try send(store, chat)).value
-            XCTAssertEqual(chat.messages.last?.state, .failed)
-            XCTAssertNil(chat.approval)
-            XCTAssertTrue(executor.actions.isEmpty)
-        }
+        provider.queue([.calls([call(.terminals), call(.openTerminal, "second")])])
+        let task = try send(store, chat, "统计终端会话，再打开一个本地终端。")
+        let query = try await card(chat)
+        XCTAssertEqual(query.action.tool, .terminals)
+        XCTAssertTrue(executor.actions.isEmpty)
+        store.respond(to: query, in: chat, allow: true)
+        let operation = try await card(chat)
+        XCTAssertEqual(operation.action.tool, .openTerminal)
+        store.respond(to: operation, in: chat, allow: false)
+        await task.value
+        XCTAssertEqual(executor.actions.map(\.tool), [.terminals])
+        XCTAssertEqual(chat.messages.last?.toolRecords?.map(\.state), [.completed, .denied])
+        XCTAssertEqual(chat.messages.last?.toolRecords?.first?.sharing, .withheld)
+        XCTAssertEqual(provider.requests.count, 1)
     }
 
     func testFollowUpNeedsFreshReadAndTextOnlyRetryCannotClaimPriorExecution() async throws {
         let (store, chat) = try await launch()
-        chat.mode = .readOnly
         for (index, prompt) in ["正在运行的任务有几个？", "再查一次，现在呢？"].enumerated() {
             provider.queue([.calls([call(.tasks)])])
             provider.queue([.text("已查询。")])
@@ -214,8 +268,8 @@ final class AIChatToolRunTests: XCTestCase {
         let records = try XCTUnwrap(chat.messages.last?.toolRecords)
         XCTAssertEqual(records.count, 1)
         provider.queue([.text("有两个任务正在运行。")])
-        for mode in [AIChatMode.readOnly, .chat] {
-            chat.mode = mode
+        for enabled in [true, false] {
+            chat.assistantEnabled = enabled
             store.regenerate(chat)
             await chat.generation?.task?.value
             XCTAssertEqual(chat.messages.last?.state, .complete)
@@ -248,7 +302,6 @@ final class AIChatToolRunTests: XCTestCase {
 
     func testOversizedOutputAndEmbeddedSecretsNeverReachPreviewOrStorage() async throws {
         let (store, chat) = try await launch(remote: true)
-        chat.mode = .readOnly
         for output in [String(repeating: "秘", count: 342), "TOKEN=secret-value"] {
             executor.summary = output
             provider.queue([.calls([call(.tasks)])])
@@ -315,9 +368,7 @@ final class AIChatToolRunTests: XCTestCase {
         addTeardownBlock { session.invalidateAndCancel() }
         let endpoint = TerminalAIConfiguration(service: .custom, baseURL: "https://tools.invalid/\(route)", model: "test-model")
         let stream = OpenAICompatibleProvider(configuration: endpoint, apiKey: "", session: session, requiresStreamEnd: true)
-        let (store, chat) = try await launch(remote: true, provider: stream)
-        chat.mode = .assistant
-        return (store, chat)
+        return try await launch(remote: true, provider: stream)
     }
 
     private func checkQueryApproval(_ prompt: String, route: String, tool: AIChatTool) async throws {
@@ -339,7 +390,6 @@ final class AIChatToolRunTests: XCTestCase {
 
     func testInvalidFirstToolReplyFailsBeforeApproval() async throws {
         let (store, chat) = try await launch()
-        chat.mode = .assistant
         for invalidStream in [true, false] {
             if invalidStream { provider.queue([], error: TerminalAIError.invalidResponse) }
             else { provider.queue([.text(" \n")]) }
@@ -352,11 +402,10 @@ final class AIChatToolRunTests: XCTestCase {
         }
     }
 
-    func testInvalidBatchReadOnlyDisabledAndLateStreamErrorsNeverReachExecution() async throws {
+    func testInvalidBatchesAndLateStreamErrorsNeverReachExecution() async throws {
         let (store, chat) = try await launch()
-        chat.mode = .readOnly
-        chat.disabledTools = [.servers]
-        for batch in [[call(.tasks), call(.connect, "two")], [call(.servers)], [call(.port, "two", "{\"port\":-2}")],
+        let unknown = AIChatToolCall(id: "unknown", name: "unknown_function", arguments: "{}")
+        for batch in [[call(.tasks), unknown], [call(.tasks), call(.connect, "two", #"{"id":1}"#)], [call(.port, "two", "{\"port\":-2}")],
                       [call(.terminals), call(.tasks)], [call(.tasks), call(.tasks, "two")]] {
             provider.queue([.calls(batch)])
             await (try send(store, chat)).value
@@ -371,7 +420,7 @@ final class AIChatToolRunTests: XCTestCase {
         provider.queue([], error: TerminalAIHTTPError(status: 400, detail: "model does not support tools secret-string"))
         await (try send(store, chat)).value
         XCTAssertEqual(chat.messages.last?.error, AIChatToolError.unsupported.localizedDescription)
-        chat.mode = .chat
+        chat.assistantEnabled = false
         store.regenerate(chat)
         await chat.generation?.task?.value
         XCTAssertTrue(provider.requests.last?.plain == true)
@@ -380,7 +429,6 @@ final class AIChatToolRunTests: XCTestCase {
 
     func testSequentialApprovalMatchedResultsAndNoToolRowsInFollowUpOrExport() async throws {
         let (store, chat) = try await launch()
-        chat.mode = .readOnly
         let calls = [call(.tasks), call(.port, "two", "{\"port\":8080}")]
         provider.queue([.text("先统计。"), .calls(calls)])
         provider.queue([.text("结"), .text("果。")])
@@ -419,7 +467,6 @@ final class AIChatToolRunTests: XCTestCase {
 
     func testRemoteSharingPreviewsExactResultsIncludingResendsAndNeverSendsDeniedBatch() async throws {
         let (store, chat) = try await launch(remote: true)
-        chat.mode = .readOnly
         provider.queue([.calls([call(.tasks)])])
         provider.queue([.calls([call(.servers, "second")])])
         let task = try send(store, chat)
@@ -441,7 +488,7 @@ final class AIChatToolRunTests: XCTestCase {
         XCTAssertEqual(provider.requests.count, 2)
         XCTAssertEqual(chat.messages.last?.toolRecords?.map(\.sharing), [.permitted, .withheld])
         XCTAssertEqual(chat.messages.last?.state, .stopped)
-        chat.mode = .chat
+        chat.assistantEnabled = false
         await (try send(store, chat, "新问题")).value
         XCTAssertEqual(provider.requests.last?.messages.dropFirst().map(\.content), ["新问题"])
         let export = try await store.transcript(chat)
@@ -450,14 +497,13 @@ final class AIChatToolRunTests: XCTestCase {
 
     func testDifferentChatCannotApproveAndRegeneratingNeverReusesConsent() async throws {
         let (store, chat) = try await launch()
-        chat.mode = .assistant
         provider.queue([.calls([call(.openTerminal)])])
         provider.queue([.text("已打开。")])
         let task = try send(store, chat)
         let first = try await card(chat)
         store.newChat()
         let other = try XCTUnwrap(store.selected)
-        XCTAssertEqual(other.mode, .chat)
+        XCTAssertTrue(other.assistantEnabled)
         XCTAssertNil(other.approval)
         store.respond(to: first, in: chat, allow: true)
         store.respond(to: first, in: other, allow: true)
@@ -481,9 +527,10 @@ final class AIChatToolRunTests: XCTestCase {
         XCTAssertEqual(executor.actions.count, 1)
         XCTAssertEqual(chat.messages.last?.toolRecords?.map(\.state), [.completed, .denied])
         XCTAssertEqual(chat.info.messageCount, 2)
+        chat.assistantEnabled = false
         await store.prepareForTermination()
         let (newStore, restored) = try await launch()
-        XCTAssertEqual(restored.mode, .chat)
+        XCTAssertTrue(restored.assistantEnabled)
         XCTAssertEqual(restored.messages.last?.toolRecords?.map(\.state), [.completed, .denied])
         XCTAssertNil(restored.approval)
         XCTAssertEqual(executor.actions.count, 1)
@@ -493,7 +540,6 @@ final class AIChatToolRunTests: XCTestCase {
 
     func testStopDeleteAndShutdownResolvePendingDecisionsWithoutReplay() async throws {
         let (store, chat) = try await launch()
-        chat.mode = .readOnly
         for index in 0...2 {
             provider.queue([.calls([call(.terminals)])])
             let task = try send(store, chat)
@@ -517,7 +563,6 @@ final class AIChatToolRunTests: XCTestCase {
 
     func testApprovalExpiryAndRunningToolTimeoutIgnoreLateCompletions() async throws {
         let (store, chat) = try await launch()
-        chat.mode = .readOnly
         provider.queue([.calls([call(.environments)])])
         store.approvalTimeout = .milliseconds(25)
         await (try send(store, chat)).value
@@ -538,14 +583,14 @@ final class AIChatToolRunTests: XCTestCase {
         XCTAssertEqual(provider.requests.count, 2)
     }
 
-    func testChangedProfileAndRevokedModeFailClosedBeforeExecution() async throws {
+    func testChangedProfileAndDisabledAssistantFailClosedBeforeExecution() async throws {
         let (store, chat) = try await launch()
-        for changeMode in [true, false] {
-            chat.mode = .assistant
+        for disableAssistant in [true, false] {
+            chat.assistantEnabled = true
             provider.queue([.calls([call(.openTerminal)])])
             let task = try send(store, chat)
             let pending = try await card(chat)
-            if changeMode { chat.mode = .readOnly }
+            if disableAssistant { chat.assistantEnabled = false }
             else {
                 try store.service?.settings.apply(.init(service: .ollama, baseURL: "https://changed.invalid/v1", model: "test"), apiKeyDraft: "")
             }
@@ -558,7 +603,6 @@ final class AIChatToolRunTests: XCTestCase {
 
     func testMissingFinalAnswerPreservesToolRecordWithoutReplayingTheAction() async throws {
         let (store, chat) = try await launch()
-        chat.mode = .assistant
         for invalidStream in [true, false] {
             let count = executor.actions.count
             let requests = provider.requests.count
@@ -587,7 +631,6 @@ final class AIChatToolRunTests: XCTestCase {
 
     func testMaximumRoundsRequireFinalTextAndRepeatedActionIsBlocked() async throws {
         let (store, chat) = try await launch()
-        chat.mode = .readOnly
         for port in 1...5 {
             provider.queue([.calls([call(.port, "call\(port)", "{\"port\":\(port)}")])])
         }
@@ -614,7 +657,6 @@ final class AIChatToolRunTests: XCTestCase {
 
     func testTaskSelectionIsMandatoryLocalOnlyAndFollowUpUsesOnlyCompletedAnswers() async throws {
         let (store, chat) = try await launch()
-        chat.mode = .assistant
         executor.options = [.task(try .init(id: UUID(), title: "private-name", detail: "private-path", configuration: [1]),
                                   tool: .restartTask, state: .running, pid: 12, startedAt: nil)]
         provider.queue([.calls([call(.tasks)])])
@@ -731,15 +773,290 @@ private nonisolated final class ToolScript: AIChatToolProvider {
 }
 
 extension AIChatToolRunTests {
-    func testZIPPreviewAndCleanRequireSeparateSelectionsAndKeepFinderURLInMemoryOnly() async throws {
-        let (store, chat) = try await launch()
+    private func appExecutor() throws -> AIChatToolExecutor {
         let runner = RunnerPersistence(fileURL: directory.appending(path: "runner.json"))
         let servers = ServerPersistence(fileURL: directory.appending(path: "servers.json"), legacyPersistence: runner)
         let preferences = TerminalPreferences(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
-        store.toolExecutor = AIChatToolExecutor(
+        return AIChatToolExecutor(
             runner: RunnerStore(persistence: runner), servers: ServerManager(persistence: servers),
             terminal: TerminalTestSupport.makeManager(preferences: preferences, testCase: self),
             python: PythonEnvironmentStore(fileURL: directory.appending(path: "python.json")))
+    }
+
+    func testBitwardenArgumentsAllowOnlyAnOptionalBoundedKeyword() throws {
+        func action(_ json: String) throws -> AIChatToolAction {
+            try AIChatToolAction(call: call(.openBitwarden, "lookup", json), allowed: [.openBitwarden])
+        }
+        XCTAssertNil(try action("{}").bitwardenQuery)
+        XCTAssertEqual(try action(#"{"query":"Git\u0048ub"}"#).bitwardenQuery, "GitHub")
+        let limit = String(repeating: "站", count: 128)
+        for keyword in ["GitHub", "example.com", "应用 1", "GitHub-Work", limit] {
+            let json = String(decoding: try JSONEncoder().encode(["query": keyword]), as: UTF8.self)
+            XCTAssertEqual(try action(json).bitwardenQuery, keyword)
+        }
+        for json in [#"{"query":""}"#, #"{"query":" "}"#, #"{"query":null}"#, #"{"query":12}"#,
+                     #"{"query":["GitHub"]}"#, #"{"query":"GitHub","query":"other"}"#,
+                     #"{"query":"GitHub","copy":true}"#, #"{"query":"GitHub","reveal":true}"#,
+                     #"{"itemId":"id"}"#, #"{"password":"example"}"#, #"{"query":"name@example.com"}"#,
+                     #"{"query":"https://example.com"}"#, #"{"query":"a\nb"}"#, #"{"query":"\#(limit)站"}"#] {
+            XCTAssertThrowsError(try action(json), json)
+        }
+        XCTAssertThrowsError(try AIChatToolAction(call: call(.tasks, "other", #"{"query":"GitHub"}"#), allowed: [.tasks]))
+    }
+
+    func testDirectBitwardenLookupRequiresAnExplicitSingleSiteQuestion() {
+        for (question, expected) in [
+            ("github的密码是什么", "github"), ("GitHub 的密码是什么？", "GitHub"),
+            ("GitHub 密码", "GitHub"), ("查一下 GitHub 的账号密码", "GitHub"),
+            ("能帮我在 Bitwarden 里查一下 GitHub 的密码吗？", "GitHub"), ("我想看看 QQ邮箱 的密码", "QQ邮箱"),
+            ("Apple ID 的密码是什么？", "Apple ID"), ("What’s my Apple ID password?", "Apple ID"),
+            ("请帮我查一下 gitlab.example.test 的密码", "gitlab.example.test"),
+            ("帮我查看知乎的登录密码", "知乎"), ("请问我的淘宝密码是多少？", "淘宝"),
+            ("What's my GitHub password?", "GitHub"), ("Show my password for example.test", "example.test")
+        ] {
+            XCTAssertEqual(BitwardenChatLookup.directSite(in: question), expected, question)
+        }
+        for question in ["我的密码是什么？", "查一下密码", "我的登录密码", "What's my password?", "reset password",
+                         "什么是密码", "随机密码", "重设密码", "删除密码", "set password", "random password", "what is a password?",
+                         "不要查github的密码", "别查知乎的密码", "如何修改GitHub的密码", "重置淘宝的密码", "生成新密码",
+                         "如何找回密码", "解释 GitHub 的密码是什么", "翻译：github的密码是什么", "‘github的密码是什么’",
+                         "github和gitlab的密码", "知乎和淘宝的密码", "github的密码是什么\n", "`github`的密码",
+                         "github\n的密码是什么", "GitHub", "password for", String(repeating: " ", count: 500) + "密码",
+                         String(repeating: "a", count: 129) + "的密码"] {
+            XCTAssertNil(BitwardenChatLookup.directSite(in: question), question)
+        }
+    }
+
+    func testDirectBitwardenQuestionIsLocalAcrossReloadRetryAndFollowUp() async throws {
+        let (store, chat) = try await launch(remote: true)
+        let prompt = "github的密码是什么"
+        let unlockID = UUID()
+        let model = chat.info.model
+        store.updateDraft(prompt, in: chat)
+        store.send(chat, bitwardenUnlockID: unlockID)
+        let lookup = try XCTUnwrap(chat.bitwardenLookup)
+        XCTAssertEqual(lookup.query, "github")
+        XCTAssertEqual(lookup.unlockID, unlockID)
+        XCTAssertEqual(chat.messages.last?.toolRecords?.map(\.id), [try XCTUnwrap(lookup.recordID)])
+        XCTAssertTrue(chat.messages.last?.isLocalBitwardenReply == true)
+        XCTAssertTrue(chat.info.draft.isEmpty)
+        XCTAssertEqual(chat.info.model, model)
+        XCTAssertEqual(chat.info.messageCount, 2)
+        XCTAssertEqual(chat.info.title, prompt)
+        XCTAssertEqual(chat.info.preview, prompt)
+        XCTAssertFalse(chat.info.isGenerating)
+        XCTAssertNil(chat.inputError)
+        XCTAssertNil(chat.generation)
+        XCTAssertNil(chat.approval)
+        XCTAssertTrue(executor.actions.isEmpty)
+        XCTAssertTrue(provider.requests.isEmpty)
+
+        await store.prepareForTermination()
+        let (reopened, restored) = try await launch(remote: true)
+        XCTAssertNil(restored.bitwardenLookup)
+        XCTAssertEqual(restored.bitwardenSite(forReply: 2), "github")
+        XCTAssertTrue(restored.messages.last?.isLocalBitwardenReply == true)
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(restored.messages), as: UTF8.self).contains(unlockID.uuidString))
+        reopened.regenerate(restored)
+        XCTAssertNil(restored.generation)
+        XCTAssertNil(restored.bitwardenLookup)
+        XCTAssertTrue(provider.requests.isEmpty)
+
+        provider.queue([.text("普通回答")])
+        await (try send(reopened, restored, "普通问题")).value
+        XCTAssertEqual(restored.messages.last?.state, .complete)
+        XCTAssertEqual(provider.requests.count, 1)
+        XCTAssertEqual(provider.requests.first?.messages.map(\.role), ["system", "user"])
+        XCTAssertEqual(provider.requests.first?.messages.last?.content, "普通问题")
+    }
+
+    func testUnlockedBitwardenStillHonorsAssistantToggleAndModelConfirmation() async throws {
+        let (store, chat) = try await launch(remote: true)
+        let unlockID = UUID()
+        chat.assistantEnabled = false
+        store.updateDraft("GitHub 的密码是什么？", in: chat)
+        store.send(chat, bitwardenUnlockID: unlockID)
+        let plain = try XCTUnwrap(chat.generation?.task)
+        await plain.value
+        XCTAssertEqual(provider.requests.first?.plain, true)
+        XCTAssertEqual(chat.messages.last?.content, "普通回答")
+        XCTAssertNil(chat.bitwardenLookup)
+
+        chat.assistantEnabled = true
+        provider.queue([.calls([call(.openBitwarden, "lookup", #"{"query":"GitHub"}"#)])])
+        store.updateDraft("介绍一下 GitHub", in: chat)
+        store.send(chat, bitwardenUnlockID: unlockID)
+        let task = try XCTUnwrap(chat.generation?.task)
+        let permission = try await card(chat)
+        XCTAssertEqual(permission.action.bitwardenQuery, "GitHub")
+        XCTAssertNil(chat.bitwardenLookup)
+        store.respond(to: permission, in: chat, allow: false)
+        await task.value
+        XCTAssertNil(chat.bitwardenLookup)
+        XCTAssertEqual(provider.requests.count, 2)
+        XCTAssertTrue(executor.actions.isEmpty)
+    }
+
+    func testBitwardenApprovalCompletesInlineWithoutSharingOrAnotherModelRequest() async throws {
+        let (store, chat) = try await launch(remote: true)
+        let prompt = "GitHub 的密码是什么？"
+        provider.queue([.calls([call(.openBitwarden, "lookup", #"{"query":"GitHub"}"#)])])
+        let run = try send(store, chat, prompt)
+        let permission = try await card(chat)
+        XCTAssertEqual(provider.requests.first?.messages.last?.content, prompt)
+        XCTAssertEqual(provider.requests.first?.toolCount, AIChatTool.allCases.count)
+        XCTAssertEqual(permission.action.tool, .openBitwarden)
+        XCTAssertEqual(permission.action.bitwardenQuery, "GitHub")
+        XCTAssertTrue(permission.canApprove)
+        XCTAssertNil(permission.target)
+        XCTAssertNil(permission.preview)
+        XCTAssertNil(chat.bitwardenLookup)
+        XCTAssertEqual(chat.messages.last?.toolRecords?.map(\.state), [.waiting])
+        store.respond(to: permission, in: chat, allow: true)
+        await run.value
+        XCTAssertNil(chat.approval)
+        XCTAssertTrue(executor.actions.isEmpty)
+        XCTAssertEqual(provider.requests.count, 1)
+        let lookup = try XCTUnwrap(chat.bitwardenLookup)
+        XCTAssertEqual(lookup.query, "GitHub")
+        XCTAssertEqual(lookup.recordID, permission.recordID)
+        let reply = try XCTUnwrap(chat.messages.last)
+        XCTAssertEqual(reply.state, .complete)
+        XCTAssertEqual(reply.content, "")
+        XCTAssertNil(reply.answeredWithoutTools)
+        let records = try XCTUnwrap(reply.toolRecords)
+        XCTAssertEqual(records.map(\.id), [permission.recordID])
+        XCTAssertEqual(records.first?.tool, .openBitwarden)
+        XCTAssertEqual(records.first?.state, .completed)
+        XCTAssertNil(records.first?.summary)
+        XCTAssertNil(records.first?.sharing)
+
+        // Only the original user question and a status record survive the live card.
+        await store.flush()
+        let messages = try await store.database.messages(in: chat.id)
+        XCTAssertEqual(messages.map(\.content), [prompt, ""])
+        XCTAssertEqual(messages.last?.toolRecords, records)
+        let storedReply = try JSONEncoder().encode(messages.last)
+        XCTAssertNil(storedReply.range(of: Data("GitHub".utf8)))
+        let markdown = try await store.transcript(chat)
+        XCTAssertTrue(markdown.contains(prompt))
+        XCTAssertFalse(markdown.contains(AIChatTool.openBitwarden.rawValue))
+        await store.prepareForTermination()
+        let (_, restored) = try await launch(remote: true)
+        XCTAssertEqual(restored.messages.last?.toolRecords, records)
+        XCTAssertNil(restored.bitwardenLookup)
+        XCTAssertNil(restored.approval)
+        XCTAssertEqual(provider.requests.count, 1)
+    }
+
+    func testBitwardenResolvesTheSiteFromTheCurrentQuestionAndClearsOnNavigation() async throws {
+        let (store, chat) = try await launch(remote: true)
+        let cases: [(String, String, String)] = [
+            ("github的密码是什么", #"{"query":"github.com"}"#, "github"),
+            ("github的密码是什么", #"{"query":"Git Hub"}"#, "github"),
+            ("github的密码是什么", #"{"query":"GitHub"}"#, "github"),
+            ("github的密码是什么", #"{"query":"git"}"#, "github"),
+            ("github的密码是什么", "{}", "github"),
+            ("请帮我查一下 gitlab.example.test 的密码", #"{"query":"model-only-site"}"#, "gitlab.example.test"),
+            ("GitHub 的密码是什么？", "{}", "github"),
+            ("帮我查看知乎的登录密码", "{}", "知乎"),
+            ("What's my password for example.test?", "{}", "example.test"),
+            ("What's my GitHub password?", "{}", "github"),
+            ("请查一下 GitHub 的密码", #"{"query":"github"}"#, "github"),
+            ("我忘了 Apple ID 的密码，能帮我查查吗？", #"{"query":"Apple ID"}"#, "apple id")
+        ]
+        for (question, arguments, expected) in cases {
+            provider.queue([.calls([call(.openBitwarden, "lookup", arguments)])])
+            let run = try send(store, chat, question)
+            XCTAssertNil(chat.bitwardenLookup)
+            let permission = try await card(chat)
+            XCTAssertEqual(permission.action.bitwardenQuery?.lowercased(), expected)
+            store.respond(to: permission, in: chat, allow: true)
+            await run.value
+            let lookup = try XCTUnwrap(chat.bitwardenLookup)
+            XCTAssertEqual(lookup.query, permission.action.bitwardenQuery)
+            XCTAssertEqual(lookup.recordID, permission.recordID)
+        }
+        XCTAssertEqual(provider.requests.count, cases.count)
+        for request in provider.requests {
+            XCTAssertEqual(request.messages.map(\.role), ["system", "user"])
+            XCTAssertTrue(request.messages.compactMap(\.toolCalls).isEmpty)
+        }
+        let markdown = try await store.transcript(chat)
+        XCTAssertFalse(markdown.contains("model-only-site"))
+        let messages = try await store.database.messages(in: chat.id)
+        XCTAssertNil(try JSONEncoder().encode(messages).range(of: Data("model-only-site".utf8)))
+        store.newChat()
+        XCTAssertFalse(store.selected === chat)
+        XCTAssertNil(chat.bitwardenLookup)
+        XCTAssertNil(store.selected?.bitwardenLookup)
+        XCTAssertTrue(executor.actions.isEmpty)
+    }
+
+    func testBitwardenAsksForAnUnspecifiedSiteWithoutOpeningAnEmptyLookup() async throws {
+        let (store, chat) = try await launch(remote: true)
+        let examples = [("我的密码是什么？", "{}"), ("查一下密码", #"{"query":"model-only-site"}"#), ("What's my password?", "{}")]
+        for (question, arguments) in examples {
+            provider.queue([.calls([call(.openBitwarden, "lookup", arguments)])])
+            await (try send(store, chat, question)).value
+            XCTAssertEqual(chat.messages.last?.state, .complete)
+            XCTAssertTrue(chat.messages.last?.content.contains("网站或应用") == true)
+            XCTAssertNil(chat.approval)
+            XCTAssertNil(chat.bitwardenLookup)
+            XCTAssertNil(chat.messages.last?.toolRecords)
+        }
+        XCTAssertEqual(provider.requests.count, examples.count)
+        XCTAssertTrue(executor.actions.isEmpty)
+        let markdown = try await store.transcript(chat)
+        XCTAssertFalse(markdown.contains("model-only-site"))
+    }
+
+    func testBitwardenDenialAndRegenerationRequireFreshConsent() async throws {
+        let (store, chat) = try await launch()
+        provider.queue([.calls([call(.openBitwarden)])])
+        let denied = try send(store, chat, "GitHub 的密码是什么？")
+        let first = try await card(chat)
+        store.respond(to: first, in: chat, allow: false)
+        await denied.value
+        XCTAssertEqual(chat.messages.last?.state, .stopped)
+        XCTAssertEqual(chat.messages.last?.toolRecords?.map(\.state), [.denied])
+        XCTAssertNil(chat.bitwardenLookup)
+        XCTAssertEqual(provider.requests.count, 1)
+
+        provider.queue([.calls([call(.openBitwarden)])])
+        store.regenerate(chat)
+        let retry = try await card(chat)
+        XCTAssertNotEqual(first.recordID, retry.recordID)
+        store.respond(to: first, in: chat, allow: true)
+        XCTAssertTrue(chat.approval === retry)
+        XCTAssertNil(chat.bitwardenLookup)
+        store.respond(to: retry, in: chat, allow: true)
+        await chat.generation?.task?.value
+        XCTAssertEqual(chat.bitwardenLookup?.recordID, retry.recordID)
+        XCTAssertEqual(chat.messages.last?.toolRecords?.map(\.state), [.denied, .completed])
+        XCTAssertEqual(provider.requests.count, 2)
+        XCTAssertTrue(executor.actions.isEmpty)
+    }
+
+    func testBitwardenRejectsMixedBatchesAndInvalidArgumentsBeforeApproval() async throws {
+        let (store, chat) = try await launch()
+        let lookup = call(.openBitwarden, "lookup", #"{"query":"GitHub"}"#)
+        let invalid = call(.openBitwarden, "invalid", #"{"query":"GitHub","copy":true}"#)
+        for batch in [[call(.tasks), lookup], [lookup, call(.openTerminal)], [invalid]] {
+            provider.queue([.calls(batch)])
+            await (try send(store, chat, "GitHub 的密码是什么？")).value
+            XCTAssertEqual(chat.messages.last?.state, .failed)
+            XCTAssertEqual(chat.messages.last?.error, AIChatToolError.invalidCall.localizedDescription)
+            XCTAssertNil(chat.messages.last?.toolRecords)
+            XCTAssertNil(chat.approval)
+            XCTAssertNil(chat.bitwardenLookup)
+            XCTAssertTrue(executor.actions.isEmpty)
+        }
+    }
+
+    func testZIPPreviewAndCleanRequireSeparateSelectionsAndKeepFinderURLInMemoryOnly() async throws {
+        let (store, chat) = try await launch()
+        store.toolExecutor = try appExecutor()
 
         let folder = directory.appending(path: "private-zip-folder")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -754,7 +1071,6 @@ extension AIChatToolRunTests {
         XCTAssertEqual(status, 0, detail)
         let original = try Data(contentsOf: source)
 
-        chat.mode = .assistant
         provider.queue([.calls([call(.zipPreview, "preview")])])
         provider.queue([.calls([call(.zipClean, "clean")])])
         provider.queue([.text("已另存副本。")])

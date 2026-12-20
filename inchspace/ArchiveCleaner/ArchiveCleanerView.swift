@@ -44,7 +44,7 @@ import UniformTypeIdentifiers
 }
 
 struct ArchiveCleanerView: WorkspacePage {
-    @State private var queue = ArchiveCleaningQueue()
+    let queue: ArchiveCleaningQueue
 
     var pageContent: some View {
         ArchiveCleanerContent(queue: queue, batch: queue.batch)

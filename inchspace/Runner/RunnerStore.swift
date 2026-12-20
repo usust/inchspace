@@ -17,6 +17,10 @@ final class RunnerStore: ObservableObject {
     @Published private(set) var isDiscovering = false
     @Published private(set) var busyServiceIDs: Set<String> = []
     @Published var presentedError: RunnerPresentedError?
+    @Published var requestedLogTaskID: UUID?
+    @Published var requestedLocalServiceID: String?
+    @Published var requestedServiceLog: ServiceLogPresentation?
+    private(set) var serviceAttempts: [String: UUID] = [:]
 
     private let persistence: RunnerPersistence
     private let localServiceManager = LocalRunnerServiceManager()
@@ -29,6 +33,7 @@ final class RunnerStore: ObservableObject {
     }
     private var pendingRestarts: [UUID: PendingRestart] = [:]
     private var metricsTask: Task<Void, Never>?
+    private var busyPortByTask: [UUID: Int] = [:]
     private var hasBootstrapped = false
 
     init(persistence: RunnerPersistence = RunnerPersistence()) {
@@ -222,6 +227,7 @@ final class RunnerStore: ObservableObject {
     private func launch(_ task: RunnerTask, verifyDirectory: (URL) throws -> Void = { _ in }) throws {
         try validateLaunch(task)
         let id = task.id
+        busyPortByTask[id] = nil
         snapshots[id, default: RunnerTaskSnapshot(id: id)].state = .starting
         appendLog(id, "正在启动“\(task.name)”…", isError: false)
 
@@ -260,7 +266,7 @@ final class RunnerStore: ObservableObject {
             processes[id] = managed
             process.terminationHandler = { [weak self] process in
                 Task { @MainActor [weak self] in
-                    await self?.processDidExit(id, code: process.terminationStatus)
+                    await self?.processDidExit(task, code: process.terminationStatus)
                 }
             }
             try verifyDirectory(directoryURL)
@@ -273,11 +279,13 @@ final class RunnerStore: ObservableObject {
             snapshots[id]?.startedAt = Date()
             snapshots[id]?.lastExitCode = nil
             appendLog(id, "任务已开始运行。", isError: false)
+            notifyTaskStarted(task)
         } catch {
             processes[id]?.finishAccess()
             processes[id] = nil
             snapshots[id]?.state = .failed
             appendLog(id, error.localizedDescription, isError: true)
+            notifyTaskEnded(task, failed: true, sink: .shared)
             throw (error as? RunnerError) ?? RunnerError.processFailed(error.localizedDescription)
         }
     }
@@ -357,6 +365,7 @@ final class RunnerStore: ObservableObject {
     }
 
     func removeManagedService(_ service: RunnerService) {
+        serviceAttempts[service.id] = nil
         managedLocalServices.removeAll {
             $0.identifier == service.identifier && $0.kind == service.kind && $0.isSystemService == service.isSystemService
         }
@@ -370,7 +379,14 @@ final class RunnerStore: ObservableObject {
         }
     }
 
+    func beginServiceAttempt(_ id: String) -> UUID {
+        let token = UUID()
+        serviceAttempts[id] = token
+        return token
+    }
+
     func operateLocalService(_ service: RunnerService, action: RunnerServiceAction) async {
+        let attempt = beginServiceAttempt(service.id)
         busyServiceIDs.insert(service.id)
         defer { busyServiceIDs.remove(service.id) }
         do {
@@ -380,7 +396,11 @@ final class RunnerStore: ObservableObject {
             case .restart: try await localServiceManager.restart(service)
             }
             await refreshLocalServices()
-        } catch { present(error) }
+            notifyServiceEnded(service, action: action, attempt: attempt, failed: false, sink: .shared)
+        } catch {
+            present(error)
+            notifyServiceEnded(service, action: action, attempt: attempt, failed: true, sink: .shared)
+        }
     }
 
     func localServiceLogs(_ service: RunnerService) async -> String {
@@ -395,6 +415,7 @@ final class RunnerStore: ObservableObject {
 
     func deleteServer(_ id: UUID) {
         RunnerServerCredentialStore.deletePassword(for: id)
+        serviceAttempts = serviceAttempts.filter { !$0.key.hasPrefix("\(id):") }
         servers.removeAll { $0.id == id }
         remoteServices[id] = nil
         save()
@@ -407,6 +428,7 @@ final class RunnerStore: ObservableObject {
 
     func operateRemoteService(_ service: RunnerService, on server: RunnerServer, action: RunnerServiceAction) async {
         let busyID = "\(server.id):\(service.id)"
+        let attempt = beginServiceAttempt(busyID)
         busyServiceIDs.insert(busyID)
         defer { busyServiceIDs.remove(busyID) }
         do {
@@ -417,7 +439,11 @@ final class RunnerStore: ObservableObject {
             case .restart: try await manager.restart(service)
             }
             await refreshServer(server)
-        } catch { present(error) }
+            notifyServiceEnded(service, on: server, action: action, attempt: attempt, failed: false, sink: .shared)
+        } catch {
+            present(error)
+            notifyServiceEnded(service, on: server, action: action, attempt: attempt, failed: true, sink: .shared)
+        }
     }
 
     func remoteServiceLogs(_ service: RunnerService, on server: RunnerServer) async -> String {
@@ -503,6 +529,11 @@ final class RunnerStore: ObservableObject {
             let message = String(line)
             if snapshots[id]?.detectedWebURL == nil, let url = RunnerWebAddress.detectedURL(in: message) {
                 snapshots[id]?.detectedWebURL = url
+                notifyServiceReady(id, url: url, sink: .shared)
+            }
+            if PetAlertSink.shared.isEnabled(.portConflict), busyPortByTask[id] == nil,
+               let port = PetDeveloperSignals.portConflict(message, configured: tasks.first(where: { $0.id == id })?.port) {
+                busyPortByTask[id] = port
             }
             appendLog(id, message, isError: isError)
         }
@@ -517,7 +548,8 @@ final class RunnerStore: ObservableObject {
         }
     }
 
-    private func processDidExit(_ id: UUID, code: Int32) async {
+    private func processDidExit(_ task: RunnerTask, code: Int32) async {
+        let id = task.id
         guard let managed = processes[id] else { return }
         await managed.outputTask?.value
         await managed.errorTask?.value
@@ -531,6 +563,10 @@ final class RunnerStore: ObservableObject {
         let failed = code != 0 && !managed.stopRequested
         snapshots[id]?.state = failed ? .failed : .stopped
         appendLog(id, failed ? "任务异常结束（代码 \(code)）。" : "任务已停止。", isError: failed)
+        let port = busyPortByTask.removeValue(forKey: id)
+        if !managed.stopRequested {
+            notifyTaskEnded(task, failed: failed, busyPort: port, sink: .shared)
+        }
         if let target = pendingRestarts[id] {
             Task { @MainActor [weak self] in
                 do { try await Task.sleep(for: .milliseconds(250)) } catch { return }

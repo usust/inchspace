@@ -227,8 +227,11 @@ final class AIChatToolExecutor: AIChatToolExecuting {
     func execute(_ action: AIChatToolAction, target: AIChatToolTarget?) async throws -> AIChatToolOutput {
         try Task.checkCancellation()
         guard target?.matches(action.tool) ?? (action.tool.resource == .none) else { throw AIChatToolError.staleTarget }
-        guard action.tool == .port || action.port == nil else { throw AIChatToolError.invalidCall }
+        guard action.tool == .port || action.port == nil, action.bitwardenQuery == nil else { throw AIChatToolError.invalidCall }
         switch action.tool {
+        case .openBitwarden:
+            // Only the approved local card handles this tool. It has no shareable output.
+            throw AIChatToolError.invalidCall
         case .syncStatus, .syncDetail, .syncRun, .syncPause, .syncResume, .syncCancel:
             guard let sync else { throw AIChatToolError.unavailable }
             return try await sync.execute(action.tool, target: target)

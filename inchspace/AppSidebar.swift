@@ -1,21 +1,13 @@
 import SwiftUI
 
-/// Keep a tool opened from search, a menu, or another page visible even when it isn't pinned.
+/// Shortcuts stay in place while their pages are open, including during favorite reordering.
 struct WorkspaceSidebarItems {
     let shortcuts: [SidebarDestination]
     let favorites: [SidebarDestination]
-    let current: SidebarDestination?
 
-    init(selection: SidebarDestination?, pins: PinnedTools) {
-        let main: [SidebarDestination] = [.runner, .servers, .fileSync, .terminal]
+    init(pins: PinnedTools) {
         favorites = pins.destinations
-        shortcuts = main.filter { !pins.destinations.contains($0) }
-        if let selection, !SidebarDestination.workspaceItems.contains(selection),
-           !main.contains(selection), !favorites.contains(selection) {
-            current = selection
-        } else {
-            current = nil
-        }
+        shortcuts = favorites.contains(.runner) ? [] : [.runner]
     }
 }
 
@@ -23,6 +15,9 @@ struct AppSidebar: View {
     static let idealWidth: CGFloat = 230
 
     @Binding var selection: SidebarDestination?
+    let openPages: [SidebarDestination]
+    var reselectRequest = 0
+    let close: (SidebarDestination) -> Void
     @AppStorage(PinnedTools.storageKey) private var pins = PinnedTools()
     @State private var compact = false
     @Environment(\.overviewLibrary) private var library
@@ -33,10 +28,18 @@ struct AppSidebar: View {
         library.wrappedValue.isVisible ? nil : selection
     }
 
+    private var selectedPage: SidebarDestination? {
+        guard let activeTool, openPages.contains(activeTool) else { return nil }
+        return activeTool
+    }
+
     private var rowHeight: CGFloat { compact ? 33 : 38 }
+    private var headingHeight: CGFloat { compact ? 34 : 46 }
 
     var body: some View {
-        let items = WorkspaceSidebarItems(selection: selection, pins: pins)
+        let items = WorkspaceSidebarItems(pins: pins)
+        let shortcutHeight = CGFloat(items.shortcuts.count + items.favorites.count) * rowHeight
+            + (items.favorites.isEmpty ? 0 : headingHeight)
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
                 Image(nsImage: NSApplication.shared.applicationIconImage)
@@ -45,7 +48,7 @@ struct AppSidebar: View {
             }
             .padding(.horizontal, AppTokens.compactMargin).padding(.vertical, compact ? 9 : AppTokens.cardPadding)
             VStack(spacing: 0) {
-                ForEach(SidebarDestination.workspaceItems, content: row)
+                ForEach(SidebarDestination.workspaceItems) { row($0) }
                 navigationButton("全部工具", icon: "square.grid.2x2", selected: library.wrappedValue.isVisible) {
                     library.wrappedValue = OverviewLibraryState(browsing: true)
                 }
@@ -53,29 +56,22 @@ struct AppSidebar: View {
                 .accessibilityIdentifier("workspace.sidebar.library")
             }
             .padding(.horizontal, AppTokens.cardPadding)
-            ScrollViewReader { scroll in
-                List {
-                    ForEach(items.shortcuts, content: row)
-                    if !items.favorites.isEmpty {
-                        heading("收藏")
-                        ForEach(items.favorites, content: row)
-                            .onMove { offsets, index in pins.move(from: offsets, to: index) }
-                    }
-                    if let current = items.current {
-                        heading("当前工具")
-                        row(current)
-                    }
+            List {
+                ForEach(items.shortcuts) { row($0) }
+                if !items.favorites.isEmpty {
+                    heading("收藏")
+                    ForEach(items.favorites) { row($0) }
+                        .onMove { offsets, index in pins.move(from: offsets, to: index) }
                 }
-                .listStyle(.plain).scrollContentBackground(.hidden)
-                .environment(\.defaultMinListRowHeight, rowHeight - 1)
-                .padding(.horizontal, 8)
-                .onChange(of: activeTool, initial: true) { _, item in
-                    if let item, !SidebarDestination.workspaceItems.contains(item) { scroll.scrollTo(item) }
-                    else if let first = items.shortcuts.first ?? items.favorites.first { scroll.scrollTo(first, anchor: .top) }
-                }
-                .onChange(of: pins.rawValue) {
-                    if let activeTool, !SidebarDestination.workspaceItems.contains(activeTool) { scroll.scrollTo(activeTool) }
-                }
+            }
+            .listStyle(.plain).scrollContentBackground(.hidden)
+            .environment(\.defaultMinListRowHeight, rowHeight - 1)
+            .padding(.horizontal, 8)
+            .frame(maxHeight: openPages.isEmpty ? .infinity : shortcutHeight)
+            .layoutPriority(1)
+            if !openPages.isEmpty {
+                heading("已打开", count: openPages.count).padding(.horizontal, AppTokens.cardPadding)
+                openPageList.frame(minHeight: CGFloat(min(4, openPages.count)) * rowHeight)
             }
             navigationButton("设置", icon: "gearshape") { openSettings() }
                 .help("打开设置（⌘,）").padding(.horizontal, AppTokens.cardPadding).padding(.vertical, compact ? 5 : 10)
@@ -89,28 +85,63 @@ struct AppSidebar: View {
         .navigationSplitViewColumnWidth(min: 200, ideal: Self.idealWidth, max: 300)
     }
 
-    private func heading(_ title: String) -> some View {
-        Text(title).font(.callout.weight(.medium)).opacity(0.65)
-            .padding(.leading, 14).padding(.top, compact ? 6 : 12).frame(maxWidth: .infinity, alignment: .leading)
-            .overlay(alignment: .top) { Divider().padding(.horizontal, 12) }
-            .padding(.top, compact ? 6 : 12).accessibilityAddTraits(.isHeader)
-            .listRowSeparator(.hidden)
+    private var openPageList: some View {
+        ScrollViewReader { scroll in
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(openPages) { row($0, opened: true).id($0) }
+                }
+                .padding(.horizontal, AppTokens.cardPadding)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .onChange(of: selectedPage, initial: true) { _, page in
+                if let page { scroll.scrollTo(page) }
+            }
+            .onChange(of: reselectRequest) {
+                if let selectedPage { scroll.scrollTo(selectedPage) }
+            }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { _ in
+                if let selectedPage { scroll.scrollTo(selectedPage) }
+            }
+        }
     }
 
-    private func row(_ item: SidebarDestination) -> some View {
-        navigationButton(item.title, icon: rowSymbol(item), selected: activeTool == item,
-                         shortcut: item == .workspace ? "⇧⌘L" : nil) {
+    private func heading(_ title: String, count: Int? = nil) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            if let count { Text("\(count)").monospacedDigit() }
+        }
+        .font(.callout.weight(.medium)).opacity(0.65)
+        .padding(.horizontal, 14).padding(.bottom, 4).frame(height: headingHeight, alignment: .bottom)
+        .overlay(alignment: .top) { Divider().padding(.horizontal, 12).padding(.top, compact ? 6 : 12) }
+        .accessibilityElement(children: .combine).accessibilityAddTraits(.isHeader)
+        .listRowInsets(EdgeInsets()).listRowSeparator(.hidden)
+    }
+
+    private func row(_ item: SidebarDestination, opened: Bool = false) -> some View {
+        let selected = opened ? selectedPage == item : activeTool == item && selectedPage == nil
+        let id = opened ? "workspace.sidebar.open.\(item.rawValue)" : "workspace.sidebar.\(item.rawValue)"
+        return navigationButton(item.title, icon: rowSymbol(item), selected: selected,
+                                shortcut: !opened && item == .workspace ? "⇧⌘L" : nil,
+                                trailingInset: opened ? 36 : 12) {
             selection = item
         }
         .help(item.summary)
         .contextMenu { pinMenu(item) }
         .accessibilityActions { pinMenu(item) }
-        .accessibilityIdentifier("workspace.sidebar.\(item.rawValue)")
-        .id(item)
+        .accessibilityIdentifier(id)
+        .overlay(alignment: .trailing) {
+            if opened {
+                SidebarCloseButton(page: item, selected: selected) { close(item) }
+                    .padding(.trailing, 6)
+            }
+        }
     }
 
     private func navigationButton(_ title: String, icon: String, selected: Bool = false,
-                                  shortcut: String? = nil, action: @escaping () -> Void) -> some View {
+                                  shortcut: String? = nil, trailingInset: CGFloat = 12,
+                                  action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 10) {
                 Image(systemName: icon).frame(width: 20).font(.system(size: 17)).accessibilityHidden(true)
@@ -122,7 +153,8 @@ struct AppSidebar: View {
                 }
             }
             .foregroundStyle(selected ? .white : scheme == .dark ? Color.white.opacity(0.93) : Color.black.opacity(0.86))
-            .padding(.horizontal, 12).frame(maxWidth: .infinity, minHeight: rowHeight, alignment: .leading)
+            .padding(.leading, 12).padding(.trailing, trailingInset)
+            .frame(maxWidth: .infinity, minHeight: rowHeight, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(SidebarButtonStyle(selected: selected)).listRowInsets(EdgeInsets()).listRowSeparator(.hidden)
@@ -149,6 +181,29 @@ struct AppSidebar: View {
         case .hotspot: return "dot.radiowaves.left.and.right"
         default: return item.systemImage
         }
+    }
+}
+
+private struct SidebarCloseButton: View {
+    let page: SidebarDestination
+    let selected: Bool
+    let action: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    @State private var hovered = false
+
+    var body: some View {
+        let label = "关闭\(page.title)页面"
+        let tint: Color = selected || scheme == .dark ? .white : .black
+        Button(action: action) {
+            Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(tint.opacity(hovered || selected ? 1 : 0.63))
+                .frame(width: 24, height: 24)
+                .background(tint.opacity(hovered ? 0.16 : 0), in: .rect(cornerRadius: 6))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).onHover { hovered = $0 }
+        .accessibilityIdentifier("workspace.sidebar.close.\(page.rawValue)")
+        .accessibilityLabel(label).help(label)
     }
 }
 

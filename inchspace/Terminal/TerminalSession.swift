@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Darwin
 import SwiftTerm
 
 @MainActor
@@ -10,6 +11,10 @@ final class TerminalPane: ObservableObject, Identifiable {
     @Published fileprivate(set) var workingDirectory: String?
     @Published fileprivate(set) var lastError: String?
     fileprivate weak var owner: TerminalSession?
+    fileprivate var commandWatch: Task<Void, Never>?
+    fileprivate var connectionBegan: ContinuousClock.Instant?
+    fileprivate var awaitingRecovery = false
+    fileprivate var recoveryCheck: Task<Void, Never>?
 
     fileprivate init(id: UUID = UUID(), terminalView: LocalProcessTerminalView, kind: TerminalSessionKind) {
         self.id = id
@@ -90,6 +95,7 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     @Published private(set) var lastAICommand: String?
     @Published private(set) var lastAIExitCode: Int?
     var onAskAISelection: ((String, UUID) -> Void)?
+    var onReviewPane: ((UUID) -> Void)?
 
     private let configurationProvider: (String?) throws -> TerminalProcessConfiguration
     private weak var preferences: TerminalPreferences?
@@ -137,7 +143,8 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     func split(_ orientation: TerminalSplitOrientation) {
         let source = activePane
         let pane = makePane()
-        pane.workingDirectory = source.workingDirectory
+        // A new SSH login has its own remote working directory until it reports OSC 7.
+        if !kind.isRemote { pane.workingDirectory = source.workingDirectory }
         panes.append(pane)
         paneLayout = paneLayout.replacing(source.id, with: .split(orientation, .pane(source.id), .pane(pane.id)))
         maximizedPaneID = nil
@@ -173,19 +180,23 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     func pane(id: UUID) -> TerminalPane? { panes.first { $0.id == id } }
 
     fileprivate func startIfNeeded(_ pane: TerminalPane) {
-        guard startedPaneIDs.insert(pane.id).inserted else { return }
+        // The canvas queues startup on the next run loop. It may already be closed.
+        guard !closingPaneIDs.contains(pane.id), startedPaneIDs.insert(pane.id).inserted else { return }
         startProcess(pane)
     }
 
     fileprivate func reconnect(_ pane: TerminalPane, resetAttempts: Bool = true) {
-        guard kind.isRemote else { return }
+        guard kind.isRemote, !closingPaneIDs.contains(pane.id) else { return }
+        pane.recoveryCheck?.cancel()
+        pane.connectionBegan = nil
         if resetAttempts { reconnectAttempts[pane.id] = 0 }
-        reconnectTasks[pane.id]?.cancel()
+        reconnectTasks.removeValue(forKey: pane.id)?.cancel()
         closingPaneIDs.insert(pane.id)
-        pane.terminalView.terminate()
+        if pane.isRunning { pane.terminalView.terminate() }
         resources.removeValue(forKey: pane.id)?.finish()
         startedPaneIDs.insert(pane.id)
         pane.lastError = nil
+        pane.workingDirectory = nil
         pane.connectionState = .connecting
 
         let replacement = Self.makeTerminalView(preferences: preferences)
@@ -203,6 +214,8 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     }
 
     fileprivate func terminate(_ pane: TerminalPane) {
+        pane.commandWatch?.cancel()
+        pane.recoveryCheck?.cancel()
         closingPaneIDs.insert(pane.id)
         reconnectTasks.removeValue(forKey: pane.id)?.cancel()
         if pane.terminalView.process.running { pane.terminalView.terminate() }
@@ -234,7 +247,14 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     func run(command: String, completion: @escaping (Result<Int, Error>) -> Void) throws {
         guard activePane.isRunning else { throw TerminalAIError.sessionUnavailable }
         let commandID = UUID()
-        commandCompletions[commandID] = completion
+        let started = ContinuousClock.now
+        let watch = PetAlertSink.shared.isEnabled(.terminal)
+        commandCompletions[commandID] = { [weak self, weak pane = activePane] result in
+            if watch, case let .success(code) = result, let pane {
+                self?.notifyCommandEnded(in: pane, duration: started.duration(to: .now), exitCode: code)
+            }
+            completion(result)
+        }
         lastAICommand = command
         lastAIExitCode = nil
         let wrapped = "{\n\(command)\n}; __inchspace_ai_status=$?; printf '\\033]1337;inchspaceAIExit=\(commandID.uuidString):%s\\007' \"$__inchspace_ai_status\"\r"
@@ -340,20 +360,39 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
 
     func hostCurrentDirectoryUpdate(source: SwiftTerm.TerminalView, directory: String?) {
         guard let pane = pane(for: source) else { return }
-        pane.workingDirectory = directory.flatMap { URL(string: $0)?.path ?? $0 }
-        if pane.id == activePaneID { preferences?.remember(directory: directory) }
+        pane.workingDirectory = directory.flatMap { value in
+            if value.hasPrefix("/") { return value }
+            guard let url = URL(string: value), url.isFileURL, url.path.hasPrefix("/") else { return nil }
+            return url.path
+        }
+        if !kind.isRemote, pane.id == activePaneID { preferences?.remember(directory: directory) }
     }
 
     func processTerminated(source: SwiftTerm.TerminalView, exitCode: Int32?) {
         guard let pane = pane(for: source), !closingPaneIDs.contains(pane.id) else { return }
+        pane.commandWatch?.cancel()
         resources.removeValue(forKey: pane.id)?.finish()
         guard startedPaneIDs.contains(pane.id) else { return }
         if kind.isRemote {
+            pane.recoveryCheck?.cancel()
+            let wasConnected = pane.connectionState == .connected &&
+                pane.connectionBegan.map { $0.duration(to: .now) >= .seconds(3) } == true
+            pane.connectionBegan = nil
             pane.connectionState = exitCode == 0 ? .disconnected : .error
-            if let exitCode, exitCode != 0 {
-                pane.lastError = "SSH 进程已退出（代码 \(exitCode)）。"
+            if exitCode == 0 {
+                pane.awaitingRecovery = false
+            } else {
+                if let exitCode {
+                    // SwiftTerm's forkpty backend forwards the raw waitpid status.
+                    let code = exitCode > 255 ? exitCode >> 8 : exitCode
+                    pane.lastError = "SSH 进程已退出（代码 \(code)）。"
+                }
+                scheduleReconnectIfNeeded(pane)
+                if wasConnected {
+                    pane.awaitingRecovery = PetAlertSink.shared.isEnabled(.sshRecovered)
+                    notifySSHDisconnected(pane)
+                }
             }
-            scheduleReconnectIfNeeded(pane)
         } else {
             pane.connectionState = exitCode == 0 ? .disconnected : .error
         }
@@ -377,8 +416,8 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
             )
             if pane.terminalView.process.running {
                 if !kind.isRemote { pane.connectionState = .connected }
-                pane.focus()
             } else {
+                resources.removeValue(forKey: pane.id)?.finish()
                 pane.connectionState = .error
                 pane.lastError = "无法启动终端进程。"
             }
@@ -399,8 +438,9 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
         let delay = 3 * Int(pow(2.0, Double(attempt)))
         reconnectTasks[pane.id] = Task { [weak self, weak pane] in
             try? await Task.sleep(for: .seconds(delay))
-            guard !Task.isCancelled, let pane else { return }
-            self?.reconnect(pane, resetAttempts: false)
+            guard !Task.isCancelled, let self, let pane, pane.connectionState == .error,
+                  self.preferences?.automaticallyReconnect == true else { return }
+            self.reconnect(pane, resetAttempts: false)
         }
     }
 
@@ -419,10 +459,25 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
 
     private func configureTerminalCallbacks(for pane: TerminalPane) {
         guard let view = pane.terminalView as? SessionTerminalView else { return }
-        view.onDataReceived = { [weak self, weak pane] in
-            guard let self, let pane, self.kind.isRemote, pane.connectionState == .connecting else { return }
-            self.reconnectAttempts[pane.id] = 0
+        view.shouldRestoreFocus = { [weak self, weak view] in
+            guard let self, let view else { return false }
+            return self.terminalView === view && !self.closingPaneIDs.contains(self.activePaneID)
+        }
+        view.onDataReceived = { [weak self, weak pane, weak view] in
+            guard let self, let pane, self.kind.isRemote, pane.terminalView === view,
+                  !self.closingPaneIDs.contains(pane.id), pane.connectionState == .connecting else { return }
             pane.connectionState = .connected
+            pane.connectionBegan = .now
+            // A client can print an error before exiting. Count only a stable replacement as a recovery.
+            pane.recoveryCheck = Task { [weak self, weak pane, weak view = pane.terminalView] in
+                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                guard let self, let pane, let view, pane.terminalView === view,
+                      pane.isRunning, pane.connectionState == .connected else { return }
+                self.reconnectAttempts[pane.id] = 0
+                guard pane.awaitingRecovery else { return }
+                pane.awaitingRecovery = false
+                self.notifySSHRecovered(pane)
+            }
             self.objectWillChange.send()
         }
         view.onAskAI = { [weak self, weak pane] selection in
@@ -437,6 +492,38 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
         }
         view.onCommandSubmitted = { [weak self] command in
             self?.lastAICommand = command
+        }
+        if !kind.isRemote {
+            view.onReturn = { [weak self, weak pane] in
+                guard let pane else { return }
+                self?.watchForegroundJob(in: pane)
+            }
+        }
+    }
+
+    // Local job control gives the foreground process group to the command and
+    // returns it to the shell afterwards. No prompt parsing or shell injection.
+    private func watchForegroundJob(in pane: TerminalPane) {
+        guard PetAlertSink.shared.isEnabled(.terminal), pane.isRunning,
+              let process = pane.terminalView.process, process.childfd >= 0, process.shellPid > 0,
+              tcgetpgrp(process.childfd) == process.shellPid else { return }
+        pane.commandWatch?.cancel()
+        pane.commandWatch = Task { [weak self, weak pane, weak process] in
+            let start = ContinuousClock.now
+            var running = false
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(running ? 500 : 150)) } catch { return }
+                guard let pane, let process, pane.terminalView.process === process, process.running,
+                      PetAlertSink.shared.isEnabled(.terminal) else { return }
+                let foreground = tcgetpgrp(process.childfd)
+                guard foreground > 0 else { return }
+                let elapsed = start.duration(to: .now)
+                if foreground != process.shellPid { running = true }
+                else if running {
+                    self?.notifyCommandEnded(in: pane, duration: elapsed)
+                    return
+                } else if elapsed >= .seconds(1) { return }
+            }
         }
     }
 
@@ -480,10 +567,12 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
 }
 
 private final class SessionTerminalView: LocalProcessTerminalView {
+    var shouldRestoreFocus: (() -> Bool)?
     var onDataReceived: (() -> Void)?
     var onAskAI: ((String) -> Void)?
     var onCommandExit: ((UUID, Int) -> Void)?
     var onCommandSubmitted: ((String) -> Void)?
+    var onReturn: (() -> Void)?
     var automaticallyCopiesSelection = true
     var isProgrammaticAIWrite = false
     private(set) var recentOutput = ""
@@ -495,6 +584,18 @@ private final class SessionTerminalView: LocalProcessTerminalView {
     private var searchFieldTrackingArea: (NSSearchField, NSTrackingArea)?
 
     override var mouseDownCanMoveWindow: Bool { false }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil else { return }
+        // Switching tabs and reconnecting both mount an existing pane in a new view.
+        // Wait for SwiftUI to finish moving it, then respect the latest pane and any text editor.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let window = self.window, self.shouldRestoreFocus?() == true,
+                  !(window.firstResponder is NSText) else { return }
+            window.makeFirstResponder(self)
+        }
+    }
 
     override func layout() {
         super.layout()
@@ -513,6 +614,11 @@ private final class SessionTerminalView: LocalProcessTerminalView {
 
     override func send(source: SwiftTerm.Terminal, data: ArraySlice<UInt8>) {
         if !isProgrammaticAIWrite { captureSubmittedCommand(data) }
+        super.send(source: source, data: data)
+    }
+
+    override func send(source: SwiftTerm.TerminalView, data: ArraySlice<UInt8>) {
+        if !isProgrammaticAIWrite, data.contains(0x0d) || data.contains(0x0a) { onReturn?() }
         super.send(source: source, data: data)
     }
 

@@ -11,22 +11,32 @@ struct AIChatTranscript: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: AppTokens.pageMargin) {
-                    if let error = chat.loadError {
-                        AppBanner(error, severity: .error, retry: { loadOlder() })
-                    } else if chat.isLoading || chat.needsPage {
-                        ProgressView().controlSize(.small).frame(maxWidth: .infinity)
-                    } else if chat.hasOlder {
-                        Button("载入更早消息", systemImage: "chevron.up", action: loadOlder)
-                            .buttonStyle(.link).frame(maxWidth: .infinity)
-                    }
-                    ForEach(chat.messages) { message in
-                        AIChatMessageView(message: message, isLast: chat.messages.last?.id == message.id, files: chat.files) {
-                            store.regenerate(chat)
-                        } didRender: {
-                            alignAfterRendering(proxy)
+                VStack(alignment: .leading, spacing: AppTokens.pageMargin) {
+                    let lookup = chat.bitwardenLookup
+                    let inlineReply = lookup?.recordID != nil
+                    if !chat.messages.isEmpty || chat.needsPage {
+                        LazyVStack(alignment: .leading, spacing: AppTokens.pageMargin) {
+                            if let error = chat.loadError {
+                                AppBanner(error, severity: .error, retry: { loadOlder() })
+                            } else if chat.isLoading || chat.needsPage {
+                                ProgressView().controlSize(.small).frame(maxWidth: .infinity)
+                            } else if chat.hasOlder {
+                                Button("载入更早消息", systemImage: "chevron.up", action: loadOlder)
+                                    .buttonStyle(.link).frame(maxWidth: .infinity)
+                            }
+                            ForEach(chat.messages.dropLast(inlineReply ? 1 : 0)) { message in
+                                row(message, proxy: proxy)
+                            }
                         }
-                        .id(message.id)
+                    }
+                    // Scrolling a lazy row offscreen mustn't detach the active vault host
+                    // or trigger another search when that row is recycled.
+                    if let lookup {
+                        if inlineReply, let last = chat.messages.last {
+                            row(last, proxy: proxy)
+                        } else {
+                            AIChatBitwardenCard(lookup: lookup, chat: chat).id(lookup.id)
+                        }
                     }
                     Color.clear.frame(height: 1).id("latest")
                 }
@@ -52,6 +62,11 @@ struct AIChatTranscript: View {
                 followsLatest = true
                 proxy.scrollTo("latest", anchor: .bottom)
             }
+            .onChange(of: chat.bitwardenLookup?.id) { _, id in
+                guard id != nil else { return }
+                followsLatest = true
+                alignAfterRendering(proxy)
+            }
             .overlay(alignment: .bottom) {
                 if !followsLatest {
                     Button("回到最新消息", systemImage: "arrow.down") {
@@ -63,6 +78,15 @@ struct AIChatTranscript: View {
                 }
             }
         }
+    }
+
+    private func row(_ message: AIChatMessage, proxy: ScrollViewProxy) -> some View {
+        AIChatMessageView(message: message, isLast: chat.messages.last?.id == message.id, chat: chat) {
+            store.regenerate(chat)
+        } didRender: {
+            alignAfterRendering(proxy)
+        }
+        .id(message.id)
     }
 
     // When reopening a conversation, earlier answers can finish rendering after the newest
@@ -86,7 +110,7 @@ struct AIChatTranscript: View {
 struct AIChatMessageView: View {
     let message: AIChatMessage
     let isLast: Bool
-    var files: [UUID: URL] = [:]
+    let chat: AIChatSession
     let regenerate: () -> Void
     let didRender: () -> Void
     @State private var hovered = false
@@ -112,7 +136,8 @@ struct AIChatMessageView: View {
     }
 
     private var answer: some View {
-        let records = message.toolRecords ?? []
+        let lookup = isLast ? chat.bitwardenLookup : nil
+        let records = (message.toolRecords ?? []).filter { $0.id != lookup?.recordID }
         let waiting = records.last?.state == .waiting || records.last?.sharing == .pending
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
@@ -130,17 +155,15 @@ struct AIChatMessageView: View {
                 }
             }
             if !records.isEmpty {
-                AIChatToolHistory(records: records, files: files)
+                AIChatToolHistory(records: records, files: chat.files, chat: chat, replySequence: message.sequence)
                     .onChange(of: records) { _, _ in didRender() }
                     .onAppear(perform: didRender)
             }
-            if message.answeredWithoutTools == true {
-                Label("本次回答未调用应用工具", systemImage: "info.circle")
-                    .font(.callout).foregroundStyle(.secondary)
-                    .help("模型仅生成了文字，未查询最新状态或执行操作。")
-                    .accessibilityIdentifier("aiChat.noToolCall")
-            }
             if !message.content.isEmpty { AIChatMarkdownView(text: message.content, didRender: didRender) }
+            if let lookup, let recordID = lookup.recordID, message.toolRecords?.last?.id == recordID {
+                AIChatBitwardenCard(lookup: lookup, chat: chat)
+                    .id(lookup.id)
+            }
             if let error = message.error {
                 Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary).font(.callout)
             }
@@ -151,7 +174,7 @@ struct AIChatMessageView: View {
                     AppCopyButton("复制回答", text: { message.content }).labelStyle(.iconOnly)
                         .opacity(hovered || isLast ? 1 : 0)
                 }
-                if isLast && message.state != .generating {
+                if isLast && message.state != .generating && !message.isLocalBitwardenReply {
                     let retry = message.state != .complete
                     Button(retry ? "重试" : "重新生成", systemImage: "arrow.clockwise", action: regenerate)
                         .help(retry ? "重试上次提问" : "替换最后一次回答")
@@ -159,6 +182,12 @@ struct AIChatMessageView: View {
                 }
                 if let model = message.model {
                     Text(model).lineLimit(1).truncationMode(.middle).help([message.provider, model].compactMap { $0 }.joined(separator: " · "))
+                }
+                if message.answeredWithoutTools == true {
+                    Text("未调用工具").font(.caption).fixedSize()
+                        .help("模型仅生成了文字，未查询最新状态或执行操作。")
+                        .accessibilityLabel("本次回答未调用应用工具")
+                        .accessibilityIdentifier("aiChat.noToolCall")
                 }
             }
             .font(.callout).foregroundStyle(.secondary).buttonStyle(.plain)

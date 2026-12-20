@@ -28,6 +28,8 @@ nonisolated struct XenAlertEvent: Codable, Identifiable {
 /// Sampling gaps never imply recovery. Events stay scoped to pool UUID, resource UUID and rule.
 @MainActor
 final class XenAlertCenter: ObservableObject {
+    static let didRaiseAlert = Notification.Name("inchspace.XenAlertCenter.didRaiseAlert")
+    @Published var requestedHistoryEvent: UUID?
     @Published private(set) var rules: [XenAlertRule] = []
     @Published private(set) var events: [XenAlertEvent] = []
     @Published var error: String?
@@ -119,8 +121,12 @@ final class XenAlertCenter: ObservableObject {
             do {
                 try persist(rules: rules, events: events)
                 let configuration = notificationConfiguration
+                let raised = events.filter { !previousEvents.contains($0.id) && $0.recoveredAt == nil }
+                for event in raised {
+                    NotificationCenter.default.post(name: Self.didRaiseAlert, object: self, userInfo: ["event": event])
+                }
                 if configuration.mailEnabled || configuration.webhookEnabled {
-                    for event in events where !previousEvents.contains(event.id) && event.recoveredAt == nil {
+                    for event in raised {
                         Task {
                             let status: String
                             do {
@@ -163,11 +169,17 @@ final class XenAlertCenter: ObservableObject {
 
 struct XenAlertsView: View {
     @ObservedObject var center: XenAlertCenter
+    var focusedEventID: UUID?
     @Environment(\.dismiss) private var dismiss
     @State private var editing: XenAlertRule?
     @State private var showsEditor = false
     @State private var showsNotifications = false
     @State private var showsHistory = false
+
+    private var history: [XenAlertEvent] {
+        guard let focusedEventID, let event = center.events.first(where: { $0.id == focusedEventID }) else { return center.events }
+        return [event] + center.events.filter { $0.id != focusedEventID }
+    }
 
     var body: some View {
         AppEditorSheet("告警与规则", width: AppTokens.sheetWide) {
@@ -191,7 +203,7 @@ struct XenAlertsView: View {
                             if center.events.isEmpty {
                                 ContentUnavailableView("暂无告警", systemImage: "bell")
                             }
-                            ForEach(center.events) { event in
+                            ForEach(history) { event in
                                 HStack {
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text(event.title).font(.callout.weight(.medium))
@@ -233,6 +245,7 @@ struct XenAlertsView: View {
             Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
         }
 
+        .onAppear { if focusedEventID != nil { showsHistory = true } }
         .sheet(isPresented: $showsNotifications) { XenNotificationEditor(center: center) }
         .sheet(isPresented: $showsEditor) { XenAlertRuleEditor(center: center, initial: editing ?? XenAlertRule()) }
     }

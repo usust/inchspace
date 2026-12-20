@@ -4,6 +4,18 @@
 <dict>
 	<key>LSMultipleInstancesProhibited</key>
 	<true/>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>桌面宠物需要访问「邮件」来显示新邮件的发件人和主题，并按你的点击打开邮件或将邮件移到废纸篓。</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>桌面宠物会读取即将开始的日程，提醒你并提供加入会议的按钮。</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>桌面宠物会显示到期提醒，并按你的点击将对应事项标记为完成。</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>桌面宠物会在新文件下载完成后提醒你，方便你打开或整理文件。</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>桌面宠物会识别新保存的截图，方便你预览、复制和翻译。</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>桌面宠物会在移动磁盘接入时提醒你，并按你的点击打开或推出磁盘。</string>
 	<key>NSServices</key>
 	<array>
 		<dict>
@@ -19,6 +31,22 @@
 	</array>
 	<key>UTExportedTypeDeclarations</key>
 	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>vip.lylab.inchspace.local-files</string>
+			<key>UTTypeDescription</key>
+			<string>寸空间本机文件选择</string>
+			<key>UTTypeConformsTo</key>
+			<array><string>public.json</string></array>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>vip.lylab.inchspace.remote-files</string>
+			<key>UTTypeDescription</key>
+			<string>寸空间远程文件选择</string>
+			<key>UTTypeConformsTo</key>
+			<array><string>public.json</string></array>
+		</dict>
 		<dict>
 			<key>UTTypeIdentifier</key>
 			<string>vip.lylab.inchspace.tool</string>

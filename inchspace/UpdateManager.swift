@@ -5,6 +5,7 @@
 //  Owns the single Sparkle controller for the complete application lifetime.
 //
 
+import AppKit
 import Combine
 import Foundation
 import Sparkle
@@ -20,6 +21,7 @@ final class UpdateManager: ObservableObject {
     @Published private(set) var automaticallyChecksForUpdates = false
 
     private let updaterController: SPUStandardUpdaterController?
+    private let updateAlerts = UpdateAlertDelegate()
 
     var updater: SPUUpdater? {
         updaterController?.updater
@@ -37,7 +39,7 @@ final class UpdateManager: ObservableObject {
 
         let controller = SPUStandardUpdaterController(
             startingUpdater: true,
-            updaterDelegate: nil,
+            updaterDelegate: updateAlerts,
             userDriverDelegate: nil
         )
         updaterController = controller
@@ -71,5 +73,29 @@ final class UpdateManager: ObservableObject {
         }
 
         return true
+    }
+}
+
+@MainActor
+private final class UpdateAlertDelegate: NSObject, SPUUpdaterDelegate {
+    private var announcedVersion: String?
+    private var ready: AnyCancellable?
+
+    func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
+        guard PetAlertSink.shared.isEnabled(.updates), item.versionString != announcedVersion else { return }
+        let version = item.displayVersionString
+        announcedVersion = item.versionString
+        // Sparkle may still be downloading. Its own driver handles skip, installation and re-launch.
+        ready = updater.publisher(for: \.canCheckForUpdates, options: [.initial, .new])
+            .first(where: { $0 }).sink { [weak updater] _ in
+                PetAlertSink.shared.post(PetAlert(
+                    kind: .updates, title: "寸空间有新版本", detail: "版本 \(version)", mood: .success,
+                    actions: [PetAlertAction("查看更新") { [weak updater] in
+                        guard let updater, updater.canCheckForUpdates else { return }
+                        NSApp.activate()
+                        updater.checkForUpdates()
+                    }], isValid: { [weak updater] in updater?.canCheckForUpdates == true }
+                ))
+            }
     }
 }

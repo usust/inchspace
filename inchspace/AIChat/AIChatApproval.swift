@@ -141,8 +141,10 @@ extension AIChatStore {
         try validate(run)
         let card = AIChatApproval(request: run.request, recordID: recordID, action: action, model: run.model, preview: preview)
         run.chat.approval = card
+        run.request.setPetPhase(.waiting, in: run.chat)
         let decision = await card.wait(timeout: approvalTimeout)
         if run.chat.approval === card { run.chat.approval = nil }
+        run.request.setPetPhase(.thinking, in: run.chat)
         try validate(run)
         switch decision {
         case .expired: throw AIChatToolError.timeout

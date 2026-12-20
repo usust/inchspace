@@ -26,9 +26,50 @@ nonisolated struct SleepConfiguration: Sendable {
     var batteryDisplay = 5
     var powerSleep = 0
     var powerDisplay = 10
+    var hasBattery = true
+    var screenSaver = ScreenSaverDelay()
 
-    var commands: String {
-        "sudo pmset -b sleep \(batterySleep) displaysleep \(batteryDisplay)\nsudo pmset -c sleep \(powerSleep) displaysleep \(powerDisplay)\npmset -g custom"
+    var screenSaverWarning: String? {
+        guard let seconds = screenSaver.seconds ?? screenSaver.inheritedSeconds, seconds > 0 else { return nil }
+        let sources = [("电池供电", hasBattery ? batteryDisplay : 0), ("接通电源", powerDisplay)].compactMap { name, minutes in
+            minutes > 0 && minutes <= seconds / 60 ? name : nil
+        }
+        guard !sources.isEmpty else { return nil }
+        return "\(sources.joined(separator: "和"))时，屏幕可能在屏保启动前休眠。"
+    }
+
+    private func powerArguments(from current: Self?) -> [String] {
+        var commands: [String] = []
+        func append(_ source: String, sleep: KeyPath<Self, Int>, display: KeyPath<Self, Int>) {
+            var fields = [source]
+            if self[keyPath: sleep] != current?[keyPath: sleep] { fields.append("sleep \(self[keyPath: sleep])") }
+            if self[keyPath: display] != current?[keyPath: display] { fields.append("displaysleep \(self[keyPath: display])") }
+            if fields.count > 1 { commands.append(fields.joined(separator: " ")) }
+        }
+        if hasBattery { append("-b", sleep: \.batterySleep, display: \.batteryDisplay) }
+        append("-c", sleep: \.powerSleep, display: \.powerDisplay)
+        return commands
+    }
+
+    func commands(from current: Self?) -> String {
+        var lines = powerArguments(from: current).map { "sudo pmset \($0)" }
+        if !lines.isEmpty { lines.append("pmset -g custom") }
+        if screenSaver.access == .editable, screenSaver.seconds != current?.screenSaver.seconds {
+            lines.append(screenSaver.command)
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// Keep pending edits after an error without turning unrelated system changes into edits.
+    func keepingEdits(from original: Self, to requested: Self) -> Self {
+        var draft = self
+        for field in [\Self.batterySleep, \.batteryDisplay, \.powerSleep, \.powerDisplay] {
+            if original[keyPath: field] != requested[keyPath: field] { draft[keyPath: field] = requested[keyPath: field] }
+        }
+        if screenSaver.access == .editable, requested.screenSaver.seconds != original.screenSaver.seconds {
+            draft.screenSaver.seconds = requested.screenSaver.seconds
+        }
+        return draft
     }
 
     /// pmset may omit a power source or an individual field. Only the settings editor needs defaults.
@@ -63,7 +104,8 @@ nonisolated struct SleepConfiguration: Sendable {
         return SleepConfiguration(batterySleep: times.battery.sleep ?? defaults.batterySleep,
                                   batteryDisplay: times.battery.display ?? defaults.batteryDisplay,
                                   powerSleep: times.power.sleep ?? defaults.powerSleep,
-                                  powerDisplay: times.power.display ?? defaults.powerDisplay)
+                                  powerDisplay: times.power.display ?? defaults.powerDisplay,
+                                  hasBattery: times.battery.sleep != nil || times.battery.display != nil)
     }
 
     static func loadOutput() throws -> String {
@@ -72,17 +114,34 @@ nonisolated struct SleepConfiguration: Sendable {
         return output
     }
 
-    static func load() throws -> SleepConfiguration { try parse(loadOutput()) }
+    static func load() throws -> SleepConfiguration {
+        var settings = try parse(loadOutput())
+        settings.screenSaver = ScreenSaverPreferences.system.load()
+        return settings
+    }
 
-    func apply() throws {
-        guard [batterySleep, batteryDisplay, powerSleep, powerDisplay].allSatisfy({ (0...1440).contains($0) }) else {
-            throw SystemToolError(message: "睡眠时间必须在 0 到 1440 分钟之间。")
+    func apply(from current: Self, preferences: ScreenSaverPreferences = .system,
+               run: (String, [String]) throws -> (Int32, String) = SystemToolCommand.run) throws {
+        let changesScreenSaver = screenSaver.seconds != current.screenSaver.seconds
+        if changesScreenSaver, current.screenSaver.access != .editable {
+            throw SystemToolError(message: "当前无法修改屏保启动时间，请重新读取配置。")
         }
-        // Only validated integers enter this fixed administrator command.
-        let command = "/usr/bin/pmset -b sleep \(batterySleep) displaysleep \(batteryDisplay) && /usr/bin/pmset -c sleep \(powerSleep) displaysleep \(powerDisplay)"
-        let script = "do shell script \"\(command)\" with administrator privileges"
-        let (status, output) = try SystemToolCommand.run("/usr/bin/osascript", ["-e", script])
-        guard status == 0 else { throw SystemToolError(message: output.contains("-128") ? "已取消授权。" : output) }
+        let arguments = powerArguments(from: current)
+        if !arguments.isEmpty {
+            if changesScreenSaver { try preferences.validate(screenSaver.seconds) }
+            guard [batterySleep, batteryDisplay, powerSleep, powerDisplay].allSatisfy({ (0...1440).contains($0) }) else {
+                throw SystemToolError(message: "睡眠时间必须在 0 到 1440 分钟之间。")
+            }
+            // Only validated integers enter this fixed administrator command.
+            let command = arguments.map { "/usr/bin/pmset \($0)" }.joined(separator: " && ")
+            let script = "do shell script \"\(command)\" with administrator privileges"
+            let (status, output) = try run("/usr/bin/osascript", ["-e", script])
+            guard status == 0 else { throw SystemToolError(message: output.contains("-128") ? "已取消授权。" : output) }
+        }
+        // Save as the signed-in user, and only after any administrator prompt succeeds.
+        if changesScreenSaver {
+            try preferences.save(screenSaver.seconds)
+        }
     }
 }
 

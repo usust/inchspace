@@ -5,6 +5,7 @@ import Foundation
 final class PythonEnvironmentStore: ObservableObject {
     @Published private(set) var environments: [PythonEnvironment] = []
     @Published var errorMessage: String?
+    @Published var requestedEnvironment: UUID?
     private let fileURL: URL
     private var loadFailed = false
 

@@ -20,6 +20,11 @@ final class FileSyncStore: ObservableObject {
     @Published var errorMessage: String?
     @Published var showsEditor = false
     @Published var requestedServerID: UUID?
+    struct ReviewRequest: Equatable {
+        let id: UUID
+        let retry: Bool
+    }
+    @Published var requestedReview: ReviewRequest?
     var requestedRemotePath = ""
     @Published private(set) var pendingTrust: PendingHostTrust?
     private var trustTaskID: UUID?
@@ -37,9 +42,12 @@ final class FileSyncStore: ObservableObject {
     private var retryCounts: [UUID: Int] = [:]
     private var needsFollowup: Set<UUID> = []
     private let fileURL: URL
+    private let alerts: PetAlertSink?
     private let transport: @MainActor (String) -> any FileSyncTransport
 
-    init(fileURL: URL? = nil, transport: @escaping @MainActor (String) -> any FileSyncTransport = { RemoteFileService(controlSuffix: $0) }) {
+    init(fileURL: URL? = nil, alerts: PetAlertSink? = nil,
+         transport: @escaping @MainActor (String) -> any FileSyncTransport = { RemoteFileService(controlSuffix: $0) }) {
+        self.alerts = alerts
         self.transport = transport
         self.fileURL = fileURL ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("vip.lylab.inchspace/file-sync.json")
@@ -178,7 +186,7 @@ final class FileSyncStore: ObservableObject {
             }
         }
         let interval = task.mode == .realtime ? 60 : task.interval
-        if task.lastAttempt.map({ Date().timeIntervalSince($0) >= interval }) ?? true { run(task.id) }
+        if task.lastAttempt.map({ Date().timeIntervalSince($0) >= interval }) ?? true { run(task.id, automatic: true) }
     }
 
     private func stopWatching(_ id: UUID) {
@@ -200,7 +208,7 @@ final class FileSyncStore: ObservableObject {
 
     private func requestEventSync(_ id: UUID) {
         if running.contains(id) { needsFollowup.insert(id) }
-        else { run(id) }
+        else { run(id, automatic: true) }
     }
 
     private func startWatching(_ task: FileSyncTask) {
@@ -263,7 +271,7 @@ final class FileSyncStore: ObservableObject {
         }
     }
 
-    @discardableResult func run(_ id: UUID, approved: FileSyncTransferTarget? = nil) -> Task<Void, Error>? {
+    @discardableResult func run(_ id: UUID, approved: FileSyncTransferTarget? = nil, automatic: Bool = false) -> Task<Void, Error>? {
         // Watcher events and queued follow-ups cannot resubmit a pending host review.
         guard id != trustTaskID, !running.contains(id), let task = tasks.first(where: { $0.id == id }),
               let manager else { return nil }
@@ -283,7 +291,7 @@ final class FileSyncStore: ObservableObject {
                 running.remove(id); workers[id] = nil; cancellations[id] = nil; transferIDs[id] = nil
                 if needsFollowup.remove(id) != nil,
                    tasks.contains(where: { $0.id == id && $0.enabled && $0.mode == .realtime }) {
-                    run(id)
+                    run(id, automatic: true)
                 }
             }
             do {
@@ -315,10 +323,17 @@ final class FileSyncStore: ObservableObject {
                 let output = try await service.synchronize(source, to: destination, cancellation: cancellation)
                 try Task.checkCancellation()
                 update(id) { $0.lastSuccess = Date(); $0.log = "同步完成\n" + output }
+                let sink = alerts ?? .shared
+                if sink.isEnabled(.fileSync), !automatic || task.lastFailure != nil || Self.hasSyncChanges(output) {
+                    notifySyncEnded(id, succeeded: true, recovered: automatic && task.lastFailure != nil, sink: sink)
+                }
             } catch {
                 if Task.isCancelled { update(id) { $0.log = "同步已取消，下次将继续增量同步。" }; throw CancellationError() }
                 recordTrust(error, for: id, approved: approved)
                 update(id) { $0.log = "同步失败：\(error.localizedDescription)" }
+                if !automatic || task.lastFailure != error.localizedDescription || isAwaitingTrust(id) {
+                    notifySyncEnded(id, succeeded: false, sink: alerts ?? .shared)
+                }
                 throw error
             }
         }

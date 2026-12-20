@@ -3,9 +3,16 @@ import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
 
+private extension UTType {
+    static let localPaneFiles = UTType(exportedAs: "vip.lylab.inchspace.local-files", conformingTo: .json)
+    static let remotePaneFiles = UTType(exportedAs: "vip.lylab.inchspace.remote-files", conformingTo: .json)
+}
+
 struct RemoteFileView: WorkspacePage {
     @ObservedObject var model: RemoteFileViewModel
+    @ObservedObject var workspace: RemoteFileWorkspace
     @ObservedObject var serverManager: ServerManager
+    let openSSH: (Server) -> Void
     @State private var localPathInput = ""
     @State private var remotePathInput = ""
     @State private var editsLocalPath = false
@@ -15,13 +22,16 @@ struct RemoteFileView: WorkspacePage {
     @State private var actionFeedback: String?
     @State private var previewURL: URL?
     @State private var fileToOpen: FileItem?
-    @StateObject private var deletion = AppBatchOperation<String>()
-    @SceneSelection<String>("remoteFiles.localSelection") private var savedLocalSelection
-    @SceneSelection<String>("remoteFiles.remoteSelection") private var savedRemoteSelection
-    @SceneStorage("remoteFiles.selectionServer") private var savedServer = ""
-    @SceneStorage("remoteFiles.localPane") private var showsLocalPane = true
-    @State private var localSort = [KeyPathComparator(\FileItem.name, comparator: .localizedStandard)]
-    @State private var remoteSort = [KeyPathComparator(\FileItem.name, comparator: .localizedStandard)]
+    @ObservedObject private var deletion: AppBatchOperation<String>
+
+    init(model: RemoteFileViewModel, workspace: RemoteFileWorkspace, serverManager: ServerManager, openSSH: @escaping (Server) -> Void) {
+        self.model = model
+        self.workspace = workspace
+        self.serverManager = serverManager
+        self.openSSH = openSSH
+        self.deletion = model.deletion
+    }
+
     @FocusState private var tableFocus: Bool?
     @Environment(\.openDestination) private var openDestination
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -30,19 +40,26 @@ struct RemoteFileView: WorkspacePage {
         fileDialogs
         .onChange(of: model.showsHiddenFiles) { _, _ in model.refreshLocal(); Task { await model.refreshRemote() } }
         .appCommands {
+            AppCommand("新建 SFTP 标签页", key: "t", action: workspace.newTab)
+            AppCommand("关闭当前 SFTP 标签页", key: "w", modifiers: [.command, .shift]) { workspace.requestClose(model) }
+            AppCommand("上一个 SFTP 标签页", key: "[", modifiers: [.command, .shift]) { workspace.selectRelative(-1) }
+            AppCommand("下一个 SFTP 标签页", key: "]", modifiers: [.command, .shift]) { workspace.selectRelative(1) }
             if !model.recentTrash.isEmpty && !deletion.running { AppCommand("撤销移到废纸篓（\(model.recentTrash.count) 项）", action: undoTrash) }
             AppCommand("在终端中打开本地目录", action: openLocalTerminal)
-            if model.connectionState == .connected { AppCommand("为当前目录创建同步任务…", action: createSync) }
+            if canCreateSync { AppCommand("为当前目录创建同步任务…", action: createSync) }
             if !activeItems.isEmpty { AppCommand("复制所选路径列表") { copy(activeItems.map(\.path).joined(separator: "\n")) } }
-            AppCommand("编辑路径…", key: "l") { editPath(local: tableFocus ?? showsLocalPane) }
+            AppCommand("编辑路径…", key: "l") { editPath(local: tableFocus ?? model.showsLocalPane) }
             AppCommand("刷新目录", key: "r") { model.refreshLocal(); Task { await model.refreshRemote() } }
-            AppCommand("新建文件夹…", key: "n") { model.promptForNewDirectory(isLocal: (tableFocus ?? showsLocalPane) || model.connectionState != .connected) }
+            if localActive || model.connectionState != .connected || canUpload {
+                AppCommand("新建文件夹…", key: "n") { model.promptForNewDirectory(isLocal: localActive || model.connectionState != .connected) }
+            }
             AppCommand("显示或隐藏传输队列", key: "i", modifiers: [.command, .option]) { model.showsTransfers.toggle() }
             AppCommand("显示或隐藏隐藏文件") { model.showsHiddenFiles.toggle() }
             AppCommand("管理服务器…") { openDestination(.servers) }
             if model.connectionState == .connected {
-                AppCommand("断开连接") { model.disconnect() }
-                if !model.isRemoteLoading { AppCommand("上传公钥…", action: choosePublicKey) }
+                if let selectedServer { AppCommand("打开 SSH 终端 · \(selectedServer.name)") { openSSH(selectedServer) } }
+                AppCommand("断开连接") { model.requestConnection(to: nil, credential: nil) }
+                if canUseSavedServer { AppCommand("上传公钥…", action: choosePublicKey) }
             }
             for server in serverManager.servers {
                 AppCommand("连接 · \(server.name)") { connect(server) }
@@ -50,11 +67,37 @@ struct RemoteFileView: WorkspacePage {
         }
         .onChange(of: model.connectionGeneration) { _, _ in fileToOpen = nil }
         .onChange(of: model.remotePath) { _, _ in fileToOpen = nil }
-        .onChange(of: tableFocus) { _, local in if let local { showsLocalPane = local } }
+        .onChange(of: model.requestsRemotePane, initial: true) { _, requested in
+            guard requested else { return }
+            model.requestsRemotePane = false
+            model.showsLocalPane = false
+            tableFocus = false
+        }
+        .onChange(of: model.requestedRemoteFile, initial: true) { _, file in
+            guard file != nil else { return }
+            model.showsLocalPane = false
+            tableFocus = false
+        }
+        .onChange(of: tableFocus) { _, local in if let local { model.showsLocalPane = local } }
+        .onChange(of: deletion.running) { wasRunning, running in
+            if wasRunning && !running { tableFocus = deletion.title != "删除远程项目" }
+        }
     }
 
     private var fileDialogs: some View {
         presentedFiles
+        .confirmationDialog("当前连接还有未完成的任务", isPresented: Binding(
+            get: { model.pendingConnectionChange != nil },
+            set: { if !$0 { model.pendingConnectionChange = nil } }
+        ), titleVisibility: .visible, presenting: model.pendingConnectionChange) { request in
+            Button(request.server == nil ? "断开连接" : "切换服务器") {
+                model.confirmConnectionChange(request)
+            }
+            Button("保持连接", role: .cancel) { model.pendingConnectionChange = nil }
+        } message: { request in
+            let action = request.server.map { "切换到“\($0.name)”" } ?? "断开连接"
+            Text("\(action)后会保留可续传的任务。重连原服务器后，传输中和排队的文件会自动继续。其他任务将停止，正在替换的文件会继续收尾，编辑副本保留在本机。")
+        }
         .confirmationDialog("永久删除 \(model.pendingRemoteDeletion.count) 个远程项目？", isPresented: Binding(get: { !model.pendingRemoteDeletion.isEmpty }, set: { if !$0 { model.pendingRemoteDeletion = [] } }), titleVisibility: .visible, presenting: model.pendingRemoteDeletion) { targets in
             Button("永久删除", role: .destructive) { delete(targets, local: false) }
             Button("取消", role: .cancel) { model.pendingRemoteDeletion = [] }
@@ -71,24 +114,14 @@ struct RemoteFileView: WorkspacePage {
         .confirmationDialog(fileToOpen.map { "下载并打开“\($0.name)”？" } ?? "打开远程文件", isPresented: Binding(get: { fileToOpen != nil }, set: { if !$0 { fileToOpen = nil } }), titleVisibility: .visible, presenting: fileToOpen) { item in
             Button("下载并打开") { model.download([item], opensFile: true) }
         } message: { _ in Text("文件将保存到 \(model.localPath)，下载完成后使用默认应用打开。") }
-        .sheet(item: $model.pendingTrust) { request in trustSheet(request) }
-        .sheet(item: $model.pendingConflict, onDismiss: model.conflictSheetDismissed) { conflict in conflictSheet(conflict) }
+        .sheet(item: $model.pendingTrust) { request in trustSheet(request).interactiveDismissDisabled() }
+        .sheet(item: $model.pendingConflict, onDismiss: model.conflictSheetDismissed) { conflict in TransferConflictSheet(model: model, conflict: conflict).id(conflict.id) }
         .sheet(item: $model.fileNamePrompt) { prompt in fileNameSheet(prompt) }
     }
 
     private var fileWorkspace: some View {
         filePanes
         .quickLookPreview($previewURL, in: model.selectedLocalItems.map { URL(fileURLWithPath: $0.path) })
-        .onAppear { model.selectedLocalIDs = savedLocalSelection.intersection(model.localItems.map(\.id)) }
-        .onChange(of: model.selectedLocalIDs) { _, ids in savedLocalSelection = ids }
-        .onChange(of: model.remoteItems, initial: true) { _, items in
-            if model.connectionState == .connected, savedServer == model.selectedServerID?.uuidString {
-                model.selectedRemoteIDs.formUnion(savedRemoteSelection.intersection(items.map(\.id)))
-            }
-        }
-        .onChange(of: model.selectedRemoteIDs) { _, ids in
-            if model.connectionState == .connected { savedServer = model.selectedServerID?.uuidString ?? ""; savedRemoteSelection = ids }
-        }
         .appSelection(localActive ? $model.selectedLocalIDs : $model.selectedRemoteIDs,
                       visible: (localActive ? model.localItems : model.remoteItems).map(\.id), ready: localActive || !model.isRemoteLoading)
         .appWindowToolbar(.remoteFiles, subtitle: statusDescription) { toolbarActions }
@@ -103,6 +136,12 @@ struct RemoteFileView: WorkspacePage {
 
     private var filePanes: some View {
         VStack(spacing: 0) {
+            RemoteFileTabs(workspace: workspace, transfers: model.transfers)
+            RemoteFileEditorBar(editor: model.editor, hasStaleServer: hasStaleServer)
+            if hasStaleServer, let server = model.selectedServer {
+                AppBanner("服务器配置已更改，当前仍连接到 \(server.endpoint)。请重新选择服务器后再上传或修改文件。", severity: .warning,
+                          actionTitle: "断开连接") { model.requestConnection(to: nil, credential: nil) }.padding(8)
+            }
             GeometryReader { geometry in
                 if geometry.size.width >= AppTokens.compactWidth {
                     AppSplit(storageKey: "remoteFiles.split", ideal: geometry.size.width / 2, minLeading: 320, minTrailing: 320) {
@@ -110,12 +149,17 @@ struct RemoteFileView: WorkspacePage {
                     } trailing: { remotePane }
                 } else {
                     VStack(spacing: 8) {
-                        Picker("文件位置", selection: $showsLocalPane) {
+                        Picker("文件位置", selection: $model.showsLocalPane) {
                             Label("本机", systemImage: "laptopcomputer").tag(true)
                             Label("服务器", systemImage: "server.rack").tag(false)
                         }
-                        .pickerStyle(.segmented).labelsHidden().fixedSize()
-                        if showsLocalPane { localPane } else { remotePane }
+                        .pickerStyle(.segmented).labelsHidden().fixedSize().padding(.top, 8)
+                        if model.connectionState == .connected {
+                            let target = model.showsLocalPane ? uploadDestination : "下载到 \(model.localPath)"
+                            Text(target).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(target)
+                                .padding(.horizontal, 12)
+                        }
+                        if model.showsLocalPane { localPane } else { remotePane }
                     }
                     .frame(width: geometry.size.width, height: geometry.size.height)
                 }
@@ -128,38 +172,38 @@ struct RemoteFileView: WorkspacePage {
             }
             if model.showsTransfers {
                 Divider()
-                RemoteTransferPanel(transfers: model.transfers)
+                RemoteTransferPanel(transfers: model.transfers, workspace: workspace, serverManager: serverManager, checkingUploads: model.checkingUploads)
                     .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
             }
         }
     }
 
-    private var localActive: Bool { tableFocus ?? showsLocalPane }
+    private var localActive: Bool { tableFocus ?? model.showsLocalPane }
     private var activeItems: [FileItem] { localActive ? model.selectedLocalItems : model.selectedRemoteItems }
 
     private func delete(_ items: [FileItem], local: Bool) {
         let targets = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
         let generation = model.connectionGeneration
         if local { model.beginTrashBatch() }
-        deletion.run(ids: items.map(\.id), title: local ? "移到废纸篓" : "删除远程项目", operation: { id in
-            guard let item = targets[id] else { return }
+        deletion.run(ids: items.map(\.id), title: local ? "移到废纸篓" : "删除远程项目", operation: { [weak model] id in
+            guard let model, let item = targets[id] else { return }
             try await model.delete(item, local: local, generation: generation)
-        }, completion: { succeeded in
+        }, completion: { [weak model] succeeded in
+            guard let model else { return }
             if local { model.selectedLocalIDs.subtract(succeeded); model.refreshLocal() }
             else if generation == model.connectionGeneration {
                 model.selectedRemoteIDs.subtract(succeeded)
                 Task { await model.refreshRemote() }
             }
-            tableFocus = local
         })
     }
 
     private func undoTrash() {
         let items = model.recentTrash
         let receipts = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
-        deletion.run(ids: items.map(\.id), title: "撤销移到废纸篓", operation: { id in
-            if let receipt = receipts[id] { try model.restore(receipt) }
-        }, completion: { _ in model.refreshLocal(); tableFocus = true })
+        deletion.run(ids: items.map(\.id), title: "撤销移到废纸篓", operation: { [weak model] id in
+            if let receipt = receipts[id] { try model?.restore(receipt) }
+        }, completion: { [weak model] _ in model?.refreshLocal() })
     }
 
     private func openLocalTerminal() {
@@ -167,20 +211,32 @@ struct RemoteFileView: WorkspacePage {
     }
 
     private func createSync() {
-        guard let draft = model.syncDraft else {
+        guard canCreateSync, let draft = model.syncDraft else {
             model.presentedError = ServerPresentedError("请输入服务器上的绝对目录路径后重试。", title: "无法确定同步目录")
             return
         }
         NotificationCenter.default.post(name: .inchspaceCreateFileSync, object: draft)
     }
 
-    private var selectedServer: Server? { serverManager.servers.first { $0.id == model.selectedServerID } }
+    private var selectedServer: Server? { model.currentServer(in: serverManager) }
+    private var hasStaleServer: Bool { model.connectionState == .connected && model.selectedServer != nil && selectedServer == nil }
+    private var canUseSavedServer: Bool { model.connectionState == .connected && selectedServer != nil && !model.isRemoteLoading }
+    private var canCreateSync: Bool { canUseSavedServer && model.selectedJumpHost == nil }
+    private var canUpload: Bool { model.connectionState == .connected && !hasStaleServer && !model.isRemoteLoading }
+    private var uploadDestination: String {
+        guard let server = model.selectedServer else { return "上传到 \(model.remotePath)" }
+        return "上传到 \(server.endpoint) · \(model.remotePath)"
+    }
 
     @ViewBuilder
     private var toolbarActions: some View {
+        if let selectedServer, model.connectionState == .connected {
+            Button("打开 SSH 终端", systemImage: "terminal") { openSSH(selectedServer) }
+                .help("切换到\(selectedServer.name)的 SSH 终端，尚未连接时新建会话")
+        }
         Button("上传公钥…", systemImage: "key", action: choosePublicKey)
-            .disabled(model.connectionState != .connected || model.isRemoteLoading)
-            .help(model.connectionState != .connected ? "先连接服务器以选择公钥" : model.isRemoteLoading ? "目录载入完成后可上传" : "选择并上传公钥")
+            .disabled(!canUseSavedServer)
+            .help(canUseSavedServer ? "选择并上传公钥" : model.isRemoteLoading ? "目录载入完成后可上传" : "先连接服务器以选择公钥")
         Button {
             model.showsTransfers.toggle()
         } label: { Label("传输", systemImage: "arrow.up.arrow.down") }
@@ -189,9 +245,10 @@ struct RemoteFileView: WorkspacePage {
         .accessibilityValue(model.showsTransfers ? "队列已展开" : "队列已收起")
         Menu {
             Button("在终端中打开本地目录", systemImage: "terminal", action: openLocalTerminal)
-            Button("为当前目录创建同步任务…", systemImage: "arrow.triangle.2.circlepath", action: createSync).disabled(model.connectionState != .connected)
+            Button("为当前目录创建同步任务…", systemImage: "arrow.triangle.2.circlepath", action: createSync).disabled(!canCreateSync)
             AppCopyButton("复制所选路径列表") { activeItems.map(\.path).joined(separator: "\n") }.disabled(activeItems.isEmpty)
             Divider()
+            Button("在访达中显示编辑副本", systemImage: "folder", action: RemoteFileEditor.revealCopies)
             Toggle("显示隐藏文件", isOn: $model.showsHiddenFiles)
         } label: { Image(systemName: "ellipsis") }
         .menuStyle(.button)
@@ -201,8 +258,9 @@ struct RemoteFileView: WorkspacePage {
     }
 
     private var statusDescription: String {
-        guard let selectedServer else { return model.connectionState.title }
-        return "\(selectedServer.name) · \(model.connectionState.title)"
+        guard let server = selectedServer ?? model.selectedServer else { return model.connectionState.title }
+        let route = model.selectedJumpHost.map { " · 经由 \($0.server.name)" } ?? ""
+        return "\(server.name)\(route) · \(model.connectionState.title)"
     }
 
     private func choosePublicKey() {
@@ -227,26 +285,26 @@ struct RemoteFileView: WorkspacePage {
     private var serverMenu: some View {
         Menu {
             ForEach(serverManager.servers) { server in
-                Button(server.name, systemImage: "server.rack") {
-                    connect(server)
-                }
+                let jump = serverManager.servers.first { $0.id == server.jumpHostID }
+                let name = jump.map { "\(server.name) · 经由 \($0.name)" } ?? server.name
+                Button(name, systemImage: server.jumpHostID == nil ? "server.rack" : "arrow.triangle.branch") { connect(server) }
+                    .help(server.endpoint)
             }
             Divider()
             Button("管理服务器…", systemImage: "server.rack") { openDestination(.servers) }
-            Button("断开连接", systemImage: "xmark.circle") { model.disconnect() }
+            Button("断开连接", systemImage: "xmark.circle") { model.requestConnection(to: nil, credential: nil) }
                 .disabled(model.connectionState == .disconnected)
         } label: { Label("连接服务器", systemImage: "cable.connector") }
         .menuStyle(.button)
     }
 
     private func connect(_ server: Server) {
-        model.selectServer(server, credential: serverManager.credential(for: server))
-        showsLocalPane = false
+        workspace.open(server, in: serverManager)
     }
 
     private func editPath(local: Bool) {
         let local = local || model.connectionState != .connected
-        showsLocalPane = local
+        model.showsLocalPane = local
         if local { localPathInput = model.localPath; editsLocalPath = true; editsRemotePath = false }
         else { remotePathInput = model.remotePath; editsRemotePath = true; editsLocalPath = false }
     }
@@ -257,7 +315,7 @@ struct RemoteFileView: WorkspacePage {
 
     @ViewBuilder private var remotePane: some View {
         if model.connectionState == .connected {
-            filePanel(title: selectedServer?.name ?? "服务器", symbol: "server.rack", path: model.remotePath, pathInput: $remotePathInput, editsPath: $editsRemotePath, items: model.remoteItems, selection: $model.selectedRemoteIDs, isLocal: false)
+            filePanel(title: selectedServer?.name ?? model.selectedServer?.name ?? "服务器", symbol: "server.rack", path: model.remotePath, pathInput: $remotePathInput, editsPath: $editsRemotePath, items: model.remoteItems, selection: $model.selectedRemoteIDs, isLocal: false)
         } else {
             VStack(spacing: AppTokens.rowGap) {
                 OverviewToolIcon(.remoteFiles, size: 56)
@@ -282,21 +340,31 @@ struct RemoteFileView: WorkspacePage {
     }
 
     private func filePanel(title: String, symbol: String, path: String, pathInput: Binding<String>, editsPath: Binding<Bool>, items: [FileItem], selection: Binding<Set<String>>, isLocal: Bool) -> some View {
-        let order = isLocal ? $localSort : $remoteSort
+        let order = isLocal ? $model.localSort : $model.remoteSort
         return VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Label(title, systemImage: symbol).font(.headline)
+                Label(title, systemImage: symbol).font(.headline).lineLimit(1).truncationMode(.middle)
+                    .help(isLocal ? path : model.selectedServer?.endpoint ?? path)
                 Spacer()
                 Button { isLocal ? model.localUp() : model.remoteUp() } label: { Image(systemName: "arrow.up") }.buttonStyle(.borderless).help("上级目录").accessibilityLabel("上级目录")
                 Button {
                     if isLocal { model.refreshLocal() }
                     else { Task { await model.refreshRemote() } }
                 } label: { Image(systemName: "arrow.clockwise") }.buttonStyle(.borderless).help("刷新目录").accessibilityLabel("刷新目录")
-                Button { model.promptForNewDirectory(isLocal: isLocal) } label: { Image(systemName: "folder.badge.plus") }.buttonStyle(.borderless).accessibilityLabel("新建文件夹").disabled(!isLocal && model.connectionState != .connected).help("新建文件夹")
+                Button { model.promptForNewDirectory(isLocal: isLocal) } label: { Image(systemName: "folder.badge.plus") }.buttonStyle(.borderless).accessibilityLabel("新建文件夹").disabled(!isLocal && !canUpload).help("新建文件夹")
             }.padding(.horizontal, 16).frame(height: 45)
             pathBar(path: path, input: pathInput, edits: editsPath, isLocal: isLocal)
             GeometryReader { bounds in
-                fileTable(items, selection: selection, order: order, isLocal: isLocal, width: bounds.size.width)
+                ScrollViewReader { proxy in
+                    fileTable(items, selection: selection, order: order, isLocal: isLocal, width: bounds.size.width)
+                        .onChange(of: model.requestedRemoteFile, initial: true) { _, id in
+                            guard !isLocal, let id else { return }
+                            model.requestedRemoteFile = nil
+                            guard items.contains(where: { $0.id == id }) else { return }
+                            selection.wrappedValue = [id]
+                            proxy.scrollTo(id, anchor: .center)
+                        }
+                }
             }
             .frame(minWidth: 0, maxWidth: .infinity)
             .focused($tableFocus, equals: isLocal)
@@ -312,7 +380,7 @@ struct RemoteFileView: WorkspacePage {
                 open(item, local: isLocal); return .handled
             }
             .onDeleteCommand {
-                guard !deletion.running else { return }
+                guard !deletion.running, isLocal || !hasStaleServer else { return }
                 let targets = items.filter { selection.wrappedValue.contains($0.id) }
                 if isLocal { model.pendingLocalDeletion = targets }
                 else { model.pendingRemoteDeletion = targets }
@@ -320,7 +388,7 @@ struct RemoteFileView: WorkspacePage {
             .contextMenu(forSelectionType: String.self) { ids in
                 selectionMenu(items.filter { ids.contains($0.id) }, isLocal: isLocal)
             }
-            .onDrop(of: isLocal ? [UTType.text] : [UTType.fileURL, UTType.text], isTargeted: isLocal ? $localDropTargeted : $remoteDropTargeted) { providers in
+            .onDrop(of: isLocal ? [UTType.remotePaneFiles] : [UTType.fileURL, .localPaneFiles], isTargeted: isLocal ? $localDropTargeted : $remoteDropTargeted) { providers in
                 receiveDrop(providers, isLocal: isLocal)
             }
             .overlay { if (isLocal ? localDropTargeted : remoteDropTargeted) { RoundedRectangle(cornerRadius: AppTokens.radiusControl).strokeBorder(Color.accentColor, lineWidth: 2).padding(4).allowsHitTesting(false) } }
@@ -337,15 +405,23 @@ struct RemoteFileView: WorkspacePage {
             HStack {
                 Text("\(items.count) 个项目 · 已选 \(selection.wrappedValue.count)").font(.caption).monospacedDigit().foregroundStyle(.secondary)
                 Spacer()
-                if isLocal { Button("上传", systemImage: "arrow.up") { model.upload() }.disabled(model.selectedLocalIDs.isEmpty || model.connectionState != .connected) }
-                else { Button("下载", systemImage: "arrow.down") { model.download() }.disabled(model.selectedRemoteIDs.isEmpty || model.connectionState != .connected) }
+                if isLocal {
+                    Button("上传", systemImage: "arrow.up") { model.upload() }
+                        .disabled(model.selectedLocalIDs.isEmpty || !canUpload)
+                        .help(model.connectionState == .connected ? uploadDestination : "请先连接服务器")
+                } else {
+                    Button("下载", systemImage: "arrow.down") { model.download() }
+                        .disabled(model.selectedRemoteIDs.isEmpty || model.connectionState != .connected)
+                        .help("下载到 \(model.localPath)")
+                }
             }.buttonStyle(.borderless).padding(.horizontal, 12).frame(height: 36).background(.quaternary.opacity(0.3))
         }
         .background(.background)
     }
 
     private func fileTable(_ items: [FileItem], selection: Binding<Set<String>>, order: Binding<[KeyPathComparator<FileItem>]>, isLocal: Bool, width: CGFloat) -> some View {
-        Table(items.sorted(using: order.wrappedValue), selection: selection, sortOrder: order) {
+        // Both services already sort folders first. Only sort again for an explicit column selection.
+        Table(order.wrappedValue.isEmpty ? items : items.sorted(using: order.wrappedValue), selection: selection, sortOrder: order) {
             TableColumn("名称", value: \.name) { item in
                 interactiveCell(item, isLocal: isLocal) {
                     HStack(spacing: 8) {
@@ -353,7 +429,9 @@ struct RemoteFileView: WorkspacePage {
                         VStack(alignment: .leading, spacing: 0) { Text(item.name).lineLimit(1).truncationMode(.middle).help(item.path); if let target = item.linkTarget { Text("→ \(target)").font(.caption2).foregroundStyle(.secondary).lineLimit(1) } }
                     }
                     .pointerStyle(.grabIdle)
-                    .draggable("\(isLocal ? "inchspace-local:" : "inchspace-remote:")\(item.path)")
+                    .onDrag {
+                        dragProvider(item, selection: selection.wrappedValue, isLocal: isLocal)
+                    }
                 }
             }.width(min: 100, ideal: 180)
             TableColumn("大小", value: \.size) { item in
@@ -379,48 +457,57 @@ struct RemoteFileView: WorkspacePage {
         .appTable()
     }
 
+    private func dragProvider(_ item: FileItem, selection: Set<String>, isLocal: Bool) -> NSItemProvider {
+        let provider = NSItemProvider()
+        let type: UTType = isLocal ? .localPaneFiles : .remotePaneFiles
+        let drag = FilePaneDrag(item: item, selection: selection, generation: model.connectionGeneration)
+        provider.registerDataRepresentation(forTypeIdentifier: type.identifier, visibility: .ownProcess) { completion in
+            do { completion(try JSONEncoder().encode(drag), nil) }
+            catch { completion(nil, error) }
+            return nil
+        }
+        return provider
+    }
+
     private func receiveDrop(_ providers: [NSItemProvider], isLocal: Bool) -> Bool {
-        guard model.connectionState == .connected else { return false }
+        guard model.connectionState == .connected, isLocal || canUpload else { return false }
+        let sourceType: UTType = isLocal ? .remotePaneFiles : .localPaneFiles
         let accepted = providers.filter {
-            (!isLocal && $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)) || $0.canLoadObject(ofClass: NSString.self)
+            (!isLocal && $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)) || $0.hasItemConformingToTypeIdentifier(sourceType.identifier)
         }
         guard !accepted.isEmpty else { return false }
         let generation = model.connectionGeneration
-        let destination = model.remotePath
+        let destination = isLocal ? model.localPath : model.remotePath
         let sourceItems = isLocal ? model.remoteItems : model.localItems
         Task { @MainActor in
             var urls: [URL] = []
             var paths: Set<String> = []
             for provider in accepted {
                 do {
-                    if !isLocal, provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                        let data: Data = try await withCheckedThrowingContinuation { continuation in
-                            _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, error in
-                                if let data { continuation.resume(returning: data) }
-                                else { continuation.resume(throwing: error ?? CocoaError(.fileReadCorruptFile)) }
-                            }
+                    let type: UTType = provider.hasItemConformingToTypeIdentifier(sourceType.identifier) ? sourceType : .fileURL
+                    let data: Data = try await withCheckedThrowingContinuation { continuation in
+                        _ = provider.loadDataRepresentation(forTypeIdentifier: type.identifier) { data, error in
+                            if let data { continuation.resume(returning: data) }
+                            else { continuation.resume(throwing: error ?? CocoaError(.fileReadCorruptFile)) }
                         }
+                    }
+                    if type == .fileURL {
                         guard let url = URL(dataRepresentation: data, relativeTo: nil), url.isFileURL else { throw CocoaError(.fileReadUnsupportedScheme) }
                         urls.append(url)
                     } else {
-                        let value: String = try await withCheckedThrowingContinuation { continuation in
-                            _ = provider.loadObject(ofClass: NSString.self) { value, error in
-                                if let value = value as? String { continuation.resume(returning: value) }
-                                else { continuation.resume(throwing: error ?? CocoaError(.fileReadCorruptFile)) }
-                            }
-                        }
-                        let prefix = isLocal ? "inchspace-remote:" : "inchspace-local:"
-                        if value.hasPrefix(prefix) { paths.insert(String(value.dropFirst(prefix.count))) }
+                        let drag = try JSONDecoder().decode(FilePaneDrag.self, from: data)
+                        paths.formUnion(drag.selectedPaths(for: generation))
                     }
                 } catch {
                     if generation == model.connectionGeneration { model.presentedError = ServerPresentedError(error) }
                 }
             }
             guard generation == model.connectionGeneration, model.connectionState == .connected else { return }
-            if isLocal { model.download(sourceItems.filter { paths.contains($0.path) }) }
-            else {
+            if isLocal { model.download(sourceItems.filter { paths.contains($0.path) }, to: destination) }
+            else if !hasStaleServer {
                 urls.append(contentsOf: sourceItems.filter { paths.contains($0.path) }.map { URL(fileURLWithPath: $0.path) })
-                model.uploadURLs(urls, to: destination, generation: generation)
+                var seen = Set<String>()
+                model.uploadURLs(urls.filter { seen.insert($0.path).inserted }, to: destination, generation: generation)
             }
         }
         return true
@@ -447,13 +534,13 @@ struct RemoteFileView: WorkspacePage {
     @ViewBuilder private func selectionMenu(_ items: [FileItem], isLocal: Bool) -> some View {
         if !items.isEmpty { AppCopyButton("复制所选路径列表") { items.map(\.path).joined(separator: "\n") } }
         if isLocal { Button("在终端中打开本地目录", systemImage: "terminal", action: openLocalTerminal) }
-        else { Button("为当前目录创建同步任务…", systemImage: "arrow.triangle.2.circlepath", action: createSync) }
+        else { Button("为当前目录创建同步任务…", systemImage: "arrow.triangle.2.circlepath", action: createSync).disabled(!canCreateSync) }
         if items.isEmpty {
             Button("全选此目录") {
                 if isLocal { model.selectedLocalIDs = Set(model.localItems.map(\.id)) }
                 else { model.selectedRemoteIDs = Set(model.remoteItems.map(\.id)) }
             }
-            Button("新建文件夹…") { model.promptForNewDirectory(isLocal: isLocal) }
+            Button("新建文件夹…") { model.promptForNewDirectory(isLocal: isLocal) }.disabled(!isLocal && !canUpload)
             Button("刷新目录") { if isLocal { model.refreshLocal() } else { Task { await model.refreshRemote() } } }
         }
         if isLocal {
@@ -461,42 +548,40 @@ struct RemoteFileView: WorkspacePage {
                 Button("打开") { performContextMenuAction { model.openLocal(item) } }
                 Button("在 Finder 中显示") { performContextMenuAction { LocalFileService().reveal(item) } }
             }
-            Button("上传到服务器") { performContextMenuAction { model.upload(items); showFeedback("已加入上传队列") } }.disabled(items.isEmpty || model.connectionState != .connected)
+            Button("上传到服务器") { performContextMenuAction { model.upload(items) } }.disabled(items.isEmpty || !canUpload)
             if let item = items.first, items.count == 1 {
                 Button("重命名") { performContextMenuAction { model.promptForRename(item, isLocal: true) } }
             }
             Divider(); Button("移到废纸篓", role: .destructive) { performContextMenuAction { model.pendingLocalDeletion = items } }.disabled(items.isEmpty || deletion.running)
         } else {
             if let item = items.first, items.count == 1 {
-                Button("打开") { performContextMenuAction { open(item, local: false) } }
+                if RemoteFileEditor.canEdit(item) {
+                    Button("用文本编辑器编辑…") { performContextMenuAction { model.edit(item, in: serverManager) } }
+                        .disabled(hasStaleServer).help("编辑本地副本，保存后回到此标签确认回传")
+                }
+                if item.kind == .file {
+                    Button("下载并打开…") { performContextMenuAction { fileToOpen = item } }
+                } else {
+                    Button("打开") { performContextMenuAction { model.openRemote(item) } }
+                }
             }
-            Button("下载") { performContextMenuAction { model.download(items); showFeedback("已加入下载队列") } }.disabled(items.isEmpty || model.connectionState != .connected)
+            Button("下载") { performContextMenuAction { model.download(items) } }.disabled(items.isEmpty || model.connectionState != .connected)
             if let item = items.first, items.count == 1 {
-                Button("重命名") { performContextMenuAction { model.promptForRename(item, isLocal: false) } }
+                Button("重命名") { performContextMenuAction { model.promptForRename(item, isLocal: false) } }.disabled(hasStaleServer)
             }
-            Divider(); Button("删除", role: .destructive) { performContextMenuAction { model.pendingRemoteDeletion = items } }.disabled(items.isEmpty || deletion.running || model.connectionState != .connected)
+            Divider(); Button("删除", role: .destructive) { performContextMenuAction { model.pendingRemoteDeletion = items } }.disabled(items.isEmpty || deletion.running || model.connectionState != .connected || hasStaleServer)
         }
     }
 
     private func trustSheet(_ request: PendingHostTrust) -> some View {
-        AppTrustSheet(request: request, confirmTitle: request.changed ? "更新信任并连接" : "信任并连接", cancel: { model.pendingTrust = nil }) {
-            if let selectedServer { model.trustAndConnect(request, server: selectedServer, credential: serverManager.credential(for: selectedServer)) }
+        AppTrustSheet(request: request, confirmTitle: request.changed ? "更新信任并连接" : "信任并连接", cancel: { model.disconnect() }) {
+            guard let selectedServer else {
+                model.disconnect()
+                model.presentedError = ServerPresentedError("服务器配置已更改或移除，请重新选择服务器。")
+                return
+            }
+            model.trustAndConnect(request, server: selectedServer, credential: serverManager.credential(for: selectedServer))
         }
-    }
-
-    private func conflictSheet(_ conflict: PendingTransferConflict) -> some View {
-        VStack(alignment: .leading, spacing: 20) {
-            HStack(spacing: AppTokens.rowGap) {
-                OverviewToolIcon(.remoteFiles, size: 34)
-                Text("“\(conflict.item.name)”已经存在").font(AppTokens.pageTitle).accessibilityAddTraits(.isHeader)
-            }
-            Grid(alignment: .leading, horizontalSpacing: 20, verticalSpacing: 8) {
-                GridRow { Text("现有项目").foregroundStyle(.secondary); Text(ByteCountFormatter.string(fromByteCount: conflict.existingSize, countStyle: .file)) }
-                GridRow { Text("新项目").foregroundStyle(.secondary); Text(ByteCountFormatter.string(fromByteCount: conflict.item.size, countStyle: .file)) }
-                GridRow { Text("目标").foregroundStyle(.secondary); Text(conflict.destination).lineLimit(2).truncationMode(.middle) }
-            }
-            HStack { Button("取消") { model.resolveConflict(.cancel) }; Spacer(); Button("保留两者") { model.resolveConflict(.keepBoth) }; Button("替换") { model.resolveConflict(.replace) }.buttonStyle(.borderedProminent) }
-        }.padding(24).frame(width: 520)
     }
 
     private func fileNameSheet(_ initial: FileNamePrompt) -> some View {
@@ -505,6 +590,7 @@ struct RemoteFileView: WorkspacePage {
 
     private func open(_ item: FileItem, local: Bool) {
         if local { model.openLocal(item) }
+        else if RemoteFileEditor.canEdit(item), !hasStaleServer { model.edit(item, in: serverManager) }
         else if item.kind == .file { fileToOpen = item }
         else { model.openRemote(item) }
     }
@@ -539,6 +625,56 @@ struct RemoteFileView: WorkspacePage {
     }
 }
 
+private struct TransferConflictSheet: View {
+    @ObservedObject var model: RemoteFileViewModel
+    let conflict: PendingTransferConflict
+    @State private var applyToBatch = false
+
+    private func resolve(_ choice: TransferConflictChoice) {
+        model.resolveConflict(choice, applyToBatch: applyToBatch, id: conflict.id)
+    }
+
+    var body: some View {
+        let batch = model.conflicts(inBatchOf: conflict)
+        let scope = applyToBatch ? batch : [conflict]
+        let folders = scope.filter { $0.existing?.kind == .directory }.count
+        let reserved = scope.contains(where: \.isReserved)
+        VStack(alignment: .leading, spacing: 20) {
+            HStack(spacing: AppTokens.rowGap) {
+                OverviewToolIcon(.remoteFiles, size: 34)
+                Text(conflict.isReserved ? "“\(conflict.item.name)”有同名传输" : "“\(conflict.item.name)”已经存在")
+                    .font(AppTokens.pageTitle).lineLimit(2).truncationMode(.middle).accessibilityAddTraits(.isHeader)
+            }
+            Grid(alignment: .leading, horizontalSpacing: 20, verticalSpacing: 8) {
+                if let existing = conflict.existing {
+                    GridRow { Text("现有项目").foregroundStyle(.secondary); Text(existing.transferDescription) }
+                }
+                GridRow { Text("新项目").foregroundStyle(.secondary); Text(conflict.item.transferDescription) }
+                GridRow { Text(conflict.direction == .upload ? "上传到" : "下载到").foregroundStyle(.secondary); Text(conflict.destination).lineLimit(2).truncationMode(.middle).help(conflict.destination) }
+            }
+            if batch.count > 1 {
+                Toggle("对此次\(conflict.direction == .upload ? "上传" : "下载")的其余 \(batch.count - 1) 个同名项目执行相同操作", isOn: $applyToBatch)
+            }
+            if reserved {
+                Text("本批次或队列中有其他任务使用相同的目标路径。请保留两者或跳过，待任务结束后再替换。")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else if folders > 0 {
+                Label("替换会移除 \(folders) 个原文件夹及其全部内容，不会合并文件夹。", systemImage: "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(AppSeverity.warning.color)
+            }
+            if scope.contains(where: { $0.item.kind == .directory }) {
+                Text("SFTP 递归传输会跳过文件夹内的符号链接。").font(.callout).foregroundStyle(.secondary)
+            }
+            HStack {
+                Button(applyToBatch ? "全部跳过" : "跳过") { resolve(.cancel) }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button(applyToBatch ? "全部保留两者" : "保留两者") { resolve(.keepBoth) }.keyboardShortcut(.defaultAction)
+                Button(applyToBatch ? "替换 \(scope.count) 项" : "替换", role: .destructive) { resolve(.replace) }.disabled(reserved)
+            }
+        }.padding(24).frame(width: 520)
+    }
+}
+
 private struct FileNameSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State var prompt: FileNamePrompt
@@ -555,53 +691,192 @@ private struct FileNameSheet: View {
 
 private struct RemoteTransferPanel: View {
     @ObservedObject var transfers: TransferManager
+    @ObservedObject var workspace: RemoteFileWorkspace
+    @ObservedObject var serverManager: ServerManager
+    let checkingUploads: Int
+    @State private var confirmsClear = false
+    @State private var discarding: FileTransfer?
+    @State private var replacingDirectory: FileTransfer?
+
+    private var summary: String {
+        let rows = transfers.transfers
+        if checkingUploads > 0 { return "正在检查 \(checkingUploads) 个上传项目是否重名…" }
+        guard !rows.isEmpty else { return "暂无任务" }
+        let active = rows.filter { $0.state == .transferring || $0.state == .waiting }.count
+        let offline = rows.filter(\.awaitingConnection).count
+        let paused = rows.filter { $0.state == .paused && !$0.awaitingConnection }.count
+        let failed = rows.filter { $0.state == .failed }.count
+        var parts = ["共 \(rows.count) 项"]
+        if active > 0 { parts.append("未完成 \(active)") }
+        if offline > 0 { parts.append("待重连 \(offline)") }
+        if paused > 0 { parts.append("已暂停 \(paused)") }
+        if failed > 0 { parts.append("失败 \(failed)") }
+        return parts.joined(separator: " · ")
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Label("传输队列", systemImage: "arrow.up.arrow.down").font(.callout.weight(.semibold))
-                Text(transfers.transfers.isEmpty ? "暂无任务" : "\(transfers.transfers.count) 个任务")
-                    .font(.caption).foregroundStyle(.secondary)
+                Text(summary).font(.caption).monospacedDigit().foregroundStyle(.secondary).lineLimit(1).help(summary)
                 Spacer()
-                if transfers.transfers.contains(where: { $0.state == .completed || $0.state == .cancelled }) {
-                    Button("清除已完成") { transfers.clearCompleted() }.buttonStyle(.borderless)
+                if transfers.hasClearableTransfers {
+                    Button("清除记录") {
+                        if transfers.transfers.contains(where: { $0.state == .failed && $0.hasPartialData }) { confirmsClear = true }
+                        else { transfers.clearCompleted() }
+                    }.buttonStyle(.borderless)
+                        .help("清除所有标签的已完成、已取消和可清除的失败记录，保留暂停和待重连任务")
+                        .confirmationDialog("清除所有标签的记录和失败任务的断点？", isPresented: $confirmsClear, titleVisibility: .visible) {
+                            Button("清除记录和断点", role: .destructive) { transfers.clearCompleted() }
+                            Button("取消", role: .cancel) {}
+                        } message: { Text("失败任务将无法续传。传输中、排队、暂停和待重连的任务会保留。") }
                 }
             }
             .padding(.horizontal, 16).frame(height: 38)
+            if let warning = transfers.recoveryWarning {
+                Label(warning, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
+                    .lineLimit(2).help(warning).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16).padding(.bottom, 8)
+            }
             if !transfers.transfers.isEmpty {
                 Divider()
                 ScrollView { LazyVStack(spacing: 0) { ForEach(transfers.transfers) { transfer in transferRow(transfer); Divider().padding(.leading, 40) } } }.frame(maxHeight: 150)
             }
         }
         .background(.background)
+        .confirmationDialog("继续传输并替换整个文件夹？", isPresented: Binding(
+            get: { replacingDirectory != nil }, set: { if !$0 { replacingDirectory = nil } }
+        ), titleVisibility: .visible, presenting: replacingDirectory) { row in
+            Button("替换文件夹并继续", role: .destructive) {
+                transfers.resume(row.id, confirmingDirectoryFor: row.attemptID)
+            }
+            Button("保持暂停", role: .cancel) {}
+        } message: { row in
+            Text("\(row.destination) 内的文件可能在断开期间发生过变化。继续会删除该文件夹及其全部内容。")
+        }
+        .confirmationDialog("放弃已传输的部分？", isPresented: Binding(
+            get: { discarding != nil }, set: { if !$0 { discarding = nil } }
+        ), titleVisibility: .visible, presenting: discarding) { row in
+            Button("取消任务并清除断点", role: .destructive) {
+                guard transfers.transfers.contains(where: { $0.attemptID == row.attemptID && $0.state == row.state }) else { return }
+                transfers.cancel(row.id)
+            }
+            Button("保留进度", role: .cancel) {}
+        } message: { row in
+            if row.awaitingConnection, row.direction == .upload, let path = transfers.record(for: row.id)?.plan.stagingPath {
+                Text("“\(row.filename)”将无法续传。服务器未连接，需自行清理远程暂存文件 \(path)。")
+            } else {
+                Text("“\(row.filename)”再次传输时将从头开始。")
+            }
+        }
     }
 
     private func transferRow(_ transfer: FileTransfer) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: transfer.direction.symbol).foregroundStyle(Color.accentColor).frame(width: 24)
+        let name = (transfer.destination as NSString).lastPathComponent
+        let direction = transfer.direction == .upload ? "上传" : "下载"
+        let owner = workspace.owner(of: transfer)
+        return HStack(spacing: 12) {
+            Image(systemName: transfer.direction.symbol).foregroundStyle(Color.accentColor).frame(width: 24).accessibilityLabel(direction)
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
-                    Text(transfer.filename).lineLimit(1).help(transfer.filename)
+                    if let server = transfer.serverName {
+                        if let owner, owner !== workspace.active {
+                            Button(server) { workspace.select(owner); owner.showsTransfers = true }
+                                .buttonStyle(.borderless).help("转到 \(owner.selectedServer?.endpoint ?? server) 的标签页")
+                                .font(.caption).lineLimit(1).frame(maxWidth: 130, alignment: .leading)
+                        } else {
+                            Text(server).font(.caption).foregroundStyle(.secondary).lineLimit(1).frame(maxWidth: 130, alignment: .leading)
+                        }
+                    }
+                    Text(name).lineLimit(1).truncationMode(.middle).help("\(direction)\n\(transfer.source) → \(transfer.destination)")
                     Spacer()
-                    AppStatusBadge(transfer.state.title, severity: transfer.state.severity)
+                    AppStatusBadge(status(transfer), severity: transfer.state.severity)
                 }
-                ProgressView(value: transfer.progress)
-                HStack { Text("\(ByteCountFormatter.string(fromByteCount: transfer.transferredBytes, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: transfer.totalBytes, countStyle: .file))"); Spacer(); if transfer.bytesPerSecond > 0 { Text("\(ByteCountFormatter.string(fromByteCount: Int64(transfer.bytesPerSecond), countStyle: .file))/s") }; if let eta = transfer.eta { Text("剩余 \(Duration.seconds(eta).formatted(.units(allowed: [.minutes, .seconds], width: .abbreviated)))") } }.font(.caption2).foregroundStyle(.secondary)
+                if transfer.state == .transferring && (!transfer.hasByteProgress || transfer.isPublishing) {
+                    ProgressView().progressViewStyle(.linear)
+                } else {
+                    ProgressView(value: transfer.progress)
+                }
+                HStack {
+                    if transfer.state == .paused && transfer.hasPartialData && transfer.transferredBytes == 0 {
+                        Text("待核对进度 · 共 \(bytes(transfer.totalBytes))")
+                    } else if transfer.hasByteProgress {
+                        Text("\(bytes(transfer.transferredBytes)) / \(bytes(transfer.totalBytes))")
+                    } else if transfer.totalBytes > 0 {
+                        Text("文件夹 · 共 \(bytes(transfer.totalBytes))")
+                    } else if transfer.transferredBytes > 0 {
+                        Text("已传输 \(bytes(transfer.transferredBytes))")
+                    } else {
+                        Text(transfer.destination).lineLimit(1).truncationMode(.middle)
+                    }
+                    Spacer()
+                    if transfer.awaitingConnection, let record = transfers.record(for: transfer.id) {
+                        if record.plan.existing?.kind == .directory { Text("重连后需确认替换") }
+                        else if record.phase == .automatic { Text("重连后自动继续") }
+                        else { Text("重连后手动继续") }
+                    }
+                    if transfer.bytesPerSecond > 0 { Text("\(bytes(Int64(transfer.bytesPerSecond)))/s") }
+                    if let eta = transfer.eta { Text("剩余 \(Duration.seconds(eta).formatted(.units(allowed: [.minutes, .seconds], width: .abbreviated)))") }
+                }.font(.caption2).monospacedDigit().foregroundStyle(.secondary)
                 if let error = transfer.error, transfer.state == .failed {
-                    Text(error).font(.caption2).foregroundStyle(.red).lineLimit(2)
+                    Text(error).font(.caption2).foregroundStyle(.red).lineLimit(2).help(error).textSelection(.enabled)
+                }
+                if let warning = transfer.warning {
+                    Text(warning).font(.caption2).foregroundStyle(.orange).lineLimit(2).help(warning).textSelection(.enabled)
                 }
             }
-            if transfer.state == .transferring || transfer.state == .waiting { Button("取消传输", systemImage: "xmark.circle") { transfers.cancel(transfer.id) }.labelStyle(.iconOnly).buttonStyle(.borderless).help("取消传输") }
-            else if transfer.state == .failed { Button("重试传输", systemImage: "arrow.clockwise.circle") { transfers.retry(transfer.id) }.labelStyle(.iconOnly).buttonStyle(.borderless).help("重试传输") }
+            transferActions(transfer, owner: owner).labelStyle(.iconOnly).buttonStyle(.borderless)
         }.padding(.horizontal, 16).padding(.vertical, 8)
     }
 
+    private func status(_ row: FileTransfer) -> String {
+        if row.awaitingConnection { return "待重连" }
+        if row.requiresDirectoryConfirmation { return "待确认替换" }
+        return row.isPublishing ? "正在完成" : row.state.title
+    }
+
+    @ViewBuilder private func transferActions(_ row: FileTransfer, owner: RemoteFileViewModel?) -> some View {
+        let stale = owner?.currentServer(in: serverManager) == nil
+        if row.awaitingConnection {
+            Button("重连") { workspace.reconnect(row, in: serverManager) }
+                .help("连接原服务器，自动继续之前传输中和排队的文件。已暂停或失败的任务需手动继续。")
+                .accessibilityLabel("重新连接\(row.serverName ?? "原服务器")")
+        } else if row.canPause {
+            Button("暂停传输", systemImage: "pause.circle") { transfers.pause(row.id) }.help("暂停并保留进度")
+        } else if row.canResume {
+            Button("继续传输", systemImage: "play.circle") {
+                if row.requiresDirectoryConfirmation { replacingDirectory = row }
+                else { transfers.resume(row.id) }
+            }
+                .disabled(stale).help(stale ? "服务器配置已更改" : "从断点继续传输")
+        } else if transfers.canRetry(row.id) {
+            let label = row.hasPartialData ? (row.transferredBytes > 0 ? "从断点继续传输" : "检查断点并重试") : "从头重新传输"
+            Button(label, systemImage: row.hasPartialData ? "play.circle" : "arrow.clockwise.circle") { transfers.retry(row.id) }
+                .disabled(stale).help(stale ? "服务器配置已更改" : label)
+        } else if row.state == .completed, row.direction == .download || owner != nil {
+            let label = row.direction == .download ? "在访达中显示" : "在服务器上定位"
+            Button(label, systemImage: "magnifyingglass") {
+                if row.direction == .upload, let owner { workspace.select(owner) }
+                (owner ?? workspace.active).revealTransfer(row)
+            }.help(label)
+        }
+        if row.canCancel || (row.state == .failed && row.hasPartialData) {
+            Button("取消传输", systemImage: "xmark.circle") {
+                if row.hasPartialData || row.state == .paused || (row.isResumable && row.transferredBytes > 0) { discarding = row }
+                else { transfers.cancel(row.id) }
+            }.help(row.isResumable ? "取消传输并清除断点" : "取消传输")
+        }
+    }
+
+    private func bytes(_ size: Int64) -> String {
+        size == 0 ? "0 B" : ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
+    }
 }
 
 private extension TransferState {
     var severity: AppSeverity {
         switch self {
-        case .waiting: .pending
+        case .waiting, .paused: .pending
         case .transferring: .inProgress
         case .completed: .success
         case .failed: .error
@@ -701,4 +976,13 @@ private struct DirectoryPathEditor: NSViewRepresentable {
 private extension FileItem {
     var sortableDate: Date { modifiedAt ?? .distantPast }
     var sortablePermissions: String { permissions ?? "" }
+    var transferDescription: String {
+        let detail = switch kind {
+        case .file: ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
+        case .directory: "文件夹"
+        case .symbolicLink: "符号链接"
+        }
+        guard let modifiedAt else { return detail }
+        return "\(detail) · \(modifiedAt.formatted(date: .abbreviated, time: .shortened))"
+    }
 }

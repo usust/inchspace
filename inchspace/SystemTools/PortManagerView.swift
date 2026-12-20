@@ -5,6 +5,7 @@ private extension OccupiedPort {
 }
 
 struct PortManagerView: WorkspacePage {
+    @ObservedObject private var requested = PetPortSelection.shared
     @State private var ports: [OccupiedPort] = []
     @SceneStorage("ports.query") private var query = ""
     @SceneStorage("ports.transport") private var transport = "全部"
@@ -55,6 +56,15 @@ struct PortManagerView: WorkspacePage {
             }
         }
         .task { refresh() }
+        .onChange(of: requested.port, initial: true) { _, port in
+            guard let port else { return }
+            requested.port = nil
+            selection = []
+            query = String(port)
+            pidFilter = 0
+            transport = "全部"
+            if loaded { refresh() }
+        }
         .confirmationDialog("结束 \(pending.count) 个进程？", isPresented: Binding(get: { !pending.isEmpty }, set: { if !$0 { pending = [] } }), titleVisibility: .visible, presenting: pending) { targets in
             Button("结束进程", role: .destructive) { terminate(targets) }
             Button("取消", role: .cancel) { }

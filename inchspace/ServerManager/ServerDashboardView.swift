@@ -2,9 +2,20 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+private struct XenHistorySheet: ViewModifier {
+    @ObservedObject var center: XenAlertCenter
+
+    func body(content: Content) -> some View {
+        content.sheet(item: $center.requestedHistoryEvent) { eventID in
+            XenAlertsView(center: center, focusedEventID: eventID)
+        }
+    }
+}
+
 struct ServerDashboardView: WorkspacePage {
     @ObservedObject var manager: ServerManager
     @ObservedObject var xenStore: XenStore
+    let openSFTP: (Server) -> Void
     @State private var openClusterID: UUID?
     @State private var showsXenEditor = false
     @SceneStorage("servers.scope") private var scope = "all"
@@ -33,6 +44,16 @@ struct ServerDashboardView: WorkspacePage {
             }
         }
         .appWindowToolbar(.servers, subtitle: "\(manager.servers.count) 台服务器 · \(xenStore.clusters.count) 个 Xen 集群") { toolbarActions }
+        .modifier(XenHistorySheet(center: xenStore.alerts))
+        .onChange(of: manager.requestedServerReview, initial: true) { _, id in
+            guard let id else { return }
+            manager.requestedServerReview = nil
+            openClusterID = nil
+            scope = "all"
+            serverSearch = ""
+            selection = [id.uuidString]
+            showsInspector = true
+        }
         .onChange(of: selection) { _, ids in if ids.isEmpty { showsInspector = false } }
         .appCommands {
             AppCommand("添加服务器…", key: "n") { editorPresentation = ServerEditorPresentation() }
@@ -42,6 +63,9 @@ struct ServerDashboardView: WorkspacePage {
             AppCommand("定时检测服务器") { manager.periodicChecksEnabled.toggle() }
             AppCommand("检测服务器状态", key: "r") { Task { await manager.refreshAllStatus() } }
             if openClusterID == nil {
+                if let server = selectedServer {
+                    AppCommand("打开 SFTP 文件 · \(server.name)") { openSFTP(server) }
+                }
                 if !selectedServers.isEmpty && !batch.running {
                     AppCommand("复制所选 \(selectedServers.count) 台服务器", key: "d") { run(.duplicate, on: selectedServers, title: "复制服务器") }
                     AppCommand("检测所选 \(selectedServers.count) 台服务器") { run(.check, on: selectedServers, title: "检测状态") }
@@ -237,6 +261,9 @@ struct ServerDashboardView: WorkspacePage {
             Button("连接") { manager.connect(to: server) }
                 .buttonStyle(WorkspaceOutlineButtonStyle()).fixedSize()
                 .accessibilityLabel("连接到\(server.name)").help("在终端中连接到\(server.name)")
+            ServerFilesButton(server: server, openSFTP: openSFTP)
+                .labelStyle(.iconOnly).buttonStyle(.borderless).fixedSize()
+                .accessibilityLabel("打开\(server.name)的 SFTP 文件")
             Menu("服务器操作", systemImage: "ellipsis") { actions(for: server) }
                 .labelStyle(.iconOnly).menuStyle(.borderlessButton).fixedSize().help("\(server.name)的操作")
         }.frame(minHeight: 52)
@@ -247,7 +274,7 @@ struct ServerDashboardView: WorkspacePage {
         if let server = selectedServer {
             ServerDetailPanel(server: server, credential: manager.credential(for: server), group: manager.group(for: server), tags: manager.tags(for: server),
                               status: manager.statuses[server.id] ?? ServerStatus(), lastConnectedAt: manager.lastConnection(for: server),
-                              connect: { manager.connect(to: server) }, refresh: { Task { await manager.refreshStatus(for: server) } },
+                              connect: { manager.connect(to: server) }, openSFTP: openSFTP, refresh: { Task { await manager.refreshStatus(for: server) } },
                               edit: { edit(server) }, copyConfiguration: { manager.copyConfiguration(for: server) }, delete: { deletingServers = [server] })
         } else if selection.count > 1 {
             Form { Section("已选 \(selection.count) 个连接") { LabeledContent("SSH 服务器", value: "\(selectedServers.count)"); LabeledContent("Xen 集群", value: "\(selection.count - selectedServers.count)") } }.formStyle(.grouped)
@@ -267,6 +294,7 @@ struct ServerDashboardView: WorkspacePage {
     @ViewBuilder private func actions(for server: Server) -> some View {
         Button("查看详情", systemImage: "info.circle") { selection = [server.id.uuidString]; showsInspector = true }
         Button("打开终端", systemImage: "terminal") { manager.connect(to: server) }
+        ServerFilesButton(server: server, openSFTP: openSFTP)
         Button("创建同步任务", systemImage: "arrow.triangle.2.circlepath") {
             NotificationCenter.default.post(name: .inchspaceCreateFileSync, object: server.id)
         }
@@ -375,13 +403,18 @@ struct ServerEditorPresentation: Identifiable {
     var server: Server?
 }
 
-private struct DashboardQuickConnectView: View {
+struct DashboardQuickConnectView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var manager: ServerManager
     @State private var host = ""
     @State private var user = NSUserName()
     @State private var port = 22
     @State private var errorMessage: String?
+
+    init(manager: ServerManager, host: String = "") {
+        self.manager = manager
+        _host = State(initialValue: host)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {

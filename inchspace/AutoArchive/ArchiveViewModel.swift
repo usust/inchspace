@@ -731,12 +731,14 @@ final class ArchiveViewModel: ObservableObject {
         if let failure {
             activity = .failed(failure)
             rerunRequested = false
+            if !Task.isCancelled { notifyArchiveEnded(summary: nil) }
             return
         }
         activity = .idle
         if let summary {
             lastRunAt = Date()
             lastSummary = summary.isEmpty ? lastSummary : summary
+            if !Task.isCancelled, !summary.isEmpty { notifyArchiveEnded(summary: summary) }
             if summary.hasMore && !singlePass && !Task.isCancelled { organize(); return }
         }
         if Task.isCancelled { rerunRequested = false }

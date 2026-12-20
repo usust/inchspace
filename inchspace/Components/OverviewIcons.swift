@@ -22,6 +22,9 @@ struct OverviewToolIcon: View {
         case .runner, .appRepair: (ink(0xFF8582), ink(0xE53358))
         case .servers, .sleepConfiguration: (ink(0x727CAE), ink(0x2D355B))
         case .autoArchive: (ink(0xFFAF60), ink(0xF06429))
+        case .desktopPet: (ink(0xFFAD87), ink(0xEB467F))
+        case .bitwarden: (ink(0x549AFF), ink(0x175DDC))
+        case .radixCalculator: (ink(0x39C8BD), ink(0x096697))
         default: (ink(0x44C7D9), ink(0x00789B))
         }
     }
@@ -52,6 +55,20 @@ struct OverviewToolIcon: View {
             }.stroke(.white, style: StrokeStyle(lineWidth: 3.2, lineCap: .round, lineJoin: .round))
         case .remoteFiles:
             OverviewFolder(sync: false)
+        case .radixCalculator:
+            VStack(spacing: 4) {
+                Text("1010").font(.system(size: 12, weight: .bold, design: .monospaced))
+                    .foregroundStyle(ink(0x065565)).frame(width: 36, height: 14)
+                    .background(gloss(0xFFFFFF, 0xC2F5F2), in: .rect(cornerRadius: 3))
+                ForEach(0..<2) { _ in
+                    HStack(spacing: 3) {
+                        ForEach(0..<4) { column in
+                            RoundedRectangle(cornerRadius: 2).fill(column == 3 ? ink(0xFFD47D) : .white)
+                                .frame(width: 7, height: 6)
+                        }
+                    }
+                }
+            }
         case .portManager:
             VStack(spacing: 3) {
                 ForEach(0..<2) { _ in

@@ -1,17 +1,51 @@
 import SwiftUI
 
+/// A deferred tool action must never run until the current editor can be left safely.
+@MainActor
+struct WorkspaceRoute {
+    let destination: SidebarDestination
+    var historyDirection: WorkspaceHistory.Direction?
+    var perform: (@MainActor () -> Void)?
+
+    static func request(_ destination: SidebarDestination, center: NotificationCenter = .default,
+                        perform: @escaping @MainActor () -> Void) {
+        let route = WorkspaceRoute(destination: destination, perform: perform)
+        center.post(name: .inchspaceGoToTool, object: route)
+    }
+}
+
+enum WorkspaceChange {
+    case open(WorkspaceRoute)
+    case close(SidebarDestination)
+
+    func leaves(_ selection: SidebarDestination) -> Bool {
+        switch self {
+        case .open(let route): route.destination != selection
+        case .close(let page): page == selection
+        }
+    }
+
+    var confirmationTitle: String {
+        switch self {
+        case .open(let route): "放弃更改并打开\(route.destination.title)"
+        case .close: "放弃更改并关闭页面"
+        }
+    }
+}
+
 struct AppNavigationShell<Detail: View>: View {
     @Binding var selection: SidebarDestination
+    var routeCenter: NotificationCenter = .default
     @ViewBuilder var detail: (SidebarDestination) -> Detail
     @State private var visibility = NavigationSplitViewVisibility.all
     @State private var searchRequest = 0
     @State private var endSearchRequest = 0
-    @State private var launchpadRequest = 0
+    @State private var reselectRequest = 0
     @State private var hasInlineEdits = false
-    @State private var pendingLaunchpad: LaunchpadNavigation?
+    @State private var pendingChange: WorkspaceChange?
     @State private var showsShortcuts = false
     @State private var toolLibrary = OverviewLibraryState()
-    @State private var history = WorkspaceHistory()
+    @State private var navigation = WorkspaceNavigation()
     @AppStorage(RecentTools.storageKey) private var recent = RecentTools()
     @AppStorage(PinnedTools.storageKey) private var pins = PinnedTools()
     @AppStorage("overview.showFavorites") private var showFavorites = false
@@ -19,28 +53,46 @@ struct AppNavigationShell<Detail: View>: View {
     private var sidebarSelection: Binding<SidebarDestination?> {
         Binding(get: { selection }, set: { item in
             guard let item else { return }
-            if item == .workspace && selection != .workspace && hasInlineEdits {
-                pendingLaunchpad = .direct
-            } else if item == selection {
-                dismissLibrary()
-                // Reopening the launchpad returns to app favorites from any category or group.
-                if item == .workspace { launchpadRequest += 1 }
-            } else {
-                selection = item
-            }
+            request(.open(WorkspaceRoute(destination: item)))
         })
+    }
+
+    private func request(_ change: WorkspaceChange) {
+        guard pendingChange == nil else { return }
+        if hasInlineEdits && change.leaves(selection) {
+            pendingChange = change
+        } else { apply(change) }
+    }
+
+    private func apply(_ change: WorkspaceChange) {
+        switch change {
+        case .close(let page):
+            let next = navigation.close(page, selection: selection)
+            if next != selection { selection = next }
+        case .open(let route):
+            if let direction = route.historyDirection {
+                guard navigation.history.destination(direction) == route.destination else { return }
+                _ = navigation.history.move(direction)
+            }
+            dismissLibrary()
+            if selection == route.destination { reselectRequest += 1 }
+            else { selection = route.destination }
+            route.perform?()
+        }
     }
 
     var body: some View {
         NavigationSplitView(columnVisibility: $visibility) {
-            AppSidebar(selection: sidebarSelection)
+            AppSidebar(selection: sidebarSelection, openPages: navigation.openPages, reselectRequest: reselectRequest) {
+                request(.close($0))
+            }
         } detail: {
             GeometryReader { geometry in
                 // Browsing tools must not discard the current page's filters, selection, or drafts.
                 ZStack(alignment: .topLeading) {
                     detail(selection)
                         .environment(\.workspaceDestination, selection)
-                        .environment(\.launchpadRequest, launchpadRequest)
+                        .environment(\.launchpadRequest, reselectRequest)
                         .id(selection)
                         .onPreferenceChange(UnsavedInlineEdits.self) { hasInlineEdits = $0 }
                         .disabled(toolLibrary.isVisible)
@@ -65,10 +117,9 @@ struct AppNavigationShell<Detail: View>: View {
         .environment(\.openDestination, OpenDestinationAction(selection: sidebarSelection))
         .environment(\.overviewLibrary, $toolLibrary)
         .focusedSceneValue(\.toolSearchContext, ToolSearchContext(destination: selection, libraryVisible: toolLibrary.isVisible))
-        .onChange(of: selection) { previous, item in
-            history.visit(from: previous, to: item)
-            recent.record(item)
-            dismissLibrary()
+        .onChange(of: selection, initial: true) { previous, item in
+            navigation.visit(from: previous, to: item)
+            if previous != item { recent.record(item) }
         }
         .onChange(of: toolLibrary.browsing) { _, browsing in
             if browsing { searchRequest += 1 }
@@ -76,23 +127,16 @@ struct AppNavigationShell<Detail: View>: View {
         .onReceive(NotificationCenter.default.publisher(for: .inchspaceShowToolSearch)) { _ in
             searchRequest += 1
         }
-        .onReceive(NotificationCenter.default.publisher(for: .inchspaceGoToTool)) { event in
-            if let item = event.object as? SidebarDestination { sidebarSelection.wrappedValue = item }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .inchspaceSelectTerminal)) { _ in
-            sidebarSelection.wrappedValue = .terminal
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .inchspaceCreateFileSync)) { _ in
-            sidebarSelection.wrappedValue = .fileSync
+        .onReceive(routeCenter.publisher(for: .inchspaceGoToTool)) { event in
+            if let route = event.object as? WorkspaceRoute { request(.open(route)) }
+            else if let item = event.object as? SidebarDestination { sidebarSelection.wrappedValue = item }
         }
         .onReceive(NotificationCenter.default.publisher(for: .inchspaceShowShortcuts)) { _ in showsShortcuts = true }
         .sheet(isPresented: $showsShortcuts) { ShortcutReferenceView() }
         .confirmationDialog("\(selection.title)中有未保存的更改", isPresented: Binding(
-            get: { pendingLaunchpad != nil }, set: { if !$0 { pendingLaunchpad = nil } }
-        ), titleVisibility: .visible, presenting: pendingLaunchpad) { request in
-            Button("放弃更改并打开启动台", role: .destructive) {
-                if let destination = request.confirm(in: &history) { selection = destination }
-            }
+            get: { pendingChange != nil }, set: { if !$0 { pendingChange = nil } }
+        ), titleVisibility: .visible, presenting: pendingChange) { change in
+            Button(change.confirmationTitle, role: .destructive) { apply(change) }
             Button("继续编辑", role: .cancel) { dismissLibrary() }
         }
     }
@@ -174,16 +218,13 @@ struct AppNavigationShell<Detail: View>: View {
     }
 
     private func historyButton(_ direction: WorkspaceHistory.Direction) -> some View {
-        let target = toolLibrary.isVisible ? (direction == .back ? selection : nil) : history.destination(direction)
+        let target = toolLibrary.isVisible ? (direction == .back ? selection : nil) : navigation.history.destination(direction)
         let title = direction == .back ? "后退" : "前进"
         return Button(title, systemImage: direction == .back ? "chevron.backward" : "chevron.forward") {
             if toolLibrary.isVisible {
                 dismissLibrary()
-            } else if target == .workspace && hasInlineEdits {
-                // Don't move the cursor until the user chooses to leave the editor.
-                pendingLaunchpad = .history(direction)
-            } else if let item = history.move(direction) {
-                sidebarSelection.wrappedValue = item
+            } else if let target {
+                request(.open(WorkspaceRoute(destination: target, historyDirection: direction)))
             }
         }
         .disabled(target == nil)
@@ -219,6 +260,26 @@ extension EnvironmentValues {
     @Entry var launchpadRequest = 0
 }
 
+/// Open pages belong to this window. Revisiting a page moves the history cursor, never its row.
+struct WorkspaceNavigation {
+    private(set) var openPages: [SidebarDestination] = []
+    var history = WorkspaceHistory()
+
+    mutating func visit(from previous: SidebarDestination, to page: SidebarDestination) {
+        history.visit(from: previous, to: page)
+        if page != .overview && !openPages.contains(page) { openPages.append(page) }
+    }
+
+    mutating func close(_ page: SidebarDestination, selection: SidebarDestination) -> SidebarDestination {
+        guard let index = openPages.firstIndex(of: page) else { return selection }
+        openPages.remove(at: index)
+        let neighbor = openPages.indices.contains(index) ? openPages[index] : openPages.last ?? .overview
+        let next = page == selection ? neighbor : selection
+        history.remove(page, selecting: next)
+        return next
+    }
+}
+
 /// Window navigation includes the overview and launchpad, unlike the persisted recent tools.
 struct WorkspaceHistory {
     enum Direction: Int { case back = -1, forward = 1 }
@@ -243,6 +304,20 @@ struct WorkspaceHistory {
         guard let item = destination(direction) else { return nil }
         index += direction.rawValue
         return item
+    }
+
+    /// Keep both history branches and collapse adjacent duplicates left by a closed page.
+    mutating func remove(_ closed: SidebarDestination, selecting selection: SidebarDestination) {
+        var remaining: [SidebarDestination] = []
+        var cursor = 0
+        for (position, page) in pages.enumerated() {
+            let item = position == index ? selection : page
+            guard item != closed else { continue }
+            if remaining.last != item { remaining.append(item) }
+            if position == index { cursor = remaining.count - 1 }
+        }
+        pages = remaining
+        index = cursor
     }
 }
 

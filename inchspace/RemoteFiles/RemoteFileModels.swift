@@ -1,11 +1,25 @@
 import Foundation
 import UniformTypeIdentifiers
 
-enum FileItemKind: String, Sendable {
+nonisolated enum FileItemKind: String, Codable, Sendable {
     case file, directory, symbolicLink
 }
 
-struct FileItem: Identifiable, Hashable, Sendable {
+nonisolated struct FilePaneDrag: Codable, Sendable {
+    private let generation: UUID
+    private let paths: Set<String>
+
+    init(item: FileItem, selection: Set<String>, generation: UUID) {
+        self.generation = generation
+        paths = selection.contains(item.id) ? selection : [item.id]
+    }
+
+    func selectedPaths(for current: UUID) -> Set<String> {
+        generation == current ? paths : []
+    }
+}
+
+nonisolated struct FileItem: Identifiable, Hashable, Codable, Sendable {
     let id: String
     var name: String
     var path: String
@@ -71,17 +85,18 @@ struct PendingHostTrust: Identifiable, Sendable {
     let changed: Bool
 }
 
-enum TransferDirection: String, Sendable {
+nonisolated enum TransferDirection: String, Codable, Sendable {
     case upload, download
     var symbol: String { self == .upload ? "arrow.up" : "arrow.down" }
 }
 
 enum TransferState: String, Sendable {
-    case waiting, transferring, completed, failed, cancelled
+    case waiting, transferring, paused, completed, failed, cancelled
     var title: String {
         switch self {
         case .waiting: "等待中"
         case .transferring: "传输中"
+        case .paused: "已暂停"
         case .completed: "已完成"
         case .failed: "失败"
         case .cancelled: "已取消"
@@ -100,11 +115,31 @@ struct FileTransfer: Identifiable, Sendable {
     var bytesPerSecond: Double
     var state: TransferState
     var error: String?
+    var warning: String?
     // Retrying preserves the queue row, while a cancellation approval belongs to one attempt.
     var attemptID = UUID()
+    var connectionGeneration: UUID?
+    var serverName: String? = nil
+    var isDirectory = false
+    var isPublishing = false
+    var isResumable = false
+    var hasPartialData = false
+    var awaitingConnection = false
+    var requiresDirectoryConfirmation = false
 
-    var progress: Double { totalBytes > 0 ? min(1, Double(transferredBytes) / Double(totalBytes)) : 0 }
-    var eta: TimeInterval? { bytesPerSecond > 1024 ? Double(max(0, totalBytes - transferredBytes)) / bytesPerSecond : nil }
+    var canPause: Bool { isResumable && !isPublishing && (state == .waiting || state == .transferring) }
+    var canResume: Bool { isResumable && !awaitingConnection && state == .paused }
+    var canCancel: Bool { state == .waiting || state == .paused || (state == .transferring && !isPublishing) }
+    var hasByteProgress: Bool { totalBytes > 0 && !(direction == .upload && isDirectory) }
+
+    var progress: Double {
+        if state == .completed { return 1 }
+        return totalBytes > 0 ? min(1, Double(transferredBytes) / Double(totalBytes)) : 0
+    }
+    var eta: TimeInterval? {
+        guard state == .transferring, bytesPerSecond > 1024, totalBytes > transferredBytes else { return nil }
+        return Double(totalBytes - transferredBytes) / bytesPerSecond
+    }
 }
 
 enum TransferConflictChoice: String, CaseIterable, Identifiable {
@@ -114,10 +149,13 @@ enum TransferConflictChoice: String, CaseIterable, Identifiable {
 
 struct PendingTransferConflict: Identifiable {
     let id = UUID()
+    var batchID = UUID()
     let direction: TransferDirection
     let item: FileItem
     let destination: String
     let existingSize: Int64
+    var existing: FileItem?
+    var isReserved = false
     var uploadContents: Data? = nil
     var opensFile = false
 }
@@ -134,6 +172,7 @@ struct FileNamePrompt: Identifiable {
 enum RemoteFileError: LocalizedError {
     case noServer, hostNotTrusted(PendingHostTrust), hostKeyChanged(PendingHostTrust)
     case authenticationFailed, timeout, permissionDenied, processFailed(String), invalidListing
+    case destinationChanged, invalidPath
 
     var errorDescription: String? {
         switch self {
@@ -145,6 +184,8 @@ enum RemoteFileError: LocalizedError {
         case .permissionDenied: "没有权限执行此操作。"
         case .processFailed(let message): message
         case .invalidListing: "无法解析服务器返回的目录信息。"
+        case .destinationChanged: "目标已存在或已更改。请刷新目录并重新选择如何处理同名项目。"
+        case .invalidPath: "SFTP 路径不能为空，也不能包含换行符或空字符。"
         }
     }
 }

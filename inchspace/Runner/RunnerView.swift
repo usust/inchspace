@@ -45,6 +45,18 @@ struct RunnerView: WorkspacePage {
             }
         }
         .appWindowToolbar(.runner, subtitle: subtitle) { toolbarActions }
+        .onChange(of: store.requestedLogTaskID, initial: true) { _, id in
+            guard let id else { return }
+            store.requestedLogTaskID = nil
+            page = .dashboard
+            logTaskID = id
+        }
+        .onChange(of: store.requestedLocalServiceID, initial: true) { _, id in
+            if id != nil { page = .localServices }
+        }
+        .sheet(item: $store.requestedServiceLog) { presentation in
+            ServiceTextLogView(title: presentation.title, text: presentation.text)
+        }
         .appCommands {
             AppCommand(page == .dashboard ? "新建任务…" : "添加服务…", key: "n", action: newItem)
             if page == .localServices { AppCommand("刷新服务", key: "r") { Task { await store.refreshLocalServices() } } }

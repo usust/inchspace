@@ -143,6 +143,14 @@ final class LaunchpadRepository: ObservableObject {
         if persist, library != original { scheduleSave() }
     }
 
+    func addPetWebsite(host: String, url: URL) throws {
+        guard interactiveSnapshot == nil, hasReadableLocalData else {
+            throw SystemToolError(message: "请先完成启动台编辑，或检查收藏库是否可用。")
+        }
+        try add(LaunchItem(name: host, category: .website, target: .website(url: url.absoluteString)),
+                capacity: library.layout.capacity)
+    }
+
     func add(_ item: LaunchItem, capacity: Int) throws {
         guard !library.items.contains(where: {
             $0.id == item.id || $0.target.deduplicationKey == item.target.deduplicationKey

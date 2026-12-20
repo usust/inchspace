@@ -8,8 +8,9 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct AppRepairView: WorkspacePage {
+    @ObservedObject var model: AppRepairViewModel
     var onInspection: ((Int, Int, Int) -> Void)?
-    @StateObject private var model = AppRepairViewModel()
+    @ObservedObject private var petRoute = PetFileRoute.shared
     @State private var isDropTargeted = false
     @State private var showsRepairConfirmation = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -32,6 +33,14 @@ struct AppRepairView: WorkspacePage {
             if model.urls.count <= 1 || selection.count == 1 { content }
         }
         .contentShape(Rectangle())
+        .onChange(of: petRoute.id(for: .appRepair), initial: true) { _, _ in
+            guard let url = petRoute.take(.appRepair) else { return }
+            guard !busy else {
+                model.presentedError = PresentedError(title: "无法检测", message: "请先等待当前检测完成。")
+                return
+            }
+            model.inspect([url])
+        }
         .overlay {
             if isDropTargeted { RoundedRectangle(cornerRadius: AppTokens.radiusCard).strokeBorder(Color.accentColor, lineWidth: 2).padding(8).allowsHitTesting(false) }
         }
@@ -52,7 +61,7 @@ struct AppRepairView: WorkspacePage {
                 .disabled(busy).help(busy ? "正在处理当前应用" : "选择本机应用以检测")
                 .accessibilityLabel(model.report == nil ? "选择要检测的应用" : "更换检测应用")
         }
-        .onChange(of: model.working) { _, working in
+        .onChange(of: model.working, initial: true) { _, working in
             guard !working, !model.urls.isEmpty else { return }
             let issues = model.reports.values.filter { !$0.removalPassedValidation }.count
             onInspection?(model.reports.count, issues, model.failures.count)

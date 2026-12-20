@@ -18,21 +18,21 @@ enum ToolSection: String, CaseIterable, Identifiable {
 
     var destinations: [SidebarDestination] {
         switch self {
-        case .development: [.terminal, .runner, .pythonEnvironments, .environmentVariables, .codexChats]
+        case .development: [.terminal, .runner, .pythonEnvironments, .environmentVariables, .radixCalculator, .codexChats]
         case .files: [.remoteFiles, .fileSync, .autoArchive, .archiveCleaner]
         case .connections: [.servers, .developer, .portManager, .hotspot]
         case .system: [.appLanguage, .appRepair, .sleepConfiguration]
-        case .productivity: [.screenTranslation]
+        case .productivity: [.screenTranslation, .desktopPet, .bitwarden]
         }
     }
 }
 
 enum SidebarDestination: String, CaseIterable, Identifiable, Codable, Transferable, Sendable {
     case overview, workspace, aiChat
-    case terminal, runner, pythonEnvironments, environmentVariables, codexChats
+    case terminal, runner, pythonEnvironments, environmentVariables, radixCalculator, codexChats
     case servers, remoteFiles, fileSync, autoArchive, archiveCleaner
     case developer, portManager, hotspot, appLanguage, appRepair, sleepConfiguration
-    case screenTranslation
+    case screenTranslation, desktopPet, bitwarden
 
     var id: Self { self }
     static let workspaceItems: [Self] = [.overview, .workspace, .aiChat]
@@ -55,6 +55,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Codable, Transferab
         case .runner: "运行中心"
         case .pythonEnvironments: "Python 环境"
         case .environmentVariables: "环境变量"
+        case .radixCalculator: "进制计算器"
         case .codexChats: "Codex 对话"
         case .servers: "服务器"
         case .remoteFiles: "远程文件"
@@ -68,6 +69,8 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Codable, Transferab
         case .appRepair: "应用修复"
         case .sleepConfiguration: "睡眠配置"
         case .screenTranslation: "截图翻译"
+        case .desktopPet: "桌面宠物"
+        case .bitwarden: "Bitwarden"
         }
     }
 
@@ -80,6 +83,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Codable, Transferab
         case .runner: "play.square.stack"
         case .pythonEnvironments: "shippingbox"
         case .environmentVariables: "curlybraces"
+        case .radixCalculator: "plus.forwardslash.minus"
         case .codexChats: "bubble.left.and.bubble.right"
         case .servers: "server.rack"
         case .remoteFiles: "folder"
@@ -93,6 +97,8 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Codable, Transferab
         case .appRepair: "wrench.and.screwdriver"
         case .sleepConfiguration: "moon.zzz"
         case .screenTranslation: "translate"
+        case .desktopPet: "pawprint.fill"
+        case .bitwarden: "lock.shield.fill"
         }
     }
 
@@ -105,6 +111,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Codable, Transferab
         case .runner: "管理命令任务与后台服务"
         case .pythonEnvironments: "创建环境与管理依赖包"
         case .environmentVariables: "编辑 Shell 变量与 PATH"
+        case .radixCalculator: "进制转换、位运算与二进制类型推测"
         case .codexChats: "查看和删除本机 Codex 对话"
         case .servers: "管理主机、凭据与 Xen 集群"
         case .remoteFiles: "浏览目录与传输文件"
@@ -116,8 +123,10 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Codable, Transferab
         case .hotspot: "通过 Mac 的 Wi-Fi 热点共享上网连接"
         case .appLanguage: "为单个应用指定语言"
         case .appRepair: "检查与修复应用启动问题"
-        case .sleepConfiguration: "调整电池与外接电源的睡眠时间"
+        case .sleepConfiguration: "设置系统睡眠、屏幕休眠和屏保启动时间"
         case .screenTranslation: "将截图或选中的英文翻译成简体中文"
+        case .desktopPet: "用宠物气泡处理新邮件、下载、截图和剪贴板内容"
+        case .bitwarden: "在本机搜索登录项、查看和复制密码"
         }
     }
 
@@ -129,16 +138,20 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Codable, Transferab
         case .remoteFiles: "SFTP 下载 上传"
         case .fileSync: "rsync 同步任务"
         case .pythonEnvironments: "venv pip python3"
+        case .radixCalculator: "程序员计算器 编程计算器 进制换算 二进制计算器 二进制转换 十六进制 十进制 八进制 小数转换 整数 补码 浮点数 字长 字节序 大端 小端 大小端 IEEE 754 IEEE754 Float16 Float32 Float64 HEX DEC OCT BIN ASCII Unicode 位移 programmer calculator binary"
         case .terminal: "terminal zsh 命令行 控制台 AI"
         case .aiChat: "AI 聊天 对话 问答 会话 chat chatbot Ollama OpenAI ChatGPT DeepSeek 大模型"
         case .codexChats: "会话 历史记录 归档 chat thread session"
         case .portManager: "TCP UDP port"
         case .hotspot: "互联网共享 网络共享 无线 WiFi 访客 上网 Internet Sharing hotspot"
+        case .sleepConfiguration: "电池 外接电源 屏幕保护程序 屏保时间 screensaver screen saver"
         case .runner: "launchd Homebrew 任务"
         case .workspace: "Launchpad Apps 应用收藏 应用程序 qidongtai qdt 快捷方式 网页 文件夹"
         case .autoArchive: "archive 分类 整理文件夹"
         case .archiveCleaner: "隐藏文件 .DS_Store .Store __MACOSX AppleDouble"
         case .screenTranslation: "划词翻译 选中翻译 屏幕取词 截屏 图片 OCR translate screenshot"
+        case .desktopPet: "桌宠 二次元 美少女 动漫 猫耳 机器人 动物 精灵 喇叭 音响 扬声器 音频 蓝牙 耳机 音箱 新邮件提醒 邮件通知 Apple Mail AirPods headphones speaker Codex pet 下载完成 截图处理 剪贴板智能识别 日历会议 提醒事项 久坐提醒 电量提醒 免打扰 拖放 文件处理 番茄专注 计时 护眼 喝水 AI 等待确认 进度环 天气 快捷操作 隐私 \(PetCharacter.searchNames)"
+        case .bitwarden: "密码查询 密码库 密码管理器 账号 保险库 bw password vault"
         default: ""
         }
     }

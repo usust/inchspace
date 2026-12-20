@@ -6,7 +6,6 @@ struct AIChatToolRun {
     let chat: AIChatSession
     let request: AIChatGeneration
     let model: AIChatModel
-    let mode: AIChatMode
     let tools: [AIChatTool]
     let executor: any AIChatToolExecuting
 }
@@ -17,7 +16,7 @@ extension AIChatStore {
         guard run.request.matches(run.chat) else { throw CancellationError() }
         guard writes.error == nil else { throw AIChatError.historyUnavailable }
         guard run.chat.info.model == run.model, service?.isAvailable(run.model) == true else { throw AIChatError.unavailableModel }
-        guard run.chat.mode == run.mode, run.chat.availableTools == run.tools, toolExecutor === run.executor else {
+        guard run.chat.assistantEnabled, toolExecutor === run.executor else {
             throw AIChatToolError.unavailable
         }
     }
@@ -74,6 +73,13 @@ extension AIChatStore {
                       performed.insert(action).inserted else { throw AIChatToolError.limit }
                 return action
             }
+            // This request ends with a native card. Never replay the call, append a tool
+            // response, or mix a local lookup with a batch that will go back to the model.
+            if let lookup = actions.first(where: { $0.tool == .openBitwarden }) {
+                guard actions.count == 1 else { throw AIChatToolError.invalidCall }
+                try await presentBitwarden(lookup, run: run)
+                return
+            }
             let assistant = TerminalAIProviderMessage(role: "assistant", content: text, toolCalls: calls)
             try context.reserve(Self.protocolCost(assistant))
             exchanges.append(assistant)
@@ -110,6 +116,29 @@ extension AIChatStore {
         AIChatContextBuilder.cost(String(decoding: try JSONEncoder().encode(message), as: UTF8.self))
     }
 
+    private func presentBitwarden(_ action: AIChatToolAction, run: AIChatToolRun) async throws {
+        let chat = run.chat
+        guard let question = chat.messages.dropLast().last, question.role == .user else { throw AIChatToolError.invalidCall }
+        guard let query = BitwardenChatLookup.keyword(suggested: action.bitwardenQuery, in: question.content) else {
+            let separator = chat.messages.last?.content.isEmpty == false ? "\n\n" : ""
+            receive(separator + "想查哪个网站或应用的密码？只需告诉我名称，例如「GitHub」。", in: chat, request: run.request)
+            return
+        }
+        let localAction = AIChatToolAction(tool: .openBitwarden, bitwardenQuery: query)
+        var record = AIChatToolRecord(tool: .openBitwarden)
+        update(record, run: run)
+        let decision = try await consent(localAction, recordID: record.id, run: run)
+        guard case .allow(nil) = decision else {
+            record.state = .denied
+            update(record, run: run)
+            throw CancellationError()
+        }
+        guard selected === chat else { throw CancellationError() }
+        chat.bitwardenLookup = BitwardenChatLookup(query: query, recordID: record.id)
+        record.state = .completed
+        update(record, run: run)
+    }
+
     private func execute(_ action: AIChatToolAction, run: AIChatToolRun) async throws -> AIChatToolRecord {
         try validate(run)
         var record = AIChatToolRecord(tool: action.tool)
@@ -122,6 +151,7 @@ extension AIChatStore {
         }
         guard target?.matches(action.tool) ?? (action.tool.resource == .none) else { throw AIChatToolError.staleTarget }
         record.state = .running
+        run.request.setPetPhase(.executing, in: run.chat)
         update(record, run: run)
         // Persist intent before any side effect. Recovery marks an interrupted operation as uncertain.
         await writes.flush()

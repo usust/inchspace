@@ -9,6 +9,19 @@ nonisolated final class CancellableProcess: @unchecked Sendable {
     private let lock = NSLock()
     private var process: Process?
     private var cancelled = false
+    @MainActor var onPublishing: (() throws -> Void)?
+    @MainActor var publishWarning: String?
+
+    func checkCancellation() throws {
+        try Task.checkCancellation()
+        if lock.withLock({ cancelled }) { throw CancellationError() }
+    }
+
+    // Coordinate with the queue on the main actor before a rename can change the destination.
+    @MainActor func beginPublishing() throws {
+        try checkCancellation()
+        try onPublishing?()
+    }
 
     func launch(_ process: Process) throws {
         try lock.withLock {

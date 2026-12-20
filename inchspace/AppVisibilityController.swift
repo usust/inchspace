@@ -152,9 +152,8 @@ final class AppWindowPreferences: ObservableObject {
         defaults.set(value, forKey: Key.shortcutOpensLaunchpad)
     }
 
-    /// 新建主窗口时导航视图还没有订阅通知，先让它从启动台开始显示。
-    func prepareLaunchpadForNewWindow() {
-        defaults.set(SidebarDestination.workspace.rawValue, forKey: "navigation.destination")
+    fileprivate func setInitialDestination(_ destination: SidebarDestination) {
+        defaults.set(destination.rawValue, forKey: "navigation.destination")
     }
 
     /// 导入仅改变可迁移偏好，不触及当前设备的驻留方式和快捷键。
@@ -267,6 +266,14 @@ final class AppVisibilityController: NSObject, ObservableObject {
         openMainWindow = action
     }
 
+    var hasModalEditor: Bool { mainWindow?.attachedSheet != nil || NSApp.modalWindow != nil }
+
+    /// 仅在导航视图尚未订阅通知时预设首页。已有窗口由导航视图确认未保存的更改。
+    func prepareDestinationForNewWindow(_ destination: SidebarDestination) {
+        guard mainWindow == nil else { return }
+        preferences.setInitialDestination(destination)
+    }
+
     func showMainWindow() {
         start()
         let wasVisible = mainWindow?.isVisible == true && !NSApp.isHidden
@@ -294,7 +301,7 @@ final class AppVisibilityController: NSObject, ObservableObject {
             panel.makeKeyAndOrderFront(nil)
             return
         }
-        if mainWindow == nil { preferences.prepareLaunchpadForNewWindow() }
+        prepareDestinationForNewWindow(.workspace)
         showMainWindow()
         guard mainWindow?.attachedSheet == nil else { return }
         NotificationCenter.default.post(name: .inchspaceGoToTool, object: SidebarDestination.workspace)
@@ -697,6 +704,9 @@ enum AppInstancePolicy {
 final class InchspaceApplicationDelegate: NSObject, NSApplicationDelegate {
     private var isDuplicateInstance = false
     let aiChat = AIChatStore()
+    private(set) lazy var remoteFiles = RemoteFileWorkspace(
+        recoveryDirectory: NSClassFromString("XCTestCase") == nil ? TransferRecoveryStore.applicationDirectory : nil
+    )
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         NSWindow.allowsAutomaticWindowTabbing = false
@@ -739,6 +749,7 @@ final class InchspaceApplicationDelegate: NSObject, NSApplicationDelegate {
         AppVisibilityController.shared.start()
         if NSClassFromString("XCTestCase") == nil {
             ScreenTranslationController.shared.start()
+            DesktopPetController.shared.start()
         }
     }
 
@@ -752,10 +763,10 @@ final class InchspaceApplicationDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard aiChat.selected != nil else { return .terminateNow }
+        guard !isDuplicateInstance, aiChat.selected != nil || remoteFiles.hasPendingShutdownWork else { return .terminateNow }
         Task {
-            await aiChat.prepareForTermination()
-            if let error = aiChat.writes.error {
+            if aiChat.selected != nil { await aiChat.prepareForTermination() }
+            if aiChat.selected != nil, let error = aiChat.writes.error {
                 let alert = NSAlert()
                 alert.messageText = "本地对话记录无法保存"
                 alert.informativeText = error + "\n退出会丢失尚未写入的更改。"
@@ -766,6 +777,7 @@ final class InchspaceApplicationDelegate: NSObject, NSApplicationDelegate {
                     return
                 }
             }
+            await remoteFiles.prepareForTermination()
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater

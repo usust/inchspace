@@ -3,6 +3,7 @@ import SwiftUI
 
 struct AppLanguageView: WorkspacePage {
     @StateObject private var model = AppLanguageViewModel()
+    @ObservedObject private var petRoute = PetFileRoute.shared
     @SceneStorage("language.query") private var query = ""
     @SceneStorage("language.source") private var source = AppLanguageFilter.all.rawValue
     @SceneSelection<String>("language.selection") private var savedSelection
@@ -11,17 +12,25 @@ struct AppLanguageView: WorkspacePage {
         AppLanguageWorkbenchView(model: model)
             .preference(key: UnsavedInlineEdits.self, value: model.selection != nil && model.selectedLanguage != model.savedLanguage)
             .task {
-                guard model.applications.isEmpty else { return }
+                guard model.applications.isEmpty else { consumePetRequest(); return }
                 let restored = savedSelection
                 model.search = query
                 model.filter = AppLanguageFilter(rawValue: source) ?? .all
                 await model.refresh()
                 guard !Task.isCancelled else { return }
                 model.selections = restored.intersection(model.filteredApplications.map(\.id))
+                consumePetRequest()
             }
+            .onChange(of: petRoute.id(for: .appLanguage)) { _, _ in consumePetRequest() }
+            .onChange(of: model.isScanning) { _, scanning in if !scanning { consumePetRequest() } }
             .onChange(of: model.search) { _, value in query = value }
             .onChange(of: model.filter) { _, value in source = value.rawValue }
             .onChange(of: model.selections) { _, value in savedSelection = value; model.loadPreference() }
+    }
+
+    private func consumePetRequest() {
+        guard !model.isScanning, let url = petRoute.take(.appLanguage) else { return }
+        model.selectDroppedApp(url)
     }
 }
 

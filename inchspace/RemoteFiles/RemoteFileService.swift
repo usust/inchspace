@@ -3,114 +3,88 @@ import Foundation
 @MainActor
 final class RemoteFileService {
     private let controlSuffix: String
+    private let jumpHost: SFTPJumpHost?
+    private let transport: SFTPTransport
+    private var connection: SFTPConnection?
+    var server: Server? { connection?.verified == true ? connection?.server : nil }
+    private(set) var verifiedTransferHostID: String?
+    typealias BatchRunner = @MainActor (String, CancellableProcess?) async throws -> ProcessResult
+    private let batchRunner: BatchRunner?
 
-    init(controlSuffix: String = "") { self.controlSuffix = controlSuffix }
-    private(set) var server: Server?
-    private var credential: SSHCredential?
-    private var acceptedKeyLine: String?
-    private var passwordScriptURL: URL?
-    private var securityScopedKeyURL: URL?
-
-    private static var supportDirectory: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        return base.appending(path: "inchspace/RemoteFiles", directoryHint: .isDirectory)
+    init(controlSuffix: String = "", jumpHost: SFTPJumpHost? = nil, transport: SFTPTransport? = nil, batchRunner: BatchRunner? = nil) {
+        self.controlSuffix = controlSuffix
+        self.jumpHost = jumpHost
+        self.transport = transport ?? .system
+        self.batchRunner = batchRunner
     }
-    private static var knownHostsURL: URL { supportDirectory.appending(path: "known_hosts") }
-    private static let listingPattern = try? NSRegularExpression(
+
+    nonisolated private static let listingPattern = try? NSRegularExpression(
         pattern: #"^([bcdlps-][rwxStTs-]{9}[+@.]?)\s+\S+\s+\S+\s+\S+\s+(\d+)\s+(\S+)\s+(\d{1,2})\s+(\S+)\s+(.+)$"#
     )
-    private static let recentListingDateFormatter: DateFormatter = {
+    nonisolated private static let recentListingDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = .current
         formatter.dateFormat = "yyyy MMM d HH:mm"
         return formatter
     }()
-    private static let historicalListingDateFormatter: DateFormatter = {
+    nonisolated private static let historicalListingDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = .current
         formatter.dateFormat = "MMM d yyyy"
         return formatter
     }()
-    private func controlPath(for server: Server) -> String {
-        // Unix-domain socket paths are limited to roughly 100 bytes on macOS.
-        // Keep this out of the much longer Application Support path.
-        FileManager.default.temporaryDirectory
-            .appending(path: "inchspace-ssh-\(server.id.uuidString.prefix(12))\(controlSuffix)")
-            .path
-    }
-
-    func preflight(server: Server, credential: SSHCredential?) async throws -> PendingHostTrust? {
-        let scan = try await OpenSSHProcess.run(
-            executable: "/usr/bin/ssh-keyscan",
-            arguments: ["-T", String(max(2, server.connectionTimeout)), "-p", String(server.port), server.host]
-        )
-        let lines = scan.output.split(separator: "\n").map(String.init).filter { !$0.hasPrefix("#") }
-        guard let keyLine = preferredKeyLine(lines) else {
-            throw classify(scan.output.isEmpty ? "无法从服务器读取 Host Key。" : scan.output)
-        }
-        let fields = keyLine.split(separator: " ")
-        guard fields.count >= 3 else { throw RemoteFileError.processFailed("服务器返回了无效的 Host Key。") }
-        let fingerprint = try await fingerprint(for: keyLine)
-        let hostToken = server.port == 22 ? server.host : "[\(server.host)]:\(server.port)"
-        let normalized = "\(hostToken) \(fields[1]) \(fields[2])"
-        let known = (try? String(contentsOf: Self.knownHostsURL, encoding: .utf8)) ?? ""
-        let matchingHostLines = known.split(separator: "\n").map(String.init).filter { $0.split(separator: " ").first == Substring(hostToken) }
-        if matchingHostLines.contains(where: { $0 == normalized }) {
-            acceptedKeyLine = normalized
-            return nil
-        }
-        return PendingHostTrust(
-            host: server.host,
-            algorithm: String(fields[1]).replacingOccurrences(of: "ssh-", with: "").uppercased(),
-            fingerprint: fingerprint,
-            keyLine: normalized,
-            changed: !matchingHostLines.isEmpty
-        )
-    }
 
     func trust(_ request: PendingHostTrust) throws {
-        try FileManager.default.createDirectory(at: Self.supportDirectory, withIntermediateDirectories: true)
-        var lines = ((try? String(contentsOf: Self.knownHostsURL, encoding: .utf8)) ?? "")
-            .split(separator: "\n").map(String.init)
-        let token = request.keyLine.split(separator: " ").first.map(String.init) ?? request.host
-        lines.removeAll { $0.split(separator: " ").first.map(String.init) == token }
-        lines.append(request.keyLine)
-        try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: Self.knownHostsURL, options: .atomic)
-        acceptedKeyLine = request.keyLine
+        try transport.trust(request)
     }
 
     func connect(server: Server, credential: SSHCredential?) async throws -> String {
         disconnect()
-        if let trust = try await preflight(server: server, credential: credential) {
-            throw trust.changed ? RemoteFileError.hostKeyChanged(trust) : RemoteFileError.hostNotTrusted(trust)
+        try SFTPJumpHost.validate(jumpHost, for: server)
+        let jump = try jumpHost.map {
+            try SFTPConnection(server: $0.server, credential: $0.credential, controlSuffix: controlSuffix, transport: transport)
         }
-        self.server = server
-        self.credential = credential
-        try prepareCredential()
-        let result = try await runSFTP("pwd\n")
-        guard result.status == 0 else { disconnect(); throw classify(result.output) }
-        let pattern = #"Remote working directory: (.+)"#
-        if let match = result.output.range(of: pattern, options: .regularExpression) {
-            return String(result.output[match]).replacingOccurrences(of: "Remote working directory: ", with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+        let login = try SFTPConnection(server: server, credential: credential, jump: jump, controlSuffix: controlSuffix, transport: transport)
+        connection = login
+        let result: ProcessResult
+        do {
+            try await login.prepare()
+            guard connection === login else { throw CancellationError() }
+            result = try await runSFTP("pwd\n")
+            guard connection === login else { throw CancellationError() }
+            guard result.status == 0 else { throw classify(result.output) }
+            verifiedTransferHostID = login.verifiedTransferHostID
+        } catch {
+            if connection === login { disconnect() }
+            throw error
         }
-        return "."
+        return Self.workingDirectory(in: result.output) ?? "."
+    }
+
+    private static func workingDirectory(in output: String) -> String? {
+        let prefix = "Remote working directory: "
+        guard let line = output.split(whereSeparator: \.isNewline).last(where: { $0.hasPrefix(prefix + "/") }) else { return nil }
+        return String(line.dropFirst(prefix.count))
+    }
+
+    // Persist the server's absolute path. A relative path can point elsewhere after a
+    // login directory change, and resolving '..' locally would mishandle remote symlinks.
+    func resolvedDirectory(_ path: String) async throws -> String {
+        if path == "/" || (path.hasPrefix("/") && !path.contains("//") && !path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." })) {
+            return path
+        }
+        let result = try await runSFTP("cd \(quote(path))\npwd\n")
+        guard result.status == 0 else { throw classify(result.output) }
+        guard let resolved = Self.workingDirectory(in: result.output) else { throw RemoteFileError.invalidListing }
+        return resolved
     }
 
     func disconnect() {
-        if let server {
-            let arguments = ["-S", controlPath(for: server), "-p", String(server.port), "-O", "exit", "\(server.user)@\(server.host)"]
-            Task { _ = try? await OpenSSHProcess.run(executable: "/usr/bin/ssh", arguments: arguments) }
-        }
-        server = nil
-        credential = nil
-        acceptedKeyLine = nil
-        if let url = passwordScriptURL { try? FileManager.default.removeItem(at: url) }
-        passwordScriptURL = nil
-        securityScopedKeyURL?.stopAccessingSecurityScopedResource()
-        securityScopedKeyURL = nil
+        verifiedTransferHostID = nil
+        connection?.close()
+        connection = nil
     }
 
     /// Pull directory contents with rsync, using the same credentials and verified host key as SFTP.
@@ -134,14 +108,14 @@ final class RemoteFileService {
     }
 
     private func syncSSHArguments() throws -> [String] {
-        guard let server else { throw RemoteFileError.noServer }
+        guard let connection, let server, jumpHost == nil else { throw RemoteFileError.noServer }
         var ssh = ["/usr/bin/ssh", "-p", String(server.port),
                    "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
                    "-o", "ConnectTimeout=\(max(1, server.connectionTimeout))",
                    "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
-                   "-o", OpenSSHProcess.configurationOption("UserKnownHostsFile", value: Self.knownHostsURL.path),
-                   "-o", OpenSSHProcess.configurationOption("ControlPath", value: controlPath(for: server))]
-        if let credential, credential.authentication == .sshKey, !credential.keyPath.isEmpty {
+                   "-o", OpenSSHProcess.configurationOption("UserKnownHostsFile", value: transport.knownHostsURL.path),
+                   "-o", OpenSSHProcess.configurationOption("ControlPath", value: connection.controlPath)]
+        if let credential = connection.credential, credential.authentication == .sshKey, !credential.keyPath.isEmpty {
             ssh += ["-i", credential.keyPath]
         }
         return ssh
@@ -178,14 +152,28 @@ final class RemoteFileService {
         """
     }
 
-    func list(_ path: String, showsHiddenFiles: Bool) async throws -> [FileItem] {
+    func list(_ path: String, showsHiddenFiles: Bool, cancellation: CancellableProcess? = nil) async throws -> [FileItem] {
         // `cd` follows directory symlinks and also verifies that the target is
         // actually a readable directory before returning any listing rows.
-        let result = try await runSFTP("cd \(quote(path))\nls -la .\n")
+        // Numeric IDs keep spaces in a user or group name out of the listing columns.
+        try cancellation?.checkCancellation()
+        let result = try await runSFTP("cd \(quote(path))\nls -lan .\n", cancellation: cancellation)
+        try cancellation?.checkCancellation()
         guard result.status == 0 else { throw classify(result.output) }
-        return result.output.split(separator: "\n").compactMap { Self.parseListingLine(String($0), parent: path) }
-            .filter { $0.name != "." && $0.name != ".." && (showsHiddenFiles || !$0.name.hasPrefix(".")) }
-            .sorted(by: FileItem.defaultOrder)
+        return try await Self.parseListing(result.output, parent: path, showsHiddenFiles: showsHiddenFiles)
+    }
+
+    @concurrent private static func parseListing(_ output: String, parent: String, showsHiddenFiles: Bool) async throws -> [FileItem] {
+        var items = [FileItem]()
+        var names = Set<String>()
+        for line in output.split(separator: "\n") where !line.hasPrefix("sftp> ") {
+            // A skipped or ambiguous entry could make a later replacement look like a new upload.
+            guard let item = parseListingLine(String(line), parent: parent), !item.name.isEmpty,
+                  names.insert(item.name).inserted else { throw RemoteFileError.invalidListing }
+            if item.name == "." || item.name == ".." || (!showsHiddenFiles && item.name.hasPrefix(".")) { continue }
+            items.append(item)
+        }
+        return items.sorted(by: FileItem.defaultOrder)
     }
 
     func createDirectory(named name: String, in path: String) async throws {
@@ -193,7 +181,12 @@ final class RemoteFileService {
     }
 
     func rename(_ item: FileItem, to name: String) async throws {
-        try await checked("rename \(quote(item.path)) \(quote(join(parent(of: item.path), name)))\n")
+        guard name != item.name else { return }
+        let destination = join(parent(of: item.path), name)
+        guard try await existingItem(at: destination) == nil else {
+            throw RemoteFileError.processFailed("当前目录已有同名项目，请换一个名称。")
+        }
+        try await checked("rename \(quote(item.path)) \(quote(destination))\n")
     }
 
     func delete(_ items: [FileItem]) async throws {
@@ -202,37 +195,118 @@ final class RemoteFileService {
         }
     }
 
-    func exists(_ path: String) async -> Bool {
-        (try? await runSFTP("ls -1 \(quote(path))\n").status) == 0
-    }
-
     func remoteSize(_ path: String) async -> Int64 {
-        guard let line = try? await runSFTP("ls -l \(quote(path))\n").output.split(separator: "\n").last,
+        guard let line = try? await runSFTP("ls -ln \(quote(path))\n").output.split(separator: "\n").last,
               let item = Self.parseListingLine(String(line), parent: parent(of: path)) else { return 0 }
         return item.size
     }
 
     func treeSize(_ item: FileItem) async -> Int64 {
         guard item.kind == .directory else { return item.size }
-        guard let children = try? await list(item.path, showsHiddenFiles: true) else { return 0 }
+        guard !Task.isCancelled, let children = try? await list(item.path, showsHiddenFiles: true) else { return 0 }
         var total: Int64 = 0
-        for child in children {
+        for child in children where child.kind != .symbolicLink {
             if Task.isCancelled { return total }
-            total += child.kind == .directory ? await treeSize(child) : child.size
+            let bytes = child.kind == .directory ? await treeSize(child) : child.size
+            total += min(bytes, Int64.max - total)
         }
         return total
     }
 
-    func upload(localPath: String, remotePath: String, uploadID: UUID = UUID(), cancellation: CancellableProcess) async throws {
-        let isDirectory = (try? URL(fileURLWithPath: localPath).resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+    /// A successful upload may still need the user to remove an old backup.
+    @discardableResult
+    func upload(localPath: String, remotePath: String, uploadID: UUID = UUID(), replacing existing: FileItem? = nil,
+                preservePermissions: Bool = false, shouldPublish: @MainActor () -> Bool = { true },
+                cancellation: CancellableProcess) async throws -> String? {
+        try Self.validateTransferPath(remotePath)
+        let isDirectory = try URL(fileURLWithPath: localPath).resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true
         let temporary = stagingPath(for: remotePath, uploadID: uploadID)
-        let command = "put \(isDirectory ? "-r " : "")\(quote(localPath)) \(quote(temporary))\nrename \(quote(temporary)) \(quote(remotePath))\n"
+        let command = try "put \(isDirectory ? "-r " : "")\(quote(localPath)) \(quote(temporary))\n"
+        try cancellation.checkCancellation()
         do {
             let result = try await runSFTP(command, cancellation: cancellation)
             guard result.status == 0 else { throw classify(result.output) }
+            try cancellation.checkCancellation()
+            if preservePermissions, let existing, existing.kind == .file {
+                let mode = try Self.permissionMode(existing.permissions)
+                try await checked("chmod \(mode) \(quote(temporary))\n")
+            }
+            return try await publishUpload(temporary, to: remotePath, replacing: existing, isDirectory: isDirectory,
+                                           shouldPublish: shouldPublish, cancellation: cancellation)
         } catch {
-            if let partial = try? await existingItem(at: temporary) { try? await removeRemoteItem(partial) }
+            // A cancelled transfer must still be able to issue SFTP commands to remove its staging area.
+            await Task { @MainActor in
+                if let partial = try? await existingItem(at: temporary) { try? await removeRemoteItem(partial) }
+            }.value
             throw error
+        }
+    }
+
+    // Preserve just the nine rwx bits. Lowercase s/t include execute, uppercase S/T do not.
+    private static func permissionMode(_ permissions: String?) throws -> String {
+        guard let permissions, permissions.first == "-", permissions.count >= 10 else { throw RemoteFileError.invalidListing }
+        let bits = permissions.dropFirst().prefix(9).reduce(0) { ($0 << 1) | ("rwxst".contains($1) ? 1 : 0) }
+        return String(bits, radix: 8)
+    }
+
+    func publishUpload(_ temporary: String, to remotePath: String, replacing existing: FileItem?, isDirectory: Bool, expectedSize: Int64? = nil,
+                       shouldPublish: @MainActor () -> Bool = { true }, cancellation: CancellableProcess) async throws -> String? {
+        let publish = try "rename \(quote(temporary)) \(quote(remotePath))\n"
+        // Read the staged file and the approved destination together, immediately before the rename.
+        let items = try await list(parent(of: remotePath), showsHiddenFiles: true, cancellation: cancellation)
+        guard items.first(where: { $0.name == (remotePath as NSString).lastPathComponent }) == existing else {
+            throw RemoteFileError.destinationChanged
+        }
+        if let expectedSize {
+            guard let staged = items.first(where: { $0.name == (temporary as NSString).lastPathComponent }),
+                  staged.permissions?.first == "-", staged.size == expectedSize else { throw SFTPResumeError.incomplete }
+        }
+        guard shouldPublish() else { throw CancellationError() }
+        try cancellation.beginPublishing()
+        if let existing, existing.kind == .directory || isDirectory {
+            return try await replaceRemoteFolderOrFile(existing, publish: publish)
+        }
+        try await checked(publish)
+        return nil
+    }
+
+    func copyRegularFile(_ direction: TransferDirection, from source: String, to destination: String,
+                         resuming: Bool, cancellation: CancellableProcess) async throws {
+        try cancellation.checkCancellation()
+        let verb = (resuming ? "re" : "") + (direction == .download ? "get" : "put")
+        let result = try await runSFTP("\(verb) \(quote(source)) \(quote(destination))\n", cancellation: cancellation)
+        try cancellation.checkCancellation()
+        guard result.status == 0 else { throw classify(result.output) }
+    }
+
+    func removePartialUpload(at path: String) async throws {
+        // Never recurse into a directory that may have replaced the temporary file.
+        try await checked("rm \(quote(path))\n")
+    }
+
+    // POSIX rename cannot replace a nonempty directory. Keep the original alongside the
+    // upload until the second rename succeeds, and never roll back over another writer.
+    private func replaceRemoteFolderOrFile(_ existing: FileItem, publish: String) async throws -> String? {
+        let backup = join(parent(of: existing.path), ".inchspace-backup-\(UUID().uuidString)")
+        let move = try "rename \(quote(existing.path)) \(quote(backup))\n"
+        do {
+            try await checked(move + publish)
+        } catch {
+            do {
+                if try await existingItem(at: backup) != nil {
+                    guard try await existingItem(at: existing.path) == nil else { throw RemoteFileError.destinationChanged }
+                    try await checked("rename \(quote(backup)) \(quote(existing.path))\n")
+                }
+            } catch {
+                throw RemoteFileError.processFailed("未能确认替换结果，请检查目标和备份目录 \(backup)。")
+            }
+            throw error
+        }
+        do {
+            if let old = try await existingItem(at: backup) { try await removeRemoteItem(old) }
+            return nil
+        } catch {
+            return "已上传，但原项目备份未清理完毕，请检查 \(backup)。"
         }
     }
 
@@ -240,13 +314,17 @@ final class RemoteFileService {
         join(parent(of: remotePath), ".inchspace-transfer-\(uploadID.uuidString)")
     }
 
-    func download(remotePath: String, localPath: String, isDirectory: Bool, cancellation: CancellableProcess) async throws {
-        let temporary = URL(fileURLWithPath: localPath).deletingLastPathComponent()
-            .appending(path: ".\(URL(fileURLWithPath: localPath).lastPathComponent).inchspace-transfer").path
-        try? FileManager.default.removeItem(atPath: temporary)
-        let result = try await runSFTP("get \(isDirectory ? "-r " : "")\(quote(remotePath)) \(quote(temporary))\n", cancellation: cancellation)
+    @concurrent func download(remotePath: String, to target: LocalDownload, isDirectory: Bool, replacing existing: FileItem? = nil,
+                              cancellation: CancellableProcess) async throws {
+        let command = try "get \(isDirectory ? "-r " : "")\(quote(remotePath)) \(quote(target.payload.path))\n"
+        try cancellation.checkCancellation()
+        try target.createStagingDirectory()
+        defer { try? FileManager.default.removeItem(at: target.directory) }
+        let result = try await runSFTP(command, cancellation: cancellation)
+        try cancellation.checkCancellation()
         guard result.status == 0 else { throw classify(result.output) }
-        try FileManager.default.moveItem(atPath: temporary, toPath: localPath)
+        try await cancellation.beginPublishing()
+        try target.publish(replacing: existing)
     }
 
     private func checked(_ command: String) async throws {
@@ -254,10 +332,10 @@ final class RemoteFileService {
         guard result.status == 0 else { throw classify(result.output) }
     }
 
-    func existingItem(at path: String) async throws -> FileItem? {
+    func existingItem(at path: String, cancellation: CancellableProcess? = nil) async throws -> FileItem? {
         // OpenSSH SFTP lists a directory's children and has no `ls -d` option.
         let name = (path as NSString).lastPathComponent
-        return try await list(parent(of: path), showsHiddenFiles: true).first { $0.name == name }
+        return try await list(parent(of: path), showsHiddenFiles: true, cancellation: cancellation).first { $0.name == name }
     }
 
     private func removeRemoteItem(_ item: FileItem) async throws {
@@ -271,112 +349,24 @@ final class RemoteFileService {
         }
     }
 
-    private func runSFTP(_ commands: String, cancellation: CancellableProcess? = nil) async throws -> ProcessResult {
-        guard let server else { throw RemoteFileError.noServer }
+    static var sftpEnvironment: [String: String] {
         var environment = ProcessInfo.processInfo.environment
-        if let passwordScriptURL {
-            environment["SSH_ASKPASS"] = passwordScriptURL.path
-            environment["SSH_ASKPASS_REQUIRE"] = "force"
-            environment["DISPLAY"] = "inchspace:0"
-        }
-        if credential?.authentication == .password {
-            try await ensurePasswordControlConnection(environment: environment)
-        }
-
-        var args = [
-            "-q", "-b", "-",
-            "-o", "BatchMode=yes",
-            "-o", "ConnectTimeout=\(max(1, server.connectionTimeout))",
-            "-o", "StrictHostKeyChecking=yes",
-            "-o", OpenSSHProcess.configurationOption(
-                "UserKnownHostsFile",
-                value: Self.knownHostsURL.path
-            ),
-            "-o", "ControlMaster=auto",
-            "-o", "ControlPersist=60",
-            "-o", OpenSSHProcess.configurationOption(
-                "ControlPath",
-                value: controlPath(for: server)
-            ),
-            "-P", String(server.port),
-        ]
-        if let credential, credential.authentication == .sshKey, !credential.keyPath.isEmpty {
-            args += ["-i", credential.keyPath]
-        }
-        args.append("\(server.user)@\(server.host)")
-        return try await OpenSSHProcess.run(executable: "/usr/bin/sftp", arguments: args, input: Data(commands.utf8), environment: environment, cancellation: cancellation)
+        // OpenSSH octal-escapes Unicode names in the C locale. Keep listing dates in English as well.
+        environment["LC_ALL"] = "en_US.UTF-8"
+        return environment
     }
 
-    /// `sftp -b` forces SSH batch mode and therefore cannot perform password
-    /// authentication itself. Authenticate a control master first, then let
-    /// batch SFTP reuse it so command failures still produce a nonzero status.
-    private func ensurePasswordControlConnection(environment: [String: String]) async throws {
-        guard let server else { throw RemoteFileError.noServer }
-        let endpoint = "\(server.user)@\(server.host)"
-        let controlPath = controlPath(for: server)
-        let check = try await OpenSSHProcess.run(
-            executable: "/usr/bin/ssh",
-            arguments: ["-S", controlPath, "-p", String(server.port), "-O", "check", endpoint]
-        )
-        if check.status == 0 { return }
-
-        // A crashed process can leave a stale socket behind.
-        if FileManager.default.fileExists(atPath: controlPath) {
-            try? FileManager.default.removeItem(atPath: controlPath)
-        }
-
-        let result = try await OpenSSHProcess.run(
-            executable: "/usr/bin/ssh",
-            arguments: [
-                "-M", "-N", "-f",
-                "-S", controlPath,
-                "-o", "BatchMode=no",
-                "-o", "PubkeyAuthentication=no",
-                "-o", "PreferredAuthentications=password,keyboard-interactive",
-                "-o", "NumberOfPasswordPrompts=1",
-                "-o", "ConnectTimeout=\(max(1, server.connectionTimeout))",
-                "-o", "StrictHostKeyChecking=yes",
-                "-o", OpenSSHProcess.configurationOption(
-                    "UserKnownHostsFile",
-                    value: Self.knownHostsURL.path
-                ),
-                "-p", String(server.port),
-                endpoint,
-            ],
-            environment: environment
-        )
-        guard result.status == 0 else { throw classify(result.output) }
+    private func runSFTP(_ commands: String, cancellation: CancellableProcess? = nil) async throws -> ProcessResult {
+        if let batchRunner { return try await batchRunner(commands, cancellation) }
+        guard let connection else { throw RemoteFileError.noServer }
+        return try await connection.run(commands, cancellation: cancellation)
     }
 
-    private func prepareCredential() throws {
-        guard let server, let credential else { return }
-        if credential.authentication == .password {
-            let password = try RunnerServerCredentialStore.password(for: server.id)
-            let url = FileManager.default.temporaryDirectory.appending(path: "inchspace-sftp-askpass-\(UUID().uuidString)")
-            let escaped = password.replacingOccurrences(of: "'", with: "'\\''")
-            try Data("#!/bin/sh\nprintf '%s\\n' '\(escaped)'\n".utf8).write(to: url, options: [.atomic, .completeFileProtection])
-            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
-            passwordScriptURL = url
-        } else if credential.authentication == .sshKey, let bookmark = credential.keyBookmark {
-            let url = try SecurityScopedBookmarkService.resolve(bookmark)
-            if url.startAccessingSecurityScopedResource() { securityScopedKeyURL = url }
-        }
+    nonisolated private func classify(_ output: String) -> RemoteFileError {
+        Self.connectionError(output)
     }
 
-    private func fingerprint(for keyLine: String) async throws -> String {
-        let url = FileManager.default.temporaryDirectory.appending(path: "inchspace-host-key-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: url) }
-        try Data((keyLine + "\n").utf8).write(to: url, options: .atomic)
-        let result = try await OpenSSHProcess.run(executable: "/usr/bin/ssh-keygen", arguments: ["-lf", url.path, "-E", "sha256"])
-        guard result.status == 0 else { throw RemoteFileError.processFailed("无法计算服务器指纹。") }
-        return result.output.split(separator: " ").dropFirst().first.map(String.init) ?? "未知"
-    }
-
-    private func preferredKeyLine(_ lines: [String]) -> String? {
-        lines.first { $0.contains("ssh-ed25519") } ?? lines.first { $0.contains("ecdsa-") } ?? lines.first
-    }
-
-    private func classify(_ output: String) -> RemoteFileError {
+    nonisolated static func connectionError(_ output: String) -> RemoteFileError {
         let value = output.lowercased()
         if value.contains("permission denied") { return value.contains("publickey") || value.contains("password") ? .authenticationFailed : .permissionDenied }
         if value.contains("timed out") || value.contains("timeout") { return .timeout }
@@ -386,7 +376,7 @@ final class RemoteFileService {
         return .processFailed(line)
     }
 
-    static func parseListingLine(_ line: String, parent: String) -> FileItem? {
+    nonisolated static func parseListingLine(_ line: String, parent: String) -> FileItem? {
         // OpenSSH SFTP may print `?` instead of a numeric hard-link count.
         // Capture the date fields as well so the table can display them.
         guard let listingPattern,
@@ -403,7 +393,10 @@ final class RemoteFileService {
         var name = String(line[n])
         let kind: FileItemKind = permissions.first == "d" ? .directory : (permissions.first == "l" ? .symbolicLink : .file)
         var target: String?
-        if kind == .symbolicLink, let range = name.range(of: " -> ") { target = String(name[range.upperBound...]); name = String(name[..<range.lowerBound]) }
+        // OpenSSH's numeric `ls -lan .` returns the literal link name, including any arrow in it.
+        if kind == .symbolicLink, !name.hasPrefix("./"), let range = name.range(of: " -> ") {
+            target = String(name[range.upperBound...]); name = String(name[..<range.lowerBound])
+        }
         // `ls -l <directory>` commonly prefixes every result with that path.
         // A remote filename itself cannot contain '/', so retain only the last
         // component before joining it with the requested parent.
@@ -428,7 +421,7 @@ final class RemoteFileService {
         )
     }
 
-    private static func parseListingDate(month: String, day: String, timeOrYear: String) -> Date? {
+    nonisolated private static func parseListingDate(month: String, day: String, timeOrYear: String) -> Date? {
         if timeOrYear.contains(":") {
             let calendar = Calendar.current
             let year = calendar.component(.year, from: Date())
@@ -444,7 +437,14 @@ final class RemoteFileService {
         return historicalListingDateFormatter.date(from: "\(month) \(day) \(timeOrYear)")
     }
 
-    private func quote(_ value: String) -> String { "\"" + value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
+    nonisolated static func validateTransferPath(_ value: String) throws {
+        guard !value.isEmpty, !value.utf8.contains(0), !value.contains(where: \.isNewline) else { throw RemoteFileError.invalidPath }
+    }
+
+    nonisolated private func quote(_ value: String) throws -> String {
+        try Self.validateTransferPath(value)
+        return "\"" + value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+    }
     private func join(_ parent: String, _ child: String) -> String { parent == "/" ? "/\(child)" : "\(parent.hasSuffix("/") ? String(parent.dropLast()) : parent)/\(child)" }
     private func parent(of path: String) -> String { (path as NSString).deletingLastPathComponent.isEmpty ? "/" : (path as NSString).deletingLastPathComponent }
 }

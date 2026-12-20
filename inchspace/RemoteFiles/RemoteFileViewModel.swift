@@ -3,14 +3,37 @@ import Combine
 import Foundation
 
 @MainActor
-final class RemoteFileViewModel: ObservableObject {
+final class RemoteFileViewModel: ObservableObject, Identifiable {
+    typealias ServiceFactory = @MainActor (String, SFTPJumpHost?) -> RemoteFileService
+
+    struct ConnectionChange {
+        let server: Server?
+        let credential: SSHCredential?
+        let jumpHost: SFTPJumpHost?
+        let directory: String?
+    }
+
+    let id = UUID()
+    weak var workspace: RemoteFileWorkspace?
+    weak var serverManager: ServerManager?
+    let editor = RemoteFileEditor()
+    let deletion = AppBatchOperation<String>()
+    let transfers: TransferManager
+    @Published var localSort: [KeyPathComparator<FileItem>] = []
+    @Published var remoteSort: [KeyPathComparator<FileItem>] = []
+    @Published var showsLocalPane = true
     @Published var localPath: String
     @Published var remotePath = "."
     @Published var localItems: [FileItem] = []
     @Published var remoteItems: [FileItem] = []
     @Published var selectedLocalIDs: Set<String> = []
     @Published var selectedRemoteIDs: Set<String> = []
-    @Published var selectedServerID: UUID?
+    @Published var requestedRemoteFile: String?
+    @Published private(set) var selectedServer: Server?
+    private(set) var selectedJumpHost: SFTPJumpHost?
+    var selectedServerID: UUID? { selectedServer?.id }
+    @Published var pendingConnectionChange: ConnectionChange?
+    @Published var requestsRemotePane = false
     @Published var connectionState: RemoteConnectionState = .disconnected
     @Published var showsHiddenFiles = false
     @Published var pendingTrust: PendingHostTrust?
@@ -22,15 +45,17 @@ final class RemoteFileViewModel: ObservableObject {
     @Published var fileNamePrompt: FileNamePrompt?
     @Published var showsTransfers = true
     @Published private(set) var isRemoteLoading = false
-    let transfers = TransferManager()
-
+    @Published private(set) var checkingUploads = 0
     private let localService = LocalFileService()
-    private var remoteService = RemoteFileService()
-    private let defaults = UserDefaults.standard
+    private var remoteService: RemoteFileService
+    private let serviceFactory: ServiceFactory
+    private let defaults: UserDefaults
     private var remoteHome: String?
+    private var requestedDirectory: String?
     private var remoteRequestID = UUID()
-    private(set) var connectionGeneration = UUID()
-    private var conflictQueue: [PendingTransferConflict] = []
+    private var uploadRefresh: Task<Void, Never>?
+    @Published private(set) var connectionGeneration = UUID()
+    @Published private var conflictQueue: [PendingTransferConflict] = []
     private var conflictSheetActive = false
 
     func queueConflict(_ conflict: PendingTransferConflict) {
@@ -45,14 +70,34 @@ final class RemoteFileViewModel: ObservableObject {
     }
 
     func conflictSheetDismissed() {
-        pendingConflict = nil
+        // A delayed dismissal from the previous connection cannot dismiss a new conflict.
+        guard pendingConflict == nil else { return }
         conflictSheetActive = false
         presentNextConflict()
     }
 
     private func resetPendingTransfers() {
+        requestedRemoteFile = nil
+        checkingUploads = 0
+        uploadRefresh?.cancel()
+        uploadRefresh = nil
+        let pending = transfers.invalidate(connectionGeneration: connectionGeneration, preservingTransfers: true) + editor.disconnect()
+        let service = remoteService
+        remoteService = RemoteFileService()
+        // Keep the old connection alive only for in-flight cleanup and final renames.
+        if pending.isEmpty { service.disconnect() }
+        else {
+            let generation = connectionGeneration
+            workspace?.drainingConnections.insert(generation)
+            Task { [weak workspace] in
+                defer { workspace?.drainingConnections.remove(generation) }
+                for task in pending { await task.value }
+                service.disconnect()
+            }
+        }
         connectionGeneration = UUID()
         conflictQueue.removeAll()
+        conflictSheetActive = false
         pendingConflict = nil
     }
 
@@ -73,36 +118,127 @@ final class RemoteFileViewModel: ObservableObject {
             guard generation == connectionGeneration else { return }
             let item = FileItem(name: url.lastPathComponent, path: url.path, kind: .file, size: Int64(data.count))
             showsTransfers = true
-            await prepareUpload(item, to: directory, generation: generation, contents: data)
+            await prepareUploads([item], to: directory, generation: generation, contents: data)
         } catch {
             if generation == connectionGeneration { presentedError = ServerPresentedError(error) }
         }
     }
 
-    init() {
-        localPath = UserDefaults.standard.string(forKey: "remoteFiles.lastLocalPath") ?? FileManager.default.homeDirectoryForCurrentUser.path
+    init(defaults: UserDefaults = .standard, remoteService: RemoteFileService? = nil, transfers: TransferManager? = nil,
+         serviceFactory: @escaping ServiceFactory = { RemoteFileService(controlSuffix: $0, jumpHost: $1) }) {
+        self.defaults = defaults
+        self.remoteService = remoteService ?? RemoteFileService()
+        self.serviceFactory = serviceFactory
+        self.transfers = transfers ?? TransferManager()
+        let saved = defaults.string(forKey: "remoteFiles.lastLocalPath") ?? FileManager.default.homeDirectoryForCurrentUser.path
+        localPath = LocalFileService.absolutePath(saved)
+        if transfers == nil {
+            self.transfers.onTransferEnded = { [weak self] transfer in self?.transferEnded(transfer) }
+        }
         refreshLocal()
+    }
+
+    func transferEnded(_ transfer: FileTransfer) {
+        notifyTransferEnded(transfer)
+        refreshAfterUpload(transfer)
     }
 
     var selectedLocalItems: [FileItem] { localItems.filter { selectedLocalIDs.contains($0.id) } }
     var selectedRemoteItems: [FileItem] { remoteItems.filter { selectedRemoteIDs.contains($0.id) } }
 
-    func selectServer(_ server: Server?, credential: SSHCredential?) {
+    var hasPendingWork: Bool {
+        checkingUploads > 0 || pendingConflict != nil || !conflictQueue.isEmpty || editor.hasActiveTransfers
+            || editor.documents.contains { $0.pending && !$0.disconnected }
+            || transfers.transfers.contains { $0.connectionGeneration == connectionGeneration && ($0.canCancel || $0.hasPartialData) }
+    }
+
+    func currentServer(in manager: ServerManager) -> Server? {
+        guard let server = selectedServer?.savedConnection(in: manager.servers), server.jumpHostID == selectedJumpHost?.server.id else { return nil }
+        if let jump = selectedJumpHost, jump.server.savedConnection(in: manager.servers) == nil { return nil }
+        return server
+    }
+
+    private var canWriteRemote: Bool {
+        guard connectionState == .connected else { return false }
+        guard let serverManager else { return true }
+        return currentServer(in: serverManager) != nil
+    }
+
+    private var transferRoute: TransferRoute? {
+        guard let server = selectedServer, let hostID = remoteService.verifiedTransferHostID else { return nil }
+        return TransferRoute(server: server, gateway: selectedJumpHost?.server, hostID: hostID)
+    }
+
+    private func restoreTransfers(generation: UUID) {
+        guard let route = transferRoute else { return }
+        transfers.restoreTransfers(for: route) { [weak self] record in
+            guard let self, generation == self.connectionGeneration, route == self.transferRoute, self.canWriteRemote else { return }
+            do {
+                let plan = try SFTPResumePlan(service: self.remoteService, snapshot: record.plan)
+                // A previous "download and open" approval does not extend to another login.
+                self.enqueueFile(plan, restoring: record.id)
+                self.showsTransfers = true
+            } catch { self.presentedError = ServerPresentedError(error) }
+        }
+    }
+
+    func requestConnection(to server: Server?, credential: SSHCredential?, jumpHost: SFTPJumpHost? = nil, directory: String? = nil) {
+        if let server {
+            do { try SFTPJumpHost.validate(jumpHost, for: server) }
+            catch { presentedError = ServerPresentedError(error); return }
+            requestsRemotePane = true
+            if selectedServer?.savedConnection(in: [server]) != nil, selectedJumpHost?.server.endpoint == jumpHost?.server.endpoint {
+                if connectionState == .connected {
+                    if let directory, directory != remotePath {
+                        let generation = connectionGeneration
+                        Task {
+                            guard generation == connectionGeneration else { return }
+                            await navigateRemote(to: directory)
+                        }
+                    }
+                    return
+                }
+                if connectionState == .connecting || pendingTrust != nil {
+                    if let directory { requestedDirectory = directory }
+                    return
+                }
+            }
+        }
+        if hasPendingWork {
+            showsTransfers = true
+            pendingConnectionChange = ConnectionChange(server: server, credential: credential, jumpHost: jumpHost, directory: directory)
+            return
+        }
+        selectServer(server, credential: credential, jumpHost: jumpHost, directory: directory)
+    }
+
+    func confirmConnectionChange(_ request: ConnectionChange) {
+        pendingConnectionChange = nil
+        selectServer(request.server, credential: request.credential, jumpHost: request.jumpHost, directory: request.directory)
+    }
+
+    private func selectServer(_ server: Server?, credential: SSHCredential?, jumpHost: SFTPJumpHost?, directory: String?) {
         guard let server else { disconnect(); return }
         disconnect()
         let generation = connectionGeneration
-        let service = RemoteFileService(controlSuffix: String(generation.uuidString.prefix(8)))
+        let service = serviceFactory(String(generation.uuidString.prefix(8)), jumpHost)
         remoteService = service
-        selectedServerID = server.id
+        selectedJumpHost = jumpHost
+        selectedServer = server
+        requestedDirectory = directory
         connectionState = .connecting
         Task {
+            guard generation == connectionGeneration else { return }
             do {
                 let home = try await service.connect(server: server, credential: credential)
                 guard generation == connectionGeneration else { service.disconnect(); return }
                 remoteHome = home.hasPrefix("/") ? home : nil
                 connectionState = .connected
-                remotePath = defaults.string(forKey: "remoteFiles.lastRemotePath.\(server.id)") ?? home
-                await refreshRemote()
+                remotePath = home
+                restoreTransfers(generation: generation)
+                let destination = requestedDirectory ?? defaults.string(forKey: "remoteFiles.lastRemotePath.\(server.id)") ?? home
+                requestedDirectory = nil
+                await loadRemote(destination, clearSelection: true, fallback: home)
             } catch RemoteFileError.hostNotTrusted(let trust) {
                 guard generation == connectionGeneration else { return }
                 pendingTrust = trust; connectionState = .disconnected
@@ -118,7 +254,7 @@ final class RemoteFileViewModel: ObservableObject {
     }
 
     var syncDraft: FileSyncDraftRequest? {
-        guard connectionState == .connected, let selectedServerID else { return nil }
+        guard connectionState == .connected, selectedJumpHost == nil, let selectedServerID else { return nil }
         if remotePath.hasPrefix("/") { return FileSyncDraftRequest(serverID: selectedServerID, remotePath: remotePath) }
         guard let remoteHome else { return nil }
         let absolute = remotePath == "." ? remoteHome : (remoteHome as NSString).appendingPathComponent(remotePath)
@@ -126,16 +262,27 @@ final class RemoteFileViewModel: ObservableObject {
     }
 
     func trustAndConnect(_ request: PendingHostTrust, server: Server, credential: SSHCredential?) {
-        do { try remoteService.trust(request); pendingTrust = nil; selectServer(server, credential: credential) }
+        guard pendingTrust?.id == request.id, selectedServer?.savedConnection(in: [server]) != nil,
+              serverManager.map({ currentServer(in: $0) != nil }) ?? true else { return }
+        do {
+            try remoteService.trust(request)
+            pendingTrust = nil
+            selectServer(server, credential: credential, jumpHost: selectedJumpHost, directory: requestedDirectory)
+        }
         catch { presentedError = ServerPresentedError(error) }
     }
 
     func disconnect() {
         remoteHome = nil
+        selectedServer = nil
+        selectedJumpHost = nil
+        requestedDirectory = nil
+        pendingConnectionChange = nil
+        pendingRemoteDeletion.removeAll()
+        if fileNamePrompt?.isLocal == false { fileNamePrompt = nil }
         resetPendingTransfers()
         remoteRequestID = UUID()
         isRemoteLoading = false
-        remoteService.disconnect()
         pendingTrust = nil
         connectionState = .disconnected
         remoteItems = []
@@ -152,22 +299,11 @@ final class RemoteFileViewModel: ObservableObject {
     }
 
     func refreshRemote() async {
-        guard connectionState == .connected else { return }
-        let path = remotePath
-        let requestID = beginRemoteRequest()
-        do {
-            let items = try await remoteService.list(path, showsHiddenFiles: showsHiddenFiles)
-            guard finishRemoteRequest(requestID) else { return }
-            remoteItems = items
-            selectedRemoteIDs.formIntersection(remoteItems.map(\.id))
-            if let id = selectedServerID { defaults.set(path, forKey: "remoteFiles.lastRemotePath.\(id)") }
-        } catch {
-            guard finishRemoteRequest(requestID) else { return }
-            presentedError = ServerPresentedError(error)
-        }
+        await loadRemote(remotePath, clearSelection: false)
     }
 
     func navigateLocal(to path: String) {
+        let path = LocalFileService.absolutePath(path)
         do {
             let items = try localService.list(path, showsHiddenFiles: showsHiddenFiles)
             localPath = path
@@ -180,22 +316,55 @@ final class RemoteFileViewModel: ObservableObject {
     }
 
     func navigateRemote(to path: String) async {
+        await loadRemote(path, clearSelection: true)
+    }
+
+    private func loadRemote(_ path: String, clearSelection: Bool, fallback: String? = nil, unavailablePath: String? = nil) async {
         guard connectionState == .connected else { return }
         let requestID = beginRemoteRequest()
         do {
+            let path = try await remoteService.resolvedDirectory(path)
+            guard remoteRequestID == requestID else { return }
             let items = try await remoteService.list(path, showsHiddenFiles: showsHiddenFiles)
             guard finishRemoteRequest(requestID) else { return }
             remotePath = path
             remoteItems = items
-            selectedRemoteIDs.removeAll()
+            if clearSelection { selectedRemoteIDs.removeAll() }
+            else { selectedRemoteIDs.formIntersection(items.map(\.id)) }
             if let id = selectedServerID {
                 defaults.set(path, forKey: "remoteFiles.lastRemotePath.\(id)")
             }
+            if let unavailablePath {
+                presentedError = ServerPresentedError("无法打开 \(unavailablePath)，已切换到 \(path)。上传前请确认目标目录。", title: "已打开服务器主目录")
+            }
         } catch {
             guard finishRemoteRequest(requestID) else { return }
-            // Keep the current directory and its contents when the destination
-            // is a file, is missing, or cannot be read by this account.
+            if let fallback, fallback != path {
+                await loadRemote(fallback, clearSelection: true, unavailablePath: path)
+                return
+            }
+            // Keep the current directory visible when navigating to an unreadable path.
             presentedError = ServerPresentedError(error)
+        }
+    }
+
+    // Coalesce a batch into one refresh. A user navigation always takes priority.
+    private func refreshAfterUpload(_ transfer: FileTransfer) {
+        guard transfer.state == .completed, transfer.direction == .upload,
+              transfer.connectionGeneration == connectionGeneration else { return }
+        scheduleRefresh(afterUploadTo: transfer.destination, generation: connectionGeneration)
+    }
+
+    private func scheduleRefresh(afterUploadTo path: String, generation: UUID) {
+        let parent = (path as NSString).deletingLastPathComponent
+        guard generation == connectionGeneration, remotePath == parent else { return }
+        uploadRefresh?.cancel()
+        uploadRefresh = Task { [weak self] in
+            repeat {
+                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+                guard let self, self.connectionGeneration == generation, self.remotePath == parent else { return }
+            } while self?.isRemoteLoading == true
+            await self?.refreshRemote()
         }
     }
 
@@ -209,6 +378,42 @@ final class RemoteFileViewModel: ObservableObject {
         Task { await navigateRemote(to: item.path) }
     }
 
+    func edit(_ item: FileItem, in manager: ServerManager) {
+        guard connectionState == .connected, let server = currentServer(in: manager) else { return }
+        let generation = connectionGeneration
+        editor.open(item, server: server, generation: generation, service: remoteService, isCurrent: { [weak self, weak manager] in
+            guard let self, let manager else { return false }
+            return generation == self.connectionGeneration && self.connectionState == .connected && self.currentServer(in: manager) != nil
+        }, onUploaded: { [weak self] in
+            self?.scheduleRefresh(afterUploadTo: item.path, generation: generation)
+        })
+    }
+
+    func revealTransfer(_ transfer: FileTransfer) {
+        guard transfer.state == .completed else { return }
+        let path = transfer.destination
+        if transfer.direction == .download {
+            guard FileManager.default.fileExists(atPath: path) else {
+                presentedError = ServerPresentedError("下载的项目已移动或删除。")
+                return
+            }
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+            return
+        }
+        Task {
+            guard transfer.connectionGeneration == connectionGeneration, connectionState == .connected else { return }
+            let parent = (path as NSString).deletingLastPathComponent
+            await navigateRemote(to: parent)
+            guard transfer.connectionGeneration == connectionGeneration, parent == remotePath, !isRemoteLoading else { return }
+            guard let item = remoteItems.first(where: { $0.path == path }) else {
+                presentedError = ServerPresentedError("未找到目标文件，请检查隐藏文件选项或刷新目录。")
+                return
+            }
+            selectedRemoteIDs = [item.id]
+            requestedRemoteFile = item.id
+        }
+    }
+
     func localUp() { let parent = (localPath as NSString).deletingLastPathComponent; guard !parent.isEmpty, parent != localPath else { return }; navigateLocal(to: parent) }
     func remoteUp() { let parent = (remotePath as NSString).deletingLastPathComponent; guard !parent.isEmpty, parent != remotePath else { return }; Task { await navigateRemote(to: parent) } }
 
@@ -218,92 +423,104 @@ final class RemoteFileViewModel: ObservableObject {
         showsTransfers = true
         let target = directory ?? remotePath
         let generation = connectionGeneration
-        Task {
-            for item in values {
-                guard generation == connectionGeneration, connectionState == .connected else { return }
-                await prepareUpload(item, to: target, generation: generation)
-            }
-        }
+        Task { await prepareUploads(values, to: target, generation: generation) }
     }
 
-    private func prepareUpload(_ item: FileItem, to directory: String, generation: UUID, contents: Data? = nil) async {
-        let destination = join(directory, item.name)
+    private func prepareUploads(_ items: [FileItem], to directory: String, generation: UUID, contents: Data? = nil) async {
+        guard generation == connectionGeneration, canWriteRemote else { return }
+        checkingUploads += items.count
+        defer { if generation == connectionGeneration { checkingUploads -= items.count } }
         do {
-            let existing = try await remoteService.existingItem(at: destination)
-            guard generation == connectionGeneration else { return }
-            if let existing {
-                queueConflict(PendingTransferConflict(direction: .upload, item: item, destination: destination, existingSize: existing.size, uploadContents: contents))
-            } else {
-                enqueueUpload(item, destination: destination, contents: contents)
+            // Use one listing for the batch. The service rechecks the target before publishing.
+            let current = try await remoteService.list(directory, showsHiddenFiles: true)
+            guard generation == connectionGeneration, canWriteRemote else { return }
+            let batchID = UUID()
+            let byName = Dictionary(current.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+            var reserved = reservedDestinations(for: .upload)
+            for item in items {
+                let destination = join(directory, item.name)
+                let existing = byName[item.name]
+                let occupied = !reserved.insert(destination).inserted
+                if existing != nil || occupied {
+                    queueConflict(PendingTransferConflict(batchID: batchID, direction: .upload, item: item, destination: destination,
+                                                        existingSize: existing?.size ?? 0, existing: existing, isReserved: occupied, uploadContents: contents))
+                } else {
+                    enqueueUpload(item, destination: destination, contents: contents)
+                }
             }
         } catch {
             if generation == connectionGeneration { presentedError = ServerPresentedError(error) }
         }
     }
 
-    func download(_ items: [FileItem]? = nil, opensFile: Bool = false) {
+    func download(_ items: [FileItem]? = nil, to directory: String? = nil, opensFile: Bool = false) {
         let values = items ?? selectedRemoteItems
         guard !values.isEmpty, connectionState == .connected else { return }
         showsTransfers = true
+        let batchID = UUID()
+        var reserved = reservedDestinations(for: .download)
         for item in values {
-            let destination = URL(fileURLWithPath: localPath).appending(path: item.name).path
-            if FileManager.default.fileExists(atPath: destination) {
-                let size = Self.localTreeSizeStatic(destination)
-                queueConflict(PendingTransferConflict(direction: .download, item: item, destination: destination, existingSize: size, opensFile: opensFile))
-            } else {
-                if item.kind == .directory {
-                    Task { enqueueDownload(item, destination: destination, totalBytes: await remoteService.treeSize(item)) }
+            let destination = URL(fileURLWithPath: directory ?? localPath).appending(path: item.name).path
+            do {
+                let existing = try localService.existingItem(at: destination)
+                let occupied = !reserved.insert(destination).inserted
+                if existing != nil || occupied {
+                    queueConflict(PendingTransferConflict(batchID: batchID, direction: .download, item: item, destination: destination,
+                                                        existingSize: existing?.size ?? 0, existing: existing, isReserved: occupied, opensFile: opensFile))
                 } else {
-                    enqueueDownload(item, destination: destination, totalBytes: item.size, opensFile: opensFile)
+                    enqueueDownload(item, destination: destination, opensFile: opensFile)
                 }
-            }
+            } catch { presentedError = ServerPresentedError(error) }
         }
     }
 
-    func resolveConflict(_ choice: TransferConflictChoice) {
-        guard let conflict = pendingConflict else { return }
+    func conflicts(inBatchOf conflict: PendingTransferConflict) -> [PendingTransferConflict] {
+        [conflict] + conflictQueue.filter { $0.batchID == conflict.batchID && $0.direction == conflict.direction }
+    }
+
+    func resolveConflict(_ choice: TransferConflictChoice, applyToBatch: Bool = false, id: UUID? = nil) {
+        guard let first = pendingConflict, id == nil || first.id == id else { return }
+        let conflicts = applyToBatch ? conflicts(inBatchOf: first) : [first]
+        guard choice != .replace || !conflicts.contains(where: \.isReserved) else { return }
+        if applyToBatch { conflictQueue.removeAll { $0.batchID == first.batchID && $0.direction == first.direction } }
         pendingConflict = nil
-        let generation = connectionGeneration
+        guard choice == .cancel || first.direction == .download || canWriteRemote else { return }
         switch choice {
         case .cancel: return
         case .replace:
-            if conflict.direction == .upload {
-                if let contents = conflict.uploadContents {
-                    // Publish the staged key with SFTP rename so a failed transfer preserves the original.
-                    enqueueUpload(conflict.item, destination: conflict.destination, contents: contents)
-                    return
-                }
-                Task {
-                    guard generation == connectionGeneration else { return }
-                    do {
-                        try await remoteService.delete([FileItem(name: conflict.item.name, path: conflict.destination, kind: conflict.item.kind)])
-                        guard generation == connectionGeneration else { return }
-                        enqueueUpload(conflict.item, destination: conflict.destination, contents: conflict.uploadContents)
-                    } catch { if generation == connectionGeneration { presentedError = ServerPresentedError(error) } }
-                }
-            }
-            else {
-                try? FileManager.default.removeItem(atPath: conflict.destination)
-                Task {
-                    let size = await remoteService.treeSize(conflict.item)
-                    guard generation == connectionGeneration else { return }
-                    enqueueDownload(conflict.item, destination: conflict.destination, totalBytes: size, opensFile: conflict.opensFile)
+            for conflict in conflicts {
+                if conflict.direction == .upload {
+                    enqueueUpload(conflict.item, destination: conflict.destination, replacing: conflict.existing, contents: conflict.uploadContents)
+                } else {
+                    enqueueDownload(conflict.item, destination: conflict.destination, replacing: conflict.existing, opensFile: conflict.opensFile)
                 }
             }
         case .keepBoth:
-            if conflict.direction == .upload {
+            if first.direction == .upload {
+                let generation = connectionGeneration
+                checkingUploads += conflicts.count
                 Task {
+                    defer { if generation == connectionGeneration { checkingUploads -= conflicts.count } }
                     guard generation == connectionGeneration else { return }
-                    let destination = await availableRemotePath(conflict.destination)
-                    guard generation == connectionGeneration else { return }
-                    enqueueUpload(conflict.item, destination: destination, contents: conflict.uploadContents)
+                    do {
+                        let parent = (first.destination as NSString).deletingLastPathComponent
+                        let items = try await remoteService.list(parent, showsHiddenFiles: true)
+                        guard generation == connectionGeneration, canWriteRemote else { return }
+                        let paths = Set(items.map(\.path))
+                        var reserved = reservedDestinations(for: .upload)
+                        for conflict in conflicts {
+                            let destination = availablePath(for: conflict, reserving: &reserved, exists: paths.contains)
+                            enqueueUpload(conflict.item, destination: destination, contents: conflict.uploadContents)
+                        }
+                    } catch { if generation == connectionGeneration { presentedError = ServerPresentedError(error) } }
                 }
             } else {
-                let destination = availableLocalPath(conflict.destination)
-                Task {
-                    let size = await remoteService.treeSize(conflict.item)
-                    guard generation == connectionGeneration else { return }
-                    enqueueDownload(conflict.item, destination: destination, totalBytes: size, opensFile: conflict.opensFile)
+                var reserved = reservedDestinations(for: .download)
+                for conflict in conflicts {
+                    do {
+                        let destination = try availablePath(for: conflict, reserving: &reserved) { try localService.existingItem(at: $0) != nil }
+                        enqueueDownload(conflict.item, destination: destination, opensFile: conflict.opensFile)
+                    } catch { presentedError = ServerPresentedError(error) }
                 }
             }
         }
@@ -320,7 +537,7 @@ final class RemoteFileViewModel: ObservableObject {
         do {
             if local { recentTrash.append(try localService.moveToTrash(item)) }
             else {
-                guard generation == connectionGeneration, connectionState == .connected else { throw AppBatchSkip("\(item.name) · 原连接已断开") }
+                guard generation == connectionGeneration, canWriteRemote else { throw AppBatchSkip("\(item.name) · 原连接已断开或配置已更改") }
                 try await remoteService.delete([item])
             }
         } catch let skip as AppBatchSkip { throw skip }
@@ -331,8 +548,12 @@ final class RemoteFileViewModel: ObservableObject {
     func promptForNewDirectory(isLocal: Bool) { fileNamePrompt = FileNamePrompt(kind: .createDirectory, isLocal: isLocal, item: nil, name: "新建文件夹") }
     func promptForRename(_ item: FileItem, isLocal: Bool) { fileNamePrompt = FileNamePrompt(kind: .rename, isLocal: isLocal, item: item, name: item.name) }
     func applyFileNamePrompt(_ prompt: FileNamePrompt) {
+        guard fileNamePrompt?.id == prompt.id else { return }
         let name = prompt.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, !name.contains("/") else { presentedError = ServerPresentedError("名称不能为空或包含 /。"); return }
+        guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.utf8.contains(0), !name.contains(where: \.isNewline) else {
+            presentedError = ServerPresentedError("请输入有效的文件名，名称中不能包含 / 或换行符。")
+            return
+        }
         fileNamePrompt = nil
         if prompt.isLocal {
             do {
@@ -341,63 +562,129 @@ final class RemoteFileViewModel: ObservableObject {
                 refreshLocal()
             } catch { presentedError = ServerPresentedError(error) }
         } else {
+            let generation = connectionGeneration
+            let directory = remotePath
             Task {
+                guard generation == connectionGeneration, canWriteRemote else { return }
                 do {
-                    if prompt.kind == .createDirectory { try await remoteService.createDirectory(named: name, in: remotePath) }
+                    if prompt.kind == .createDirectory { try await remoteService.createDirectory(named: name, in: directory) }
                     else if let item = prompt.item { try await remoteService.rename(item, to: name) }
-                    await refreshRemote()
-                } catch { presentedError = ServerPresentedError(error) }
+                    if generation == connectionGeneration, directory == remotePath { await refreshRemote() }
+                } catch { if generation == connectionGeneration { presentedError = ServerPresentedError(error) } }
             }
         }
     }
 
-    private func localTreeSize(_ path: String) -> Int64 { Self.localTreeSizeStatic(path) }
-    private func enqueueUpload(_ item: FileItem, destination: String, contents: Data? = nil) {
-        let service = remoteService
+    private func enqueueFile(_ plan: SFTPResumePlan, restoring id: UUID? = nil, opensFile: Bool = false) {
+        let file = plan.snapshot
         let generation = connectionGeneration
-        let uploadID = UUID()
-        let total = contents == nil ? localTreeSize(item.path) : item.size
-        transfers.enqueue(direction: .upload, source: item.path, destination: destination, totalBytes: total) { [weak self] in
-            guard let self, generation == self.connectionGeneration else { return 0 }
-            return await service.remoteSize(service.stagingPath(for: destination, uploadID: uploadID))
+        transfers.enqueue(direction: file.direction, source: file.source.path, destination: file.destination, totalBytes: file.source.size,
+                          connectionGeneration: generation, serverName: selectedServer?.name, resumePlan: plan,
+                          route: transferRoute, restoring: id) {
+            await plan.progressSize()
         } operation: { [weak self] token in
             guard let self, generation == self.connectionGeneration else { throw CancellationError() }
+            guard self.canWriteRemote else { throw RemoteFileError.processFailed("服务器配置已更改，请重新连接。") }
+            token.publishWarning = try await plan.transfer(cancellation: token) {
+                generation == self.connectionGeneration && self.canWriteRemote
+            }
+            if file.direction == .download, generation == self.connectionGeneration, !Task.isCancelled {
+                self.downloadFinished(at: file.destination, opensFile: opensFile)
+            }
+        }
+    }
+
+    private func enqueueUpload(_ item: FileItem, destination: String, replacing existing: FileItem? = nil, contents: Data? = nil) {
+        let service = remoteService
+        if contents == nil, let plan = service.resumePlan(for: item, direction: .upload, destination: destination, replacing: existing) {
+            enqueueFile(plan)
+            return
+        }
+        let generation = connectionGeneration
+        let isDirectory = item.kind == .directory
+        var stagingPath: String?
+        var estimate: (@MainActor () async -> Int64)?
+        if isDirectory { estimate = { await LocalFileService.treeSize(at: URL(fileURLWithPath: item.path)) } }
+        transfers.enqueue(direction: .upload, source: item.path, destination: destination, totalBytes: isDirectory ? 0 : item.size,
+                          connectionGeneration: generation, serverName: selectedServer?.name, isDirectory: isDirectory, estimateTotalBytes: estimate) {
+            guard let stagingPath else { return 0 }
+            return await service.remoteSize(stagingPath)
+        } operation: { [weak self] token in
+            guard let self, generation == self.connectionGeneration else { throw CancellationError() }
+            guard self.canWriteRemote else { throw RemoteFileError.processFailed("服务器配置已更改，请重新连接。") }
+            let current = { @MainActor in generation == self.connectionGeneration && self.canWriteRemote }
+            let uploadID = UUID()
+            stagingPath = service.stagingPath(for: destination, uploadID: uploadID)
             if let contents {
                 let snapshot = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
                 defer { try? FileManager.default.removeItem(at: snapshot) }
                 try contents.write(to: snapshot, options: .atomic)
-                try await service.upload(localPath: snapshot.path, remotePath: destination, uploadID: uploadID, cancellation: token)
+                token.publishWarning = try await service.upload(localPath: snapshot.path, remotePath: destination, uploadID: uploadID,
+                                                                replacing: existing, shouldPublish: current, cancellation: token)
             } else {
-                try await service.upload(localPath: item.path, remotePath: destination, uploadID: uploadID, cancellation: token)
+                token.publishWarning = try await service.upload(localPath: item.path, remotePath: destination, uploadID: uploadID,
+                                                                replacing: existing, shouldPublish: current, cancellation: token)
             }
-            if generation == self.connectionGeneration { await self.refreshRemote() }
         }
     }
 
-    private func enqueueDownload(_ item: FileItem, destination: String, totalBytes: Int64, opensFile: Bool = false) {
+    private func enqueueDownload(_ item: FileItem, destination: String, replacing existing: FileItem? = nil, opensFile: Bool = false) {
         let generation = connectionGeneration
         let service = remoteService
-        transfers.enqueue(direction: .download, source: item.path, destination: destination, totalBytes: totalBytes) {
-            Self.localTreeSizeStatic(URL(fileURLWithPath: destination).deletingLastPathComponent().appending(path: ".\(URL(fileURLWithPath: destination).lastPathComponent).inchspace-transfer").path)
+        if let plan = service.resumePlan(for: item, direction: .download, destination: destination, replacing: existing) {
+            enqueueFile(plan, opensFile: opensFile)
+            return
+        }
+        let isDirectory = item.kind == .directory
+        var payload: URL?
+        var estimate: (@MainActor () async -> Int64)?
+        if isDirectory { estimate = { await service.treeSize(item) } }
+        transfers.enqueue(direction: .download, source: item.path, destination: destination, totalBytes: isDirectory ? 0 : item.size,
+                          connectionGeneration: generation, serverName: selectedServer?.name, isDirectory: isDirectory, estimateTotalBytes: estimate) {
+            guard let payload else { return 0 }
+            return await LocalFileService.treeSize(at: payload)
         } operation: { [weak self] token in
             guard let self, generation == self.connectionGeneration else { throw CancellationError() }
-            try await service.download(remotePath: item.path, localPath: destination, isDirectory: item.kind == .directory, cancellation: token)
-            self.refreshLocal()
-            if opensFile, generation == self.connectionGeneration { NSWorkspace.shared.open(URL(fileURLWithPath: destination)) }
+            let target = LocalDownload(destination: destination)
+            payload = target.payload
+            try await service.download(remotePath: item.path, to: target, isDirectory: isDirectory, replacing: existing, cancellation: token)
+            guard generation == self.connectionGeneration, !Task.isCancelled else { return }
+            self.downloadFinished(at: destination, opensFile: opensFile)
         }
     }
 
-    private func availableRemotePath(_ original: String) async -> String {
-        let url = URL(fileURLWithPath: original); let ext = url.pathExtension; let stem = ext.isEmpty ? url.lastPathComponent : url.deletingPathExtension().lastPathComponent; let parent = (original as NSString).deletingLastPathComponent
-        var number = 2
-        while true { let name = ext.isEmpty ? "\(stem) \(number)" : "\(stem) \(number).\(ext)"; let candidate = join(parent, name); if !(await remoteService.exists(candidate)) { return candidate }; number += 1 }
+    private func downloadFinished(at destination: String, opensFile: Bool) {
+        let url = URL(fileURLWithPath: destination)
+        if localPath == url.deletingLastPathComponent().path { refreshLocal() }
+        if opensFile { NSWorkspace.shared.open(url) }
     }
 
-    private func availableLocalPath(_ original: String) -> String {
-        let url = URL(fileURLWithPath: original); let ext = url.pathExtension; let stem = ext.isEmpty ? url.lastPathComponent : url.deletingPathExtension().lastPathComponent
-        var number = 2
-        while true { let name = ext.isEmpty ? "\(stem) \(number)" : "\(stem) \(number).\(ext)"; let candidate = url.deletingLastPathComponent().appending(path: name).path; if !FileManager.default.fileExists(atPath: candidate) { return candidate }; number += 1 }
+    private func reservedDestinations(for direction: TransferDirection) -> Set<String> {
+        let route = transferRoute
+        return Set(transfers.transfers.lazy.filter {
+            $0.direction == direction && (direction == .download || $0.connectionGeneration == self.connectionGeneration
+                || (route != nil && self.transfers.record(for: $0.id)?.route == route))
+                && ($0.canCancel || $0.isPublishing || $0.hasPartialData)
+        }.map(\.destination))
     }
+
+    private func availablePath(for conflict: PendingTransferConflict, reserving reserved: inout Set<String>,
+                               exists: (String) throws -> Bool) rethrows -> String {
+        let original = conflict.destination as NSString
+        let ext = conflict.item.kind == .directory ? "" : original.pathExtension
+        let stem = ext.isEmpty ? original.lastPathComponent : (original.deletingPathExtension as NSString).lastPathComponent
+        var number = 2
+        while true {
+            let name = ext.isEmpty ? "\(stem) \(number)" : "\(stem) \(number).\(ext)"
+            let candidate = join(original.deletingLastPathComponent, name)
+            if !reserved.contains(candidate), try !exists(candidate) {
+                reserved.insert(candidate)
+                return candidate
+            }
+            number += 1
+        }
+    }
+
     private func beginRemoteRequest() -> UUID {
         let requestID = UUID()
         remoteRequestID = requestID
@@ -409,14 +696,5 @@ final class RemoteFileViewModel: ObservableObject {
         isRemoteLoading = false
         return true
     }
-    nonisolated private static func localTreeSizeStatic(_ path: String) -> Int64 {
-        let url = URL(fileURLWithPath: path); let fm = FileManager.default
-        guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey]) else { return 0 }
-        if values.isDirectory != true { return Int64(values.fileSize ?? 0) }
-        guard let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey]) else { return 0 }
-        var total: Int64 = 0
-        for case let item as URL in enumerator { if let v = try? item.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey]), v.isDirectory != true { total += Int64(v.fileSize ?? 0) } }
-        return total
-    }
-    private func join(_ parent: String, _ child: String) -> String { parent == "/" ? "/\(child)" : "\(parent)/\(child)" }
+    private func join(_ parent: String, _ child: String) -> String { (parent as NSString).appendingPathComponent(child) }
 }

@@ -57,10 +57,20 @@ struct PythonEnvironmentView: WorkspacePage {
             AppCommand("显示或隐藏检查器", key: "i", modifiers: [.command, .option], action: toggleInspector)
         }
         .onChange(of: store.environments.map(\.id)) { _, ids in selection.formIntersection(ids) }
+        .onChange(of: store.requestedEnvironment, initial: true) { _, id in
+            guard let id else { return }
+            store.requestedEnvironment = nil
+            guard store.environments.contains(where: { $0.id == id }) else { return }
+            search = ""
+            selection = [id]
+            showsInspector = true
+            compactDetail = compact
+        }
         .sheet(item: $editor) { mode in
             PythonEnvironmentEditor(mode: mode) { environment in
                 try store.save(environment)
                 selection = [environment.id]
+                if case .create = mode { store.notifyPythonCreated(environment, sink: .shared) }
             }
         }
         .sheet(item: $packagesEnvironment) { PythonPackagesView(environment: $0) }

@@ -14,6 +14,8 @@ final class ServerManager: ObservableObject {
     @Published private(set) var favoriteServerIDs: Set<UUID> = []
     @Published private(set) var detectedSystems: [UUID: ServerSystemIdentity] = [:]
     @Published private(set) var statuses: [UUID: ServerStatus] = [:]
+    @Published var requestedServerReview: UUID?
+    private var onlineEndpoints: [UUID: String] = [:]
     @Published var presentedError: ServerPresentedError?
     @Published var periodicChecksEnabled: Bool {
         didSet {
@@ -26,7 +28,7 @@ final class ServerManager: ObservableObject {
     private let persistence: ServerPersistence
     private let credentialStore: SSHCredentialStore
     private var periodicTask: Task<Void, Never>?
-    private var didBootstrap = false
+    @Published private(set) var didBootstrap = false
 
     init(persistence: ServerPersistence = ServerPersistence(), credentialStore: SSHCredentialStore? = nil) {
         self.persistence = persistence
@@ -169,6 +171,7 @@ final class ServerManager: ObservableObject {
             history = updated.history
             detectedSystems = updated.detectedSystems
             statuses[server.id] = nil
+            onlineEndpoints[server.id] = nil
             credentialStore.deletePassword(server.id)
         }
     }
@@ -247,16 +250,16 @@ final class ServerManager: ObservableObject {
     }
 
     func refreshAllStatus() async {
-        await withTaskGroup(of: (UUID, ServerStatus).self) { group in
+        await withTaskGroup(of: (Server, ServerStatus).self) { group in
             for server in servers {
                 statuses[server.id] = ServerStatus(
                     availability: .checking,
                     detectedSystem: detectedSystems[server.id]
                 )
                 let credential = credential(for: server)
-                group.addTask { (server.id, await Self.check(server, credential: credential)) }
+                group.addTask { (server, await Self.check(server, credential: credential)) }
             }
-            for await (id, status) in group { apply(status, to: id) }
+            for await (server, status) in group { apply(status, to: server) }
         }
     }
 
@@ -265,11 +268,16 @@ final class ServerManager: ObservableObject {
             availability: .checking,
             detectedSystem: detectedSystems[server.id]
         )
-        apply(await Self.check(server, credential: credential(for: server)), to: server.id)
+        apply(await Self.check(server, credential: credential(for: server)), to: server)
     }
 
-    private func apply(_ status: ServerStatus, to serverID: UUID) {
-        guard servers.contains(where: { $0.id == serverID }) else { return }
+    private func apply(_ status: ServerStatus, to server: Server) {
+        let serverID = server.id
+        guard let current = servers.first(where: { $0.id == serverID }) else { return }
+        guard current.endpoint == server.endpoint else {
+            if statuses[serverID]?.availability == .checking { statuses[serverID] = nil }
+            return
+        }
         var resolved = status
         if let detectedSystem = status.detectedSystem {
             if detectedSystems[serverID] != detectedSystem {
@@ -280,6 +288,11 @@ final class ServerManager: ObservableObject {
             resolved.detectedSystem = detectedSystems[serverID]
         }
         statuses[serverID] = resolved
+        // A failed probe is inconclusive. Alert only on an observed online → offline transition.
+        if status.availability == .online { onlineEndpoints[serverID] = current.endpoint }
+        if status.availability == .offline, onlineEndpoints.removeValue(forKey: serverID) == current.endpoint {
+            notifyServerOffline(current)
+        }
     }
 
     func connect(to server: Server) {

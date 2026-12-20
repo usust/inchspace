@@ -1,21 +1,5 @@
 import Foundation
 
-nonisolated enum AIChatMode: String, CaseIterable, Sendable {
-    case chat = "普通对话", readOnly = "只读助手", assistant = "智能助手"
-
-    var symbol: String {
-        switch self {
-        case .chat: "bubble.left"
-        case .readOnly: "eye"
-        case .assistant: "wrench.and.screwdriver"
-        }
-    }
-
-    func allows(_ tool: AIChatTool) -> Bool {
-        self == .assistant || (self == .readOnly && !tool.isOperation)
-    }
-}
-
 /// Only the registry owns function names. Business objects never enter a model request.
 nonisolated enum AIChatTool: String, CaseIterable, Codable, Sendable {
     case tasks = "runner_status", port = "local_port_status", environments = "python_environments"
@@ -34,6 +18,7 @@ nonisolated enum AIChatTool: String, CaseIterable, Codable, Sendable {
     case hotspotStatus = "hotspot_readiness", translationStatus = "translation_status", translateImage = "open_image_translation"
     case launchpadSummary = "launchpad_summary", openFavorite = "open_favorite", codexSummary = "codex_chat_counts"
     case appLanguages = "app_languages", inspectionSummary = "app_check_summary"
+    case openBitwarden = "open_bitwarden"
 
     enum Resource: String {
         case none = "", task = "任务", server = "服务器", environment = "环境", zip = "ZIP"
@@ -74,6 +59,7 @@ nonisolated enum AIChatTool: String, CaseIterable, Codable, Sendable {
         case .codexSummary: .codexChats
         case .appLanguages: .appLanguage
         case .inspectionSummary: .appRepair
+        case .openBitwarden: .bitwarden
         }
     }
 
@@ -85,7 +71,7 @@ nonisolated enum AIChatTool: String, CaseIterable, Codable, Sendable {
              .hotspotStatus, .translationStatus, .launchpadSummary, .codexSummary, .appLanguages, .inspectionSummary: false
         case .openTerminal, .openPython, .connect, .startTask, .stopTask, .restartTask, .zipClean,
              .syncDraft, .syncRun, .syncPause, .syncResume, .syncCancel, .archiveOrganize, .archivePause, .archiveCancel,
-             .pauseTask, .resumeTask, .cancelTransfer, .translateImage, .openFavorite: true
+             .pauseTask, .resumeTask, .cancelTransfer, .translateImage, .openFavorite, .openBitwarden: true
         }
     }
 
@@ -138,6 +124,7 @@ nonisolated enum AIChatTool: String, CaseIterable, Codable, Sendable {
         case .codexSummary: "统计 Codex 对话缓存"
         case .appLanguages: "查询应用支持的语言"
         case .inspectionSummary: "汇总应用修复检测记录"
+        case .openBitwarden: "查询 Bitwarden 密码"
         }
     }
 
@@ -179,8 +166,8 @@ nonisolated enum AIChatTool: String, CaseIterable, Codable, Sendable {
         case .pauseTask: "挂起所选任务进程。服务可能暂时不可用，已占用的资源可能仍会保留。"
         case .resumeTask: "让所选已暂停的任务进程继续运行。"
         case .serverDetail: "读取所选服务器已有的在线状态和 CPU、内存、磁盘使用率，不发起连接。"
-        case .remoteSummary: "查看远程文件当前的连接状态及传输队列统计，不连接服务器或列出文件。"
-        case .cancelTransfer: "请求取消所选的单次文件传输。已传输的内容可能保留，队列中下一项可能随即开始。文件同步计划保持不变。"
+        case .remoteSummary: "查看远程文件当前标签的连接状态及传输统计，不连接服务器或列出文件。"
+        case .cancelTransfer: "请求取消当前标签中所选的单次文件传输并清除该任务的断点。队列中下一项可能随即开始。文件同步计划保持不变。"
         case .xenSummary: "只统计已有 Xen 集群、连接及虚拟机缓存状态，不连接或控制虚拟机。"
         case .hotspotStatus: "检查 Mac 的网络路径与 Wi-Fi 共享条件，不修改网络，也不读取热点名称或密码。"
         case .translationStatus: "检查 macOS 英文到简体中文的翻译模型是否已安装，不下载模型。"
@@ -190,11 +177,13 @@ nonisolated enum AIChatTool: String, CaseIterable, Codable, Sendable {
         case .codexSummary: "统计本次使用期间 Codex 对话页面上次载入的归档和未归档数量，不读取对话内容。"
         case .appLanguages: "读取所选应用声明的本地化语言，不启动应用或更改语言偏好。"
         case .inspectionSummary: "查看应用修复页面最近一次检测的数量及异常计数，不扫描或修改应用。"
+        case .openBitwarden: "自动查询并在对话中列出匹配的登录项。账号和密码仅在本机查看和复制，不会保存到聊天记录或发给模型。"
         }
     }
 
     var example: String {
         switch self {
+        case .tasks: "帮我查询运行中心有多少个任务，其中几个正在运行？"
         case .port: "检查本机端口 8080 是否被占用。"
         case .syncStatus: "请汇总文件同步任务，告诉我有几个正在同步、几个已暂停、几个最近失败。"
         case .syncRun: "将我选择的同步任务从服务器拉取到 Mac 一次，保持自动计划不变。"
@@ -210,11 +199,16 @@ nonisolated enum AIChatTool: String, CaseIterable, Codable, Sendable {
         case .taskDetail: "查询我在运行中心选定任务的 CPU、内存占用和运行时间。"
         case .openPython: "打开终端并激活我选定的 Python 环境。"
         case .translateImage: "打开图片翻译，让我选择一张图片在本机翻译。"
+        case .openBitwarden: "GitHub 的密码是什么？"
         default: "请调用 inchspace 的「\(title)」工具。"
         }
     }
 
-    var schema: AIChatToolSchema { .init(name: rawValue, description: title, takesPort: self == .port) }
+    var schema: AIChatToolSchema { schema(compact: false) }
+
+    func schema(compact: Bool) -> AIChatToolSchema {
+        .init(name: rawValue, description: title, takesPort: self == .port, takesQuery: self == .openBitwarden, compact: compact)
+    }
 }
 
 nonisolated struct AIChatToolSchema: Encodable, Sendable {
@@ -229,23 +223,33 @@ nonisolated struct AIChatToolSchema: Encodable, Sendable {
             let minimum = 1
             let maximum = 65535
         }
+        struct Query: Encodable, Sendable {
+            let type = "string"
+            let description = "本次提问中的网站或应用名，勿传凭据"
+            let minLength = 1
+            let maxLength = 128
+        }
+        struct Properties: Encodable, Sendable {
+            let port: Port?
+            let query: Query?
+        }
         let type = "object"
-        let properties: [String: Port]
+        let properties: Properties
         let required: [String]
         let additionalProperties = false
     }
     private let type = "function"
     private let function: Function
 
-    func isParameterless(named name: String) -> Bool {
-        function.name == name && (function.parameters?.properties.isEmpty ?? true)
+    func acceptsEmptyArguments(named name: String) -> Bool {
+        function.name == name && (function.parameters?.required.isEmpty ?? true)
     }
 
-    init(name: String, description: String, takesPort: Bool, compact: Bool = false) {
+    init(name: String, description: String, takesPort: Bool, takesQuery: Bool = false, compact: Bool = false) {
         // Chat Completions defines an omitted parameters field as a zero-argument function.
-        // Keep the full port schema. The local validator still checks every call, including {}.
-        let parameters = compact && !takesPort ? nil : Parameters(
-            properties: takesPort ? ["port": .init()] : [:], required: takesPort ? ["port"] : [])
+        let parameters = compact && !takesPort && !takesQuery ? nil : Parameters(
+            properties: .init(port: takesPort ? .init() : nil, query: takesQuery ? .init() : nil),
+            required: takesPort ? ["port"] : [])
         function = Function(name: name, description: description, parameters: parameters)
     }
 }
@@ -253,15 +257,17 @@ nonisolated struct AIChatToolSchema: Encodable, Sendable {
 nonisolated struct AIChatToolAction: Hashable, Sendable {
     let tool: AIChatTool
     let port: Int?
+    let bitwardenQuery: String?
 
-    init(tool: AIChatTool, port: Int? = nil) {
+    init(tool: AIChatTool, port: Int? = nil, bitwardenQuery: String? = nil) {
         self.tool = tool
         self.port = port
+        self.bitwardenQuery = bitwardenQuery
     }
 
     var title: String { port.map { "\(tool.title) · \($0)" } ?? tool.title }
 
-    /// The two allowed JSON shapes are deliberately narrow. Decoders can silently accept
+    /// The allowed JSON shapes are deliberately narrow. Decoders can silently accept
     /// duplicate keys, floats, extra properties or a Boolean bridged to NSNumber.
     init(call: AIChatToolCall, allowed: [AIChatTool]) throws {
         guard let tool = AIChatTool(rawValue: call.name), allowed.contains(tool),
@@ -272,6 +278,16 @@ nonisolated struct AIChatToolAction: Hashable, Sendable {
             guard json.range(of: pattern, options: .regularExpression) != nil,
                   let port = Int(json.filter(\.isNumber)), (1...65535).contains(port) else { throw AIChatToolError.invalidCall }
             self.init(tool: tool, port: port)
+        } else if tool == .openBitwarden, json.contains("\"") {
+            // Check the exact one-key shape before decoding string escapes. No item IDs,
+            // vault actions, credentials or flags to reveal/copy are accepted as parameters.
+            let pattern = #"\A[ \t\r\n]*\{[ \t\r\n]*"query"[ \t\r\n]*:[ \t\r\n]*"(?:[^"\\]|\\.)*"[ \t\r\n]*\}[ \t\r\n]*\z"#
+            guard json.range(of: pattern, options: .regularExpression) != nil,
+                  let arguments = try? JSONDecoder().decode([String: String].self, from: Data(json.utf8)),
+                  let query = arguments["query"], (1...128).contains(query.unicodeScalars.count),
+                  query.range(of: #"\A[\p{L}\p{N}][\p{L}\p{N}\p{M} ._+\-]*\z"#, options: .regularExpression) != nil
+            else { throw AIChatToolError.invalidCall }
+            self.init(tool: tool, bitwardenQuery: query.trimmingCharacters(in: .whitespaces))
         } else {
             guard json.range(of: #"\A[ \t\r\n]*\{[ \t\r\n]*\}[ \t\r\n]*\z"#, options: .regularExpression) != nil
             else { throw AIChatToolError.invalidCall }
@@ -293,7 +309,7 @@ nonisolated struct AIChatToolOutput: Sendable {
 }
 
 nonisolated enum AIChatToolError: LocalizedError {
-    case staleTarget, unavailable, executionFailed, invalidCall, unsupported, limit, timeout, oversized, invalidReply, incompleteReply
+    case staleTarget, unavailable, executionFailed, invalidCall, unsupported, insufficientContext, limit, timeout, oversized, invalidReply, incompleteReply
 
     var errorDescription: String? {
         switch self {
@@ -301,11 +317,12 @@ nonisolated enum AIChatToolError: LocalizedError {
         case .unavailable: "此工具或目标暂不可用，请检查对应的应用模块。"
         case .executionFailed: "工具执行失败，请在对应的应用模块中检查。"
         case .invalidCall: "模型请求了未授权的工具或参数无效，已阻止本批调用。"
-        case .unsupported: "此模型或接口不支持工具调用，请切换模型或改用普通对话。"
+        case .unsupported: "此模型或接口不支持工具调用。请切换模型，或关闭「智能助手」后重试。"
+        case .insufficientContext: "当前上下文预算放不下问题和内置工具。请在模型选择器中调高预算，或关闭「智能助手」后发送。"
         case .limit: "模型请求了重复操作或超出本轮调用上限，已停止后续调用。"
         case .timeout: "等待确认或执行工具超时。已提交的操作可能继续，请先核实结果。"
         case .oversized: "工具结果超过本轮限制，未发送给模型。"
-        case .invalidReply: "未收到有效的回答或工具请求，本次未执行工具。请检查模型和接口是否支持流式工具调用。"
+        case .invalidReply: "未收到有效的回答或工具请求，本次未执行工具。请检查模型和接口是否支持流式工具调用，或关闭「智能助手」后重试。"
         case .incompleteReply: "模型没有返回完整回答。请先查看上方的工具记录，已提交的操作不会自动重试。"
         }
     }

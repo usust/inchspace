@@ -86,6 +86,27 @@ final class TerminalManager: ObservableObject {
         return ServerManager.sshCommand(server: server, credential: credential, jumpHost: jump)
     }
 
+    func sftpServer(for session: TerminalSession, in servers: [Server]) -> Server? {
+        guard case let .ssh(server, _, jump)? = launchConfigurations[session.id],
+              let saved = server.savedConnection(in: servers), saved.jumpHostID == jump?.id else { return nil }
+        // A saved jump host may have been edited or removed while this shell was open.
+        if let jump {
+            guard jump.id != saved.id, jump.jumpHostID == nil, jump.savedConnection(in: servers) != nil else { return nil }
+        }
+        return saved
+    }
+
+    /// Reuse the selected login first, then the newest matching tab with a live pane.
+    func runningSSHSession(for server: Server, in servers: [Server]? = nil) -> TerminalSession? {
+        let saved = servers ?? [server]
+        guard server.savedConnection(in: saved) != nil else { return nil }
+        func matches(_ session: TerminalSession) -> Bool {
+            session.isRunning && sftpServer(for: session, in: saved)?.id == server.id
+        }
+        if let selectedSession, matches(selectedSession) { return selectedSession }
+        return sessions.last(where: matches)
+    }
+
     @discardableResult func duplicate(_ session: TerminalSession) -> TerminalSession? {
         switch launchConfigurations[session.id] {
         case let .ssh(server, credential, jump): return openRemoteSession(server: server, credential: credential, jumpHost: jump)
@@ -270,6 +291,12 @@ final class TerminalManager: ObservableObject {
     }
 
     private func observe(_ session: TerminalSession) {
+        session.onReviewPane = { [weak self, weak session] paneID in
+            guard let self, let session, self.session(id: session.id) === session, session.pane(id: paneID) != nil else { return }
+            if let maximized = session.maximizedPaneID, maximized != paneID { session.toggleMaximize(maximized) }
+            self.select(session.id)
+            session.activate(paneID)
+        }
         sessionObservers[session.id] = session.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }

@@ -10,24 +10,19 @@ final class AIChatSession: Identifiable {
     var isLoading: Bool { pageRequest != nil }
     var loadError: String?
     var inputError: String?
-    // The privilege to request tools is intentionally session-only, even for a restored conversation.
-    var mode: AIChatMode = .chat
-    var disabledTools: Set<AIChatTool> = []
+    // Each session starts with the full catalog. Consent is still required for every model request to use a tool.
+    var assistantEnabled = true {
+        didSet { inputError = nil }
+    }
+    var availableTools: [AIChatTool] { assistantEnabled ? AIChatTool.allCases : [] }
+    var toolsLocked: Bool { info.isGenerating && generation?.usesTools == true }
     var approval: AIChatApproval?
     var files: [UUID: URL] = [:]
-    var availableTools: [AIChatTool] {
-        AIChatTool.allCases.filter { mode.allows($0) && !disabledTools.contains($0) }
+    // A single live card, never restored from a tool record or added to model context.
+    var bitwardenLookup: BitwardenChatLookup?
+    @ObservationIgnored var generation: AIChatGeneration? {
+        didSet { if generation == nil { PetTaskSources.shared.aiChanged(self) } }
     }
-    func enableOnly(_ module: SidebarDestination) {
-        guard !info.isGenerating else { return }
-        // A read-only menu must not change the user's choices for hidden operations.
-        let options = AIChatTool.allCases.filter(mode.allows)
-        disabledTools.formUnion(options)
-        disabledTools.subtract(options.filter { $0.destination == module })
-        inputError = nil
-    }
-    var toolsLocked: Bool { info.isGenerating && mode != .chat }
-    @ObservationIgnored var generation: AIChatGeneration?
     @ObservationIgnored var draftSave: Task<Void, Never>?
 
     init(_ info: AIChatConversation) {
@@ -128,10 +123,9 @@ final class AIChatStore {
     func newChat(model: AIChatModel? = nil) {
         guard let service else { return }
         if let empty = sessions.first(where: { $0.info.isBlank }) {
-            empty.mode = .chat
-            empty.disabledTools = []
+            empty.bitwardenLookup = nil
+            empty.assistantEnabled = true
             empty.info.model = model ?? service.activeModel
-            empty.inputError = nil
             save(empty)
             select(empty)
             return
@@ -146,6 +140,7 @@ final class AIChatStore {
     func select(_ chat: AIChatSession) {
         guard selected !== chat, sessions.contains(where: { $0 === chat }) else { return }
         if let old = selected {
+            old.bitwardenLookup = nil
             flushDraft(in: old)
             old.pageRequest = nil
             if !old.info.isGenerating { old.messages = [] }
@@ -213,6 +208,7 @@ final class AIChatStore {
         chat.generation?.task?.cancel()
         chat.approval?.finish(.cancel)
         chat.approval = nil
+        chat.bitwardenLookup = nil
         chat.files.removeAll()
         chat.generation?.displayTask?.cancel()
         chat.generation?.checkpoint?.cancel()

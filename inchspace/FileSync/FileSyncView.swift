@@ -4,6 +4,7 @@ import SwiftUI
 struct FileSyncView: WorkspacePage {
     @ObservedObject var store: FileSyncStore
     @ObservedObject var manager: ServerManager
+    @ObservedObject private var petRoute = PetFileRoute.shared
     @FocusState private var listFocused: Bool
     @State private var editing: FileSyncTask?
     @State private var confirmation: SyncConfirmation?
@@ -65,6 +66,29 @@ struct FileSyncView: WorkspacePage {
                 AppBatchFeedback(operation: batch)
             }
             .padding(.horizontal, AppTokens.compactMargin).padding(.top, AppTokens.rowGap)
+        }
+        .onChange(of: petRoute.id(for: .fileSync), initial: true) { _, _ in
+            guard let directory = petRoute.take(.fileSync) else { return }
+            guard let server = manager.servers.first else { store.errorMessage = "请先添加服务器，再创建同步任务。"; return }
+            guard !presentsSheet.wrappedValue else { store.errorMessage = "请先完成当前操作。"; return }
+            do {
+                var draft = FileSyncTask(name: directory.lastPathComponent, serverID: server.id)
+                draft.localBookmark = try SecurityScopedBookmarkService.makeWritableBookmark(for: directory)
+                draft.localPath = directory.path
+                draft.enabled = false
+                editing = draft
+                store.showsEditor = true
+            } catch { store.errorMessage = error.localizedDescription }
+        }
+        .onChange(of: store.requestedReview, initial: true) { _, request in
+            guard let request else { return }
+            store.requestedReview = nil
+            guard let task = store.tasks.first(where: { $0.id == request.id }) else { return }
+            selection = [task.id]
+            inspectorVisible = true
+            if request.retry, !store.running.contains(task.id), store.pendingTrust == nil {
+                confirm(.sync, [task])
+            }
         }
         .appInspector(isPresented: $inspectorVisible, storageKey: "sync.inspectorWidth", selectionKey: selection) {
             if let task = selected {

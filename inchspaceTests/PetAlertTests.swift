@@ -1,0 +1,323 @@
+import AppKit
+import XCTest
+@testable import inchspace
+
+@MainActor
+final class PetAlertTests: XCTestCase {
+    private func defaults() throws -> UserDefaults {
+        let name = "PetAlertTests.\(UUID())"
+        addTeardownBlock { UserDefaults(suiteName: name)?.removePersistentDomain(forName: name) }
+        return try XCTUnwrap(UserDefaults(suiteName: name))
+    }
+
+    func testSettingsIncludeEverySourceOnceAndUseAvailableSymbols() {
+        let kinds = PetAlertGroup.frequent + PetAlertGroup.allCases.flatMap(\.kinds)
+        XCTAssertEqual(kinds.count, Set(kinds).count)
+        XCTAssertEqual(Set(kinds), Set(PetAlertKind.allCases))
+        for kind in kinds {
+            XCTAssertFalse(kind.title.isEmpty)
+            XCTAssertNotNil(NSImage(systemSymbolName: kind.symbol, accessibilityDescription: nil), kind.symbol)
+        }
+    }
+
+    func testSettingsSearchFindsEveryDisplayedTitleAndNestedOption() {
+        XCTAssertEqual(PetAlertSettings.search("").kinds, PetAlertGroup.frequent)
+        for name in ["", "新邮件提醒", "邮件", "邮箱", "apple mail", "iCloud", "outlook"] {
+            XCTAssertTrue(PetAlertSettings.search(name).mail, name)
+        }
+        XCTAssertFalse(PetAlertSettings.search("截图").mail)
+        for kind in PetAlertKind.allCases {
+            XCTAssertTrue(PetAlertSettings.search(kind.title).kinds.contains(kind), kind.title)
+        }
+        for action in PetDropAction.allCases {
+            XCTAssertTrue(PetAlertSettings.search(action.rawValue).kinds.contains(.drop), action.rawValue)
+        }
+        for type in PetClipboardType.allCases {
+            XCTAssertTrue(PetAlertSettings.search(type.rawValue).kinds.contains(.clipboard), type.rawValue)
+        }
+    }
+
+    func testEveryFeatureSwitchPersistsIndependentlyIncludingMail() throws {
+        let store = try defaults()
+        let sink = PetAlertSink(defaults: store)
+        let mail = PetMailAlerts(defaults: store)
+        XCTAssertFalse(mail.isEnabled)
+        XCTAssertTrue(sink.enabled.isEmpty)
+        mail.setEnabled(true)
+        for kind in PetAlertKind.allCases {
+            sink.setEnabled(kind, true)
+            XCTAssertEqual(PetAlertSink(defaults: store).enabled, [kind])
+            XCTAssertTrue(PetMailAlerts(defaults: store).isEnabled)
+            sink.setEnabled(kind, false)
+            XCTAssertTrue(PetAlertSink(defaults: store).enabled.isEmpty)
+        }
+        sink.setEnabled(.downloads, true)
+        mail.setEnabled(false)
+        XCTAssertEqual(PetAlertSink(defaults: store).enabled, [.downloads])
+        XCTAssertFalse(PetMailAlerts(defaults: store).isEnabled)
+    }
+
+    func testBlockedNavigationOffersExplicitRetryAndDoesNotRunAfterDisable() async throws {
+        var attempts = 0
+        let sink = PetAlertSink(defaults: try defaults(), showWorkspace: { attempts += 1 }, factory: { _, _ in nil })
+        sink.setEnabled(.runner, true)
+        sink.setPetVisible(true)
+        defer { sink.setPetVisible(false) }
+        var performed = 0
+        let alert = PetAlert(kind: .runner, title: "Done", actions: [PetAlertAction("查看日志") { [weak sink] in
+            sink?.open(.runner) { performed += 1 }
+        }])
+        sink.post(alert)
+        sink.respond(to: alert.id, action: 0)
+        for _ in 0..<30 where attempts == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(attempts, 1)
+        XCTAssertNil(sink.takeRequest(blocked: true))
+        let retry = try XCTUnwrap(sink.notice)
+        XCTAssertEqual(retry.actions.map(\.title), ["查看日志"])
+        XCTAssertNil(sink.takeRequest())
+        XCTAssertEqual(performed, 0)
+        sink.respond(to: retry.id, action: 0)
+        for _ in 0..<30 where attempts == 1 { try await Task.sleep(for: .milliseconds(10)) }
+        guard case .tool(.runner, let perform) = sink.takeRequest() else { return XCTFail("Missing retry") }
+        perform()
+        XCTAssertEqual(performed, 1)
+        sink.post(alert)
+        sink.respond(to: alert.id, action: 0)
+        for _ in 0..<30 where attempts == 2 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(attempts, 3)
+        sink.setEnabled(.runner, false)
+        XCTAssertNil(sink.takeRequest())
+        XCTAssertEqual(performed, 1)
+    }
+
+    func testOptInAndPetVisibilityGateEachMonitorAndRestoreOnlyPreferences() throws {
+        let store = try defaults()
+        var monitors: [PetAlertKind: TestPetSource] = [:]
+        let sink = PetAlertSink(defaults: store, factory: { kind, _ in
+            let monitor = monitors[kind] ?? TestPetSource()
+            monitors[kind] = monitor
+            return monitor
+        })
+        XCTAssertTrue(sink.enabled.isEmpty)
+        sink.setEnabled(.downloads, true)
+        sink.setEnabled(.screenshots, true)
+        sink.setEnabled(.clipboard, true)
+        sink.seconds = 11
+        sink.breakMinutes = 25
+        sink.excludedApps = ["org.example.Excluded"]
+        XCTAssertTrue(monitors.isEmpty)
+        sink.setPetVisible(true)
+        sink.setPetVisible(true)
+        sink.setEnabled(.clipboard, true)
+        XCTAssertEqual(monitors.mapValues(\.starts), [.downloads: 1, .screenshots: 1, .clipboard: 1])
+        sink.post(PetAlert(kind: .clipboard, title: "Private"))
+        sink.post(PetAlert(kind: .downloads, title: "File"))
+        sink.setEnabled(.clipboard, false)
+        XCTAssertEqual(sink.notice?.title, "File")
+        XCTAssertEqual(monitors[.clipboard]?.stops, 1)
+        XCTAssertEqual(monitors[.downloads]?.stops, 0)
+        sink.setPetVisible(false)
+        XCTAssertTrue(monitors.values.allSatisfy { $0.stops == 1 })
+        XCTAssertNil(sink.notice)
+        let next = PetAlertSink(defaults: store)
+        XCTAssertEqual(next.enabled, [.downloads, .screenshots])
+        XCTAssertEqual(next.seconds, 11)
+        XCTAssertEqual(next.breakMinutes, 25)
+        XCTAssertEqual(next.excludedApps, ["org.example.Excluded"])
+        XCTAssertNil(next.notice)
+        XCTAssertFalse(next.isEnabled(.downloads))
+    }
+
+    func testRevalidateAndRunOnlyOneActionOnTheVisibleEvent() async throws {
+        let sink = PetAlertSink(defaults: try defaults(), factory: { _, _ in nil })
+        sink.setEnabled(.downloads, true)
+        sink.setPetVisible(true)
+        defer { sink.setPetVisible(false) }
+        let state = TestPetSource()
+        let first = PetAlert(kind: .downloads, title: "1", actions: [PetAlertAction("打开") { state.start() }])
+        let stale = PetAlert(kind: .downloads, title: "2", isValid: { state.valid })
+        let last = PetAlert(kind: .downloads, title: "3", actions: [PetAlertAction("删除", destructive: true) { state.stop() }])
+        sink.post(first)
+        sink.post(stale)
+        sink.post(last)
+        sink.setPaused(true)
+        sink.respond(to: first.id, action: 0)
+        XCTAssertEqual(sink.notice?.id, first.id)
+        sink.setPaused(false)
+        state.valid = false
+        sink.respond(to: first.id, action: 0)
+        sink.respond(to: first.id, action: 0)
+        XCTAssertEqual(sink.notice?.id, last.id)
+        sink.respond(to: last.id)
+        XCTAssertNil(sink.notice)
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(state.starts, 1)
+        XCTAssertEqual(state.stops, 0)
+    }
+
+    func testFailuresStayInTheBubbleAndDisableClearsIt() async throws {
+        let sink = PetAlertSink(defaults: try defaults())
+        sink.setPetVisible(true)
+        sink.setEnabled(.terminal, true)
+        let item = PetAlert(kind: .terminal, title: "任务完成", actions: [PetAlertAction("查看") { throw PetFileError.changed }])
+        sink.post(item)
+        sink.respond(to: item.id, action: 0)
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(sink.notice?.detail, PetFileError.changed.localizedDescription)
+        sink.setEnabled(.terminal, false)
+        XCTAssertNil(sink.notice)
+        sink.setPetVisible(false)
+    }
+
+    func testClipboardOutputIsMarkedAndWebsiteAddRespectsOngoingEdits() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let sink = PetAlertSink(defaults: try defaults())
+        sink.copyObject("Example" as NSString, to: board)
+        XCTAssertTrue(PetAlertSink.isOwnCopy(board))
+        XCTAssertEqual(board.string(forType: .string), "Example")
+        let icon = try XCTUnwrap(NSImage(systemSymbolName: "star", accessibilityDescription: nil))
+        sink.copyObject(icon, to: board)
+        XCTAssertTrue(PetAlertSink.isOwnCopy(board))
+        XCTAssertNotNil(NSImage(pasteboard: board))
+        board.clearContents()
+        board.setString("Example", forType: .string)
+        XCTAssertFalse(PetAlertSink.isOwnCopy(board))
+
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let repo = LaunchpadRepository(persistence: LaunchpadPersistenceService(fileURL: folder.appending(path: "sites.json")))
+        sink.repository = repo
+        let url = try XCTUnwrap(URL(string: "https://example.org/pet"))
+        repo.beginInteractiveMutation()
+        XCTAssertThrowsError(try sink.addWebsite(url))
+        repo.cancelInteractiveMutation()
+        try sink.addWebsite(url)
+        XCTAssertThrowsError(try sink.addWebsite(url))
+        XCTAssertEqual(repo.library.items.filter { $0.target == .website(url: url.absoluteString) }.count, 1)
+        repo.saveImmediately()
+    }
+
+    func testPausedInvalidEventYieldsToTheNextAndLateErrorsDoNotReplaceCurrentCopy() async throws {
+        let sink = PetAlertSink(defaults: try defaults(), factory: { _, _ in nil })
+        sink.setEnabled(.clipboard, true)
+        sink.setEnabled(.terminal, true)
+        sink.setPetVisible(true)
+        defer { sink.setPetVisible(false) }
+        let source = TestPetSource()
+        let next = PetAlert(kind: .terminal, title: "命令结束")
+        sink.post(PetAlert(kind: .clipboard, title: "过期", isValid: { source.valid }))
+        sink.post(next)
+        sink.setPaused(true)
+        source.valid = false
+        XCTAssertTrue(sink.setPaused(false))
+        XCTAssertEqual(sink.notice?.id, next.id)
+        sink.respond(to: next.id)
+        source.valid = true
+        let copy = PetAlert(kind: .clipboard, title: "图片", actions: [PetAlertAction("提取") {
+            source.start()
+            try await Task.sleep(for: .milliseconds(80))
+            throw PetClipboardError.noText
+        }], isValid: { source.valid })
+        sink.post(copy)
+        sink.respond(to: copy.id, action: 0)
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(source.starts, 1)
+        source.valid = false
+        sink.post(PetAlert(kind: .clipboard, title: "颜色"))
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(sink.notice?.title, "颜色")
+    }
+
+    func testQuietHoursContainStartExcludeEndAndNeverReplay() throws {
+        var schedule = PetQuietHours(enabled: true, fullScreen: true)
+        XCTAssertTrue(schedule.contains(minute: 23 * 60, isFullScreen: false))
+        XCTAssertTrue(schedule.contains(minute: 479, isFullScreen: false))
+        XCTAssertFalse(schedule.contains(minute: 480, isFullScreen: false))
+        XCTAssertTrue(schedule.contains(minute: 720, isFullScreen: true))
+        schedule.start = 6 * 60
+        XCTAssertTrue(schedule.contains(minute: 400, isFullScreen: false))
+        XCTAssertFalse(schedule.contains(minute: 490, isFullScreen: false))
+        let store = try defaults()
+        let sink = PetAlertSink(defaults: store)
+        sink.setEnabled(.wechat, true)
+        sink.setPetVisible(true)
+        defer { sink.setPetVisible(false) }
+        XCTAssertFalse(PetMessageApp.messages.deliver("hello", to: sink))
+        XCTAssertTrue(PetMessageApp.wechat.deliver(String(repeating: "x", count: 200), to: sink))
+        XCTAssertEqual(sink.notice?.detail.count, 90)
+        XCTAssertEqual(sink.notice?.actions.map(\.title), ["打开应用"])
+        sink.schedule = PetQuietHours(enabled: true, start: 180, end: 180)
+        XCTAssertTrue(sink.quiet)
+        XCTAssertNil(sink.notice)
+        XCTAssertFalse(PetMessageApp.wechat.deliver("hello", to: sink))
+        XCTAssertEqual(PetAlertSink(defaults: store).schedule, sink.schedule)
+        sink.schedule.enabled = false
+        XCTAssertNil(sink.notice)
+    }
+
+    func testTimerWaitsForHoverOrHigherPriorityNotice() async throws {
+        let sink = PetAlertSink(defaults: try defaults())
+        sink.seconds = 1
+        sink.setEnabled(.qq, true)
+        sink.setPetVisible(true)
+        defer { sink.setPetVisible(false) }
+        XCTAssertTrue(PetMessageApp.qq.deliver(nil, to: sink))
+        let id = try XCTUnwrap(sink.notice?.id)
+        sink.hover(true, id: id)
+        try await Task.sleep(for: .milliseconds(1100))
+        XCTAssertEqual(sink.notice?.id, id)
+        sink.setPaused(true)
+        sink.hover(false, id: id)
+        try await Task.sleep(for: .milliseconds(1100))
+        XCTAssertEqual(sink.notice?.id, id)
+        sink.setPaused(false)
+        try await Task.sleep(for: .milliseconds(1200))
+        XCTAssertNil(sink.notice)
+    }
+
+    func testBubbleOpensWithoutActivationAndAcceptsThePrimaryButton() async throws {
+        try XCTSkipIf(NSScreen.screens.isEmpty, "No window server")
+        let store = try defaults()
+        let sink = PetAlertSink(defaults: store, factory: { _, _ in nil })
+        sink.setEnabled(.screenshots, true)
+        sink.setPetVisible(true)
+        let panel = DesktopPetPanel(defaults: store, onTap: {}, onHide: {}, onSettings: {})
+        panel.update(content: PetPortrait(character: .jiajia), size: PetSize.medium.dimensions, toolTip: "宠物")
+        let bubble = PetMailBubble(pet: panel)
+        defer { bubble.dismiss(); panel.close(); sink.setPetVisible(false) }
+        let event = TestPetSource()
+        let alert = PetAlert(kind: .screenshots, title: "截图已保存", detail: "示例截图.png", actions: [
+            PetAlertAction("复制") { event.start() }, PetAlertAction("翻译") {}, PetAlertAction("预览") {},
+            PetAlertAction("移到废纸篓", destructive: true) { event.stop() }
+        ])
+        sink.post(alert)
+        panel.orderFrontRegardless()
+        bubble.show(alert, sink: sink)
+        bubble.contentView?.layoutSubtreeIfNeeded()
+        bubble.displayIfNeeded()
+        XCTAssertTrue(bubble.parent === panel)
+        XCTAssertEqual(bubble.frame.width, 332)
+        XCTAssertFalse(bubble.canBecomeKey)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let click = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: CGPoint(x: 111, y: 38), modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: bubble.windowNumber, context: nil,
+                eventNumber: 1, clickCount: 1, pressure: 1))
+            bubble.sendEvent(click)
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertNil(sink.notice)
+        XCTAssertEqual(event.starts, 1)
+        XCTAssertEqual(event.stops, 0)
+    }
+}
+
+@MainActor
+private final class TestPetSource: PetAlertMonitor {
+    var starts = 0
+    var stops = 0
+    var valid = true
+    func start() { starts += 1 }
+    func stop() { stops += 1 }
+}

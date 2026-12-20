@@ -2,46 +2,38 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct AIChatModeMenu: View {
-    let chat: AIChatSession
+struct AIChatAssistantToggle: View {
+    @Bindable var chat: AIChatSession
     let insertExample: (String) -> Void
+    @State private var hovered = false
 
     var body: some View {
-        Menu {
-            Picker("对话模式", selection: Binding(get: { chat.mode }, set: { mode in
-                guard !chat.info.isGenerating else { return }
-                chat.mode = mode
-                chat.inputError = nil
-            })) {
-                ForEach(AIChatMode.allCases, id: \.self) { mode in
-                    Label(mode.rawValue, systemImage: mode.symbol).tag(mode)
-                }
-            }.pickerStyle(.inline)
-            if chat.mode != .chat {
-                Divider()
-                Menu("可申请的工具", systemImage: "slider.horizontal.3") {
-                    Button("全部启用") { setTools(options, enabled: true) }
-                    Button("全部停用") { setTools(options, enabled: false) }
-                    Divider()
-                    ForEach(modules, id: \.self) { module in
-                        let tools = options.filter { $0.destination == module }
-                        let count = tools.filter { !chat.disabledTools.contains($0) }.count
-                        Menu("\(module.title)  \(count)/\(tools.count)", systemImage: module.systemImage) {
-                            Button("仅启用此模块") { chat.enableOnly(module) }
-                            if tools.count > 1 {
-                                Button(count == tools.count ? "停用此模块" : "启用此模块") {
-                                    setTools(tools, enabled: count != tools.count)
-                                }
-                            }
-                            Divider()
-                            toggles(tools, operations: false)
-                            toggles(tools, operations: true)
-                        }
-                    }
-                }
-                Menu("插入工具示例", systemImage: "text.badge.plus") {
-                    ForEach(modules, id: \.self) { module in
-                        let tools = chat.availableTools.filter { $0.destination == module }
+        let enabled = chat.assistantEnabled
+        let background = enabled ? Color.accentColor.opacity(hovered ? 0.18 : 0.12)
+                                 : (hovered ? AppTokens.surfaceHover : AppTokens.surfaceInset)
+        Toggle(isOn: $chat.assistantEnabled) {
+            HStack(spacing: 5) {
+                Image(systemName: enabled ? "checkmark.circle.fill" : "circle")
+                Text("智能助手")
+            }
+            .font(.callout.weight(.medium))
+            .foregroundStyle(enabled ? Color.accentColor : .secondary)
+            .padding(.horizontal, 9).frame(height: 28)
+            .background(background, in: Capsule())
+            .contentShape(Capsule())
+        }
+        .toggleStyle(.button).buttonStyle(.plain).fixedSize()
+        .onHover { hovered = $0 }
+        .disabled(chat.info.isGenerating)
+        .accessibilityIdentifier("aiChat.assistant")
+        .accessibilityLabel("智能助手")
+        .help(enabled ? "可按需使用内置工具，模型调用前会请你确认。点击切换为普通对话，右键可插入提问示例。"
+                      : "当前为普通对话。点击开启智能助手，允许模型按需申请使用内置工具。")
+        .contextMenu {
+            if enabled {
+                Section("插入提问示例") {
+                    ForEach(SidebarDestination.allCases) { module in
+                        let tools = AIChatTool.allCases.filter { $0.destination == module }
                         if !tools.isEmpty {
                             Menu(module.title, systemImage: module.systemImage) {
                                 ForEach(tools, id: \.self) { tool in
@@ -50,47 +42,6 @@ struct AIChatModeMenu: View {
                             }
                         }
                     }
-                }
-                Text("仅用于此对话，每次调用都需要确认")
-            }
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: chat.mode.symbol).foregroundStyle(chat.mode == .chat ? Color.secondary : .accentColor)
-                Text(chat.mode == .chat ? chat.mode.rawValue : "\(chat.mode.rawValue) · \(chat.availableTools.count)")
-                Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
-            }
-            .font(.callout).padding(.horizontal, 6).frame(height: 28).contentShape(Rectangle())
-        }
-        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-        .disabled(chat.info.isGenerating)
-        .accessibilityIdentifier("aiChat.mode").accessibilityLabel("对话模式")
-        .accessibilityValue(chat.mode == .chat ? chat.mode.rawValue : "\(chat.mode.rawValue)，\(chat.availableTools.count) 项工具")
-        .help(chat.mode == .chat ? "切换到只读助手或智能助手来使用应用工具" : "已启用 \(chat.availableTools.count) 项工具，每次调用都需要确认")
-    }
-
-    private var options: [AIChatTool] { AIChatTool.allCases.filter(chat.mode.allows) }
-    private var modules: [SidebarDestination] {
-        let destinations = Set(options.map(\.destination))
-        return ([.fileSync, .autoArchive, .developer] + SidebarDestination.allCases.filter {
-            ![.fileSync, .autoArchive, .developer].contains($0)
-        }).filter(destinations.contains)
-    }
-
-    private func setTools(_ tools: [AIChatTool], enabled: Bool) {
-        guard !chat.info.isGenerating else { return }
-        if enabled { chat.disabledTools.subtract(tools) } else { chat.disabledTools.formUnion(tools) }
-        chat.inputError = nil
-    }
-
-    @ViewBuilder private func toggles(_ tools: [AIChatTool], operations: Bool) -> some View {
-        let items = tools.filter { $0.isOperation == operations }
-        if !items.isEmpty {
-            Section(operations ? "执行操作" : "只读查询") {
-                ForEach(items, id: \.self) { tool in
-                    Toggle(tool.title, isOn: Binding(get: { !chat.disabledTools.contains(tool) }, set: { enabled in
-                        setTools([tool], enabled: enabled)
-                    }))
-                    .accessibilityIdentifier("aiChat.tool.\(tool.rawValue)")
                 }
             }
         }
@@ -117,6 +68,7 @@ struct AIChatApprovalCard: View {
     private var title: String { sharing ? "发送工具结果？" : approval.action.title }
     private var approveTitle: String {
         if sharing { return "仅本次发送" }
+        if tool == .openBitwarden { return "在本机查询" }
         return tool.isOperation ? "本次执行" : "本次读取"
     }
 
@@ -178,6 +130,9 @@ struct AIChatApprovalCard: View {
         let model = approval.model
         return VStack(alignment: .leading, spacing: 5) {
             if !sharing {
+                if let query = approval.action.bitwardenQuery {
+                    Text(verbatim: "搜索「\(query)」").fontWeight(.semibold)
+                }
                 if let target = approval.target {
                     Text(verbatim: target.title).fontWeight(.semibold)
                     Text(verbatim: target.detail).font(tool == .archiveOrganize ? .callout : .callout.monospaced())
@@ -196,7 +151,9 @@ struct AIChatApprovalCard: View {
                     .background(AppTokens.surfaceInset, in: .rect(cornerRadius: AppTokens.radiusControl))
                     .accessibilityIdentifier("aiChat.approval.preview")
             } else {
-                Text("发送结果给对话模型前，会另行请你确认。").foregroundStyle(.secondary)
+                if tool != .openBitwarden {
+                    Text("发送结果给对话模型前，会另行请你确认。").foregroundStyle(.secondary)
+                }
                 if let error = approval.targetError {
                     Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary)
                 }
@@ -302,6 +259,8 @@ struct AIChatToolHistory: View {
     @Environment(\.openDestination) private var openDestination
     let records: [AIChatToolRecord]
     let files: [UUID: URL]
+    let chat: AIChatSession
+    let replySequence: Int
 
     var body: some View {
         VStack(alignment: .leading, spacing: AppTokens.inlineGap) {
@@ -309,13 +268,29 @@ struct AIChatToolHistory: View {
                 if record.id != records.first?.id { Divider() }
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: AppTokens.inlineGap) {
-                        Button {
-                            openDestination(record.tool.destination)
-                        } label: {
-                            Label(record.tool.title, systemImage: record.tool.destination.systemImage).fontWeight(.medium)
+                        if record.tool == .openBitwarden {
+                            Label(record.tool.title, systemImage: "lock.shield.fill").fontWeight(.medium)
+                            if record.state == .completed, let site = chat.bitwardenSite(forReply: replySequence) {
+                                Button("重新查询「\(site)」") {
+                                    let inline = chat.messages.last?.toolRecords?.last?.id == record.id
+                                    chat.bitwardenLookup = BitwardenChatLookup(query: site, recordID: inline ? record.id : nil)
+                                }
+                                .buttonStyle(.link).lineLimit(1).disabled(chat.info.isGenerating)
+                                .accessibilityIdentifier("aiChat.bitwarden.repeat")
+                            }
+                        } else {
+                            Button {
+                                openDestination(record.tool.destination)
+                            } label: {
+                                Label(record.tool.title, systemImage: record.tool.destination.systemImage).fontWeight(.medium)
+                            }
+                            .buttonStyle(.link).help("前往\(record.tool.destination.title)")
                         }
-                        .buttonStyle(.link).help("前往\(record.tool.destination.title)")
-                        AppStatusBadge(record.state.title, severity: severity(record.state))
+                        if record.tool == .openBitwarden && record.state == .completed {
+                            AppStatusBadge("仅本机", severity: .neutral, symbol: "lock")
+                        } else {
+                            AppStatusBadge(record.state.title, severity: severity(record.state))
+                        }
                         Spacer(minLength: 0)
                         Text(record.date, style: .time).monospacedDigit().font(.caption).foregroundStyle(.secondary)
                             .help(record.date.formatted(date: .abbreviated, time: .standard))
@@ -328,7 +303,8 @@ struct AIChatToolHistory: View {
                             if let sharing = record.sharing {
                                 switch sharing {
                                 case .pending: Label("等待确认是否发送", systemImage: "clock")
-                                case .permitted: Label("已允许本次发送", systemImage: "checkmark.circle")
+                                case .permitted:
+                                    Label(record.state == .failed ? "已允许发送失败摘要" : "已允许本次发送", systemImage: "checkmark.circle")
                                 case .withheld: Label("未向对话模型发送摘要", systemImage: "lock")
                                 }
                             }

@@ -194,6 +194,15 @@ final class AIChatToolExecutorTests: XCTestCase {
         try await expect(.executionFailed, executor, .init(tool: .port, port: 80))
     }
 
+    func testBitwardenCannotProduceOutputThroughTheGeneralExecutor() async throws {
+        let executor = try fixture().executor
+        try await assertNoTargets(.openBitwarden, in: executor)
+        try await expect(.invalidCall, executor, .init(tool: .openBitwarden))
+        try await expect(.invalidCall, executor, .init(tool: .openBitwarden, bitwardenQuery: "GitHub"))
+        try await expect(.invalidCall, executor, .init(tool: .openBitwarden, port: 8080))
+        try await expect(.invalidCall, executor, .init(tool: .tasks, bitwardenQuery: "GitHub"))
+    }
+
     func testIOAndImmediateActionsHonorCancellation() async throws {
         let fixture = try fixture(ports: {
             withUnsafeCurrentTask { $0?.cancel() }

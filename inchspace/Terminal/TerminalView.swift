@@ -5,16 +5,18 @@ struct TerminalView: WorkspacePage {
     @ObservedObject var manager: TerminalManager
     @ObservedObject var serverManager: ServerManager
     @ObservedObject private var copilot: TerminalAICopilotController
+    let openSFTP: (Server, String?) -> Void
     @SceneStorage("terminal.tabOrder") private var tabOrder = ""
     @SceneStorage("terminal.inspector") private var restoresInspector = false
     @State private var showsAppearance = false
     @State private var pendingClose: TerminalSession?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(manager: TerminalManager, serverManager: ServerManager) {
+    init(manager: TerminalManager, serverManager: ServerManager, openSFTP: @escaping (Server, String?) -> Void) {
         self.manager = manager
         self.serverManager = serverManager
         self.copilot = manager.aiCopilot
+        self.openSFTP = openSFTP
     }
 
     var pageContent: some View {
@@ -53,6 +55,9 @@ struct TerminalView: WorkspacePage {
             AppCommand("新建本地终端", key: "t") { manager.openLocalSession() }
             AppCommand("终端外观…") { showsAppearance = true }
             if let session = manager.selectedSession {
+                if let server = manager.sftpServer(for: session, in: serverManager.servers) {
+                    AppCommand("打开 SFTP 文件 · \(server.name)") { openSFTP(server, session.workingDirectory) }
+                }
                 AppCommand("查找终端历史", key: "f") { session.showSearch() }
                 AppCommand("显示或隐藏 AI 助手", key: "i", modifiers: [.command, .option]) { copilot.isSidebarVisible.toggle() }
                 AppCommand("左右分屏", key: "d") { manager.split(.vertical) }
@@ -89,9 +94,17 @@ struct TerminalView: WorkspacePage {
 
     @ViewBuilder
     private var toolbarActions: some View {
-        if manager.selectedSession != nil {
+        if let session = manager.selectedSession {
+            if session.kind.isRemote {
+                let server = manager.sftpServer(for: session, in: serverManager.servers)
+                Button("打开 SFTP 文件", systemImage: "folder") {
+                    if let server { openSFTP(server, session.workingDirectory) }
+                }
+                .disabled(server == nil)
+                .help(server.map { "打开\($0.name)的 SFTP 文件" } ?? "请确认服务器和跳板机仍已保存且地址一致。SFTP 仅支持单层跳板机。")
+            }
             Button {
-                manager.selectedSession?.showSearch()
+                session.showSearch()
             } label: { toolbarSymbol("magnifyingglass") }
             .accessibilityLabel("搜索终端历史")
             .help("搜索终端历史（⌘F）")

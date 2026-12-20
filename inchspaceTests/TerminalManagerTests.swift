@@ -19,6 +19,77 @@ final class TerminalManagerTests: XCTestCase {
         XCTAssertNotNil(manager.sshCommand(for: copy))
     }
 
+    func testSFTPUsesOnlyTheCurrentSavedDirectServer() {
+        let (preferences, _) = makePreferences()
+        let manager = TerminalTestSupport.makeManager(preferences: preferences, testCase: self)
+        let original = Server(name: "Remote", host: "example.test", user: "dev", credentialID: UUID())
+        let session = manager.openRemoteSession(server: original, credential: nil, jumpHost: nil)
+        XCTAssertNil(manager.sftpServer(for: session, in: []))
+        var updated = original
+        updated.name = "Renamed"
+        updated.credentialID = UUID()
+        XCTAssertEqual(manager.sftpServer(for: session, in: [updated]), updated)
+        updated.port = 2222
+        XCTAssertNil(manager.sftpServer(for: session, in: [updated]))
+        updated = original
+        updated.id = UUID()
+        XCTAssertNil(manager.sftpServer(for: session, in: [updated]))
+        updated = original
+        updated.jumpHostID = UUID()
+        XCTAssertNil(manager.sftpServer(for: session, in: [updated]))
+        let viaJump = manager.openRemoteSession(server: updated, credential: nil, jumpHost: original)
+        XCTAssertNil(manager.sftpServer(for: viaJump, in: [original]))
+    }
+
+    func testReturningFromSFTPPrefersSelectedThenNewestLiveSSHSession() {
+        let (preferences, _) = makePreferences()
+        let manager = TerminalTestSupport.makeManager(preferences: preferences, testCase: self)
+        let server = Server(name: "Remote", host: "example.test", user: "dev", credentialID: UUID())
+        let first = manager.openRemoteSession(server: server, credential: nil, jumpHost: nil)
+        let second = manager.openRemoteSession(server: server, credential: nil, jumpHost: nil)
+        defer { manager.close(first); manager.close(second) }
+        XCTAssertNil(manager.runningSSHSession(for: server))
+        // Attach local PTYs directly, without invoking the real SSH configuration provider.
+        for tab in [first, second] { tab.terminalView.startProcess(executable: "/bin/cat") }
+        manager.select(first.id)
+        XCTAssertTrue(manager.runningSSHSession(for: server) === first)
+        manager.openLocalSession()
+        XCTAssertTrue(manager.runningSSHSession(for: server) === second)
+        second.terminate()
+        XCTAssertTrue(manager.runningSSHSession(for: server) === first)
+        var changed = server
+        changed.host = "updated.test"
+        XCTAssertNil(manager.runningSSHSession(for: changed))
+    }
+
+    func testSFTPAndSSHRequireTheSameSavedJumpHostInBothDirections() {
+        let (preferences, _) = makePreferences()
+        let manager = TerminalTestSupport.makeManager(preferences: preferences, testCase: self)
+        let jump = Server(name: "Gateway", host: "jump.test", user: "admin", credentialID: UUID())
+        let target = Server(name: "Internal", host: "private.test", user: "dev", credentialID: UUID(), jumpHostID: jump.id)
+        let session = manager.openRemoteSession(server: target, credential: nil, jumpHost: jump)
+        defer { manager.close(session) }
+        session.terminalView.startProcess(executable: "/bin/cat")
+
+        var changed = jump
+        changed.name = "Gateway renamed"
+        XCTAssertEqual(manager.sftpServer(for: session, in: [target, changed]), target)
+        XCTAssertTrue(manager.runningSSHSession(for: target, in: [target, changed]) === session)
+        XCTAssertNil(manager.runningSSHSession(for: jump, in: [target, changed]))
+
+        changed.port = 2222
+        var nested = jump
+        nested.jumpHostID = UUID()
+        var direct = target
+        direct.jumpHostID = nil
+        for library in [[target], [target, changed], [target, nested], [direct, jump]] {
+            XCTAssertNil(manager.sftpServer(for: session, in: library))
+            XCTAssertNil(manager.runningSSHSession(for: target, in: library))
+        }
+        let incomplete = manager.openRemoteSession(server: target, credential: nil, jumpHost: nil)
+        XCTAssertNil(manager.sftpServer(for: incomplete, in: [target, jump]))
+    }
+
     func testLocalSessionsKeepIndependentIdentityAndSelection() {
         let (preferences, suiteName) = makePreferences()
         defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
@@ -97,6 +168,99 @@ final class TerminalManagerTests: XCTestCase {
 
         XCTAssertEqual(routedServerID, server.id)
         try? FileManager.default.removeItem(at: fileURL)
+    }
+
+    func testSSHDirectoryIsScopedToTheReportingLogin() {
+        let (preferences, suiteName) = makePreferences()
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        preferences.startupDirectory = .last
+        preferences.remember(directory: "/tmp")
+        let session = makeSSHTestSession(preferences)
+        defer { session.terminate() }
+
+        let firstView = session.terminalView
+        session.hostCurrentDirectoryUpdate(source: firstView, directory: "file://example.test/srv/Work%20Files")
+        XCTAssertEqual(session.workingDirectory, "/srv/Work Files")
+        XCTAssertEqual(preferences.workingDirectory, "/tmp")
+
+        session.split(.vertical)
+        let closed = session.activePane
+        XCTAssertNil(closed.workingDirectory)
+        XCTAssertTrue(session.closePane(closed.id))
+        closed.startIfNeeded()
+        closed.reconnect()
+        XCTAssertFalse(closed.isRunning, "关闭后，延迟挂载不应再启动进程")
+        XCTAssertEqual(session.workingDirectory, "/srv/Work Files")
+
+        session.activePane.reconnect()
+        firstView.dataReceived(slice: Array("late output".utf8)[...])
+        session.hostCurrentDirectoryUpdate(source: firstView, directory: "/old")
+        XCTAssertNil(session.workingDirectory)
+        XCTAssertEqual(session.connectionState, .connecting)
+        session.hostCurrentDirectoryUpdate(source: session.terminalView, directory: "/srv/project#1")
+        XCTAssertEqual(session.workingDirectory, "/srv/project#1")
+    }
+
+    func testOnlyFailedSSHLoginRetriesAndKeepsSelectedPane() async throws {
+        let (preferences, suiteName) = makePreferences()
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        preferences.automaticallyReconnect = true
+        let session = makeSSHTestSession(preferences)
+        defer { session.terminate() }
+        let normal = session.activePane
+        let normalView = normal.terminalView
+        normal.startIfNeeded()
+        try session.insert(command: "0\r")
+        for _ in 0..<40 where normal.connectionState != .disconnected {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(normal.connectionState, .disconnected)
+
+        session.split(.vertical)
+        let failed = session.activePane
+        let failedView = failed.terminalView
+        failed.startIfNeeded()
+        try session.insert(command: "255\r")
+        session.activate(normal)
+        for _ in 0..<40 where failed.connectionState != .error {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(failed.lastError, "SSH 进程已退出（代码 255）。")
+        for _ in 0..<100 where failed.terminalView === failedView {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertFalse(failed.terminalView === failedView)
+        XCTAssertTrue(failed.isRunning)
+        XCTAssertTrue(normal.terminalView === normalView)
+        XCTAssertEqual(session.activePaneID, normal.id)
+    }
+
+    func testRemountRestoresOnlyActiveTerminalAndRespectsEditing() async {
+        let (preferences, _) = makePreferences()
+        let session = makeSSHTestSession(preferences)
+        let first = session.activePane
+        session.split(.vertical)
+        let frame = NSRect(x: 0, y: 0, width: 500, height: 300)
+        let window = NSWindow(contentRect: frame, styleMask: .titled, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let left = TerminalContainerView(frame: frame)
+        let right = TerminalContainerView(frame: frame)
+        let editor = NSTextView(frame: frame)
+        window.contentView?.addSubview(left)
+        window.contentView?.addSubview(right)
+        window.contentView?.addSubview(editor)
+
+        right.attach(session.terminalView)
+        left.attach(first.terminalView)
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        XCTAssertTrue(window.firstResponder === session.terminalView)
+
+        right.detachTerminal()
+        XCTAssertTrue(window.makeFirstResponder(editor))
+        right.attach(session.terminalView)
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        XCTAssertTrue(window.firstResponder === editor)
     }
 
     func testLocalPTYProcessesUnicodeANSIAndResize() async throws {
@@ -593,6 +757,15 @@ final class TerminalManagerTests: XCTestCase {
         XCTAssertTrue(buffer.contains("__REMOTE_PTY_ROUTE_OK__"))
         XCTAssertEqual(receivedExitCode, 1)
         XCTAssertTrue(session.kind.isRemote)
+    }
+
+    private func makeSSHTestSession(_ preferences: TerminalPreferences) -> TerminalSession {
+        // Exercise the real PTY and exit callbacks with a local process controlled by the test.
+        TerminalSession(title: "Mock SSH", kind: .ssh(serverID: UUID(), endpoint: "dev@example.test"),
+                        preferences: preferences) { _ in
+            TerminalProcessConfiguration(executable: "/bin/sh", arguments: ["-c", "read code; exit \"$code\""],
+                                         environment: nil, execName: "sh", currentDirectory: "/tmp", resource: nil)
+        }
     }
 
     private func makePreferences() -> (TerminalPreferences, String) {

@@ -127,6 +127,16 @@ final class ScreenTranslationController: NSObject, ObservableObject, NSWindowDel
         show(.init(text: text))
     }
 
+    func translate(text: String) {
+        guard !isCapturing else { return }
+        show(.init(text: text))
+    }
+
+    func translate(image: CGImage) {
+        guard !isCapturing else { return }
+        show(.init(image: image))
+    }
+
     func translateClipboard() {
         let pasteboard = NSPasteboard.general
         if let image = NSImage(pasteboard: pasteboard), let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {

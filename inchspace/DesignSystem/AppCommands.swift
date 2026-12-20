@@ -126,7 +126,7 @@ struct ToolNavigationCommands: Commands {
     }
 
     private func showMain(_ name: Notification.Name, object: SidebarDestination? = nil) {
-        if let object { UserDefaults.standard.set(object.rawValue, forKey: "navigation.destination") }
+        if let object { AppVisibilityController.shared.prepareDestinationForNewWindow(object) }
         openWindow(id: "main")
         DispatchQueue.main.async { NotificationCenter.default.post(name: name, object: object) }
     }

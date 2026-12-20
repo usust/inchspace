@@ -3,9 +3,20 @@ import SwiftUI
 struct ServerManagerView: View {
     @ObservedObject var manager: ServerManager
     @ObservedObject var xenStore: XenStore
+    let openSFTP: (Server) -> Void
 
     var body: some View {
-        ServerDashboardView(manager: manager, xenStore: xenStore)
+        ServerDashboardView(manager: manager, xenStore: xenStore, openSFTP: openSFTP)
+    }
+}
+
+struct ServerFilesButton: View {
+    let server: Server
+    let openSFTP: (Server) -> Void
+
+    var body: some View {
+        Button("打开 SFTP 文件", systemImage: "folder") { openSFTP(server) }
+            .help("打开\(server.name)的 SFTP 文件")
     }
 }
 
@@ -17,6 +28,7 @@ struct ServerDetailPanel: View {
     let status: ServerStatus
     let lastConnectedAt: Date?
     let connect: () -> Void
+    let openSFTP: (Server) -> Void
     let refresh: () -> Void
     let edit: () -> Void
     let copyConfiguration: () -> Void
@@ -47,6 +59,7 @@ struct ServerDetailPanel: View {
             }
             Section {
                 Button("打开终端", systemImage: "terminal", action: connect)
+                ServerFilesButton(server: server, openSFTP: openSFTP)
                 Button("编辑服务器…", systemImage: "pencil", action: edit)
                 Button("复制 SSH 配置", systemImage: "doc.on.doc", action: copyConfiguration)
                 Menu("更多操作") { Button("删除服务器…", role: .destructive, action: delete) }
@@ -83,7 +96,7 @@ struct ServerStatusLabel: View {
 #if DEBUG
 struct ServerManagerView_Previews: PreviewProvider {
     static var previews: some View {
-        ServerManagerView(manager: ServerManager(), xenStore: XenStore()).frame(width: 1200, height: 800)
+        ServerManagerView(manager: ServerManager(), xenStore: XenStore(), openSFTP: { _ in }).frame(width: 1200, height: 800)
     }
 }
 #endif

@@ -30,7 +30,7 @@ final class AppLanguageLayoutTests: XCTestCase {
     func testNavigationSidebarFitsAtMinimumWindowWidth() {
         let model = makeModel(populated: true)
         let host = NSHostingView(rootView: NavigationSplitView {
-            AppSidebar(selection: .constant(.appLanguage))
+            AppSidebar(selection: .constant(.appLanguage), openPages: [.terminal, .appLanguage]) { _ in }
         } detail: {
             AppLanguageWorkbenchView(model: model)
         }

@@ -2,17 +2,28 @@ import Foundation
 
 @MainActor
 final class AIChatGeneration {
+    enum PetPhase: String { case thinking = "AI 正在思考", writing = "AI 正在回答", executing = "AI 正在执行工具", waiting = "AI 等待确认" }
+    private(set) var petPhase = PetPhase.thinking
+
+    func setPetPhase(_ phase: PetPhase, in chat: AIChatSession) {
+        guard matches(chat), phase != petPhase else { return }
+        petPhase = phase
+        PetTaskSources.shared.aiChanged(chat)
+    }
+
     let requestID = UUID()
     let conversationID: UUID
     let messageID: UUID
+    let usesTools: Bool
     var task: Task<Void, Never>?
     var displayTask: Task<Void, Never>?
     var pending = ""
     var checkpoint: Task<Void, Never>?
 
-    init(conversationID: UUID, messageID: UUID) {
+    init(conversationID: UUID, messageID: UUID, usesTools: Bool = false) {
         self.conversationID = conversationID
         self.messageID = messageID
+        self.usesTools = usesTools
     }
 
     func matches(_ chat: AIChatSession) -> Bool {
@@ -21,22 +32,31 @@ final class AIChatGeneration {
 }
 
 extension AIChatStore {
-    func send(_ chat: AIChatSession) {
+    func send(_ chat: AIChatSession, bitwardenUnlockID: UUID? = nil) {
         let text = chat.info.draft
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         startReply(in: chat, question: AIChatMessage(sequence: chat.info.messageCount + 1, role: .user, content: text),
-                   replacing: false)
+                   replacing: false, bitwardenUnlockID: bitwardenUnlockID)
     }
 
     func regenerate(_ chat: AIChatSession) {
-        guard chat.messages.last?.role == .assistant, let user = chat.messages.dropLast().last,
-              user.role == .user else { return }
+        guard let reply = chat.messages.last, reply.role == .assistant, !reply.isLocalBitwardenReply,
+              let user = chat.messages.dropLast().last, user.role == .user else { return }
         startReply(in: chat, question: user, replacing: true)
     }
 
-    private func startReply(in chat: AIChatSession, question: AIChatMessage, replacing: Bool) {
+    private func startReply(in chat: AIChatSession, question: AIChatMessage, replacing: Bool, bitwardenUnlockID: UUID? = nil) {
         guard selected === chat, chat.generation == nil, !chat.info.isGenerating, !chat.needsPage,
               writes.error == nil, let service else { return }
+        // Handle a current, explicit lookup before constructing a provider. The live
+        // card owns the search. Only the question and a status record are persisted.
+        if !replacing, let bitwardenUnlockID, let site = chat.directBitwardenSite {
+            let record = AIChatToolRecord(tool: .openBitwarden, state: .completed)
+            let reply = AIChatMessage(sequence: question.sequence + 1, role: .assistant, content: "", toolRecords: [record])
+            let lookup = BitwardenChatLookup(query: site, recordID: record.id, unlockID: bitwardenUnlockID)
+            recordTurn(in: chat, question: question, reply: reply, replacing: false, lookup: lookup)
+            return
+        }
         guard let model = model(for: chat), service.isAvailable(model) else {
             chat.inputError = AIChatError.unavailableModel.localizedDescription
             return
@@ -44,17 +64,14 @@ extension AIChatStore {
         let reply = AIChatMessage(sequence: question.sequence + 1, role: .assistant, content: "", model: model.name,
                                   provider: model.providerName, state: .generating,
                                   toolRecords: replacing ? chat.messages.last?.toolRecords : nil)
-        let request = AIChatGeneration(conversationID: chat.id, messageID: reply.id)
-        let run: AIChatToolRun?
+        let executor = chat.assistantEnabled ? toolExecutor : nil
+        let request = AIChatGeneration(conversationID: chat.id, messageID: reply.id, usesTools: executor != nil)
+        let run = executor.map {
+            AIChatToolRun(chat: chat, request: request, model: model, tools: chat.availableTools, executor: $0)
+        }
         let builder: AIChatContextBuilder
         let provider: any TerminalAIProvider
         do {
-            if chat.mode == .chat { run = nil }
-            else {
-                guard let toolExecutor, !chat.availableTools.isEmpty else { throw AIChatToolError.unavailable }
-                run = AIChatToolRun(chat: chat, request: request, model: model, mode: chat.mode,
-                                    tools: chat.availableTools, executor: toolExecutor)
-            }
             builder = try AIChatContextBuilder(question: question.content, window: model.contextWindow, tools: run?.tools ?? [])
             provider = try providerFactory?(model) ?? service.provider(for: model) { [weak chat, weak request] resolved in
                 // A service can resolve a model alias to a versioned ID. Keep the user's selection for the next turn.
@@ -67,23 +84,8 @@ extension AIChatStore {
         }
         chat.generation = request
         chat.info.model = model
-        chat.inputError = nil
-        if replacing {
-            chat.messages.removeLast()
-        } else {
-            if chat.info.messageCount == 0 && !chat.info.isRenamed {
-                chat.info.title = AIChatConversation.title(from: question.content)
-            }
-            chat.info.draft = ""
-            chat.messages.append(question)
-        }
-        chat.messages.append(reply)
-        chat.info.messageCount = reply.sequence
-        chat.info.isGenerating = true
-        chat.info.updatedAt = Date()
-        chat.info.preview = AIChatConversation.preview(from: question.content)
-        save(chat, changes: replacing ? [reply] : [question, reply])
-        historyRevision += 1
+        recordTurn(in: chat, question: question, reply: reply, replacing: replacing)
+        PetTaskSources.shared.aiChanged(chat)
 
         // This unstructured task belongs to the conversation, not the lifetime of the SwiftUI page.
         request.task = Task { [weak self, weak chat] in
@@ -106,10 +108,14 @@ extension AIChatStore {
                 }
                 guard request.matches(chat) else { return }
                 presentPending(in: chat, request: request)
-                guard let content = chat.messages.last?.content,
-                      !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw TerminalAIError.invalidResponse }
                 // A text-only retry can still display records from an earlier attempt.
                 let previousCalls = reply.toolRecords?.count ?? 0
+                let last = chat.messages.last
+                let localAnswer = last?.toolRecords?.dropFirst(previousCalls).contains {
+                    $0.tool == .openBitwarden && $0.state == .completed
+                } == true
+                guard localAnswer || last?.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                else { throw TerminalAIError.invalidResponse }
                 if (run != nil || previousCalls > 0), (chat.messages.last?.toolRecords?.count ?? 0) == previousCalls {
                     chat.messages[chat.messages.count - 1].answeredWithoutTools = true
                 }
@@ -125,8 +131,31 @@ extension AIChatStore {
         }
     }
 
+    private func recordTurn(in chat: AIChatSession, question: AIChatMessage, reply: AIChatMessage,
+                            replacing: Bool, lookup: BitwardenChatLookup? = nil) {
+        chat.inputError = nil
+        if replacing {
+            chat.messages.removeLast()
+        } else {
+            if chat.info.messageCount == 0 && !chat.info.isRenamed {
+                chat.info.title = AIChatConversation.title(from: question.content)
+            }
+            chat.info.draft = ""
+            chat.messages.append(question)
+        }
+        chat.messages.append(reply)
+        chat.bitwardenLookup = lookup
+        chat.info.messageCount = reply.sequence
+        chat.info.isGenerating = reply.state == .generating
+        chat.info.updatedAt = Date()
+        chat.info.preview = AIChatConversation.preview(from: question.content)
+        save(chat, changes: replacing ? [reply] : [question, reply])
+        historyRevision += 1
+    }
+
     func receive(_ fragment: String, in chat: AIChatSession, request: AIChatGeneration) {
         guard !fragment.isEmpty else { return }
+        if request.petPhase != .writing { request.setPetPhase(.writing, in: chat) }
         request.pending += fragment
         if chat.messages.last?.content.isEmpty == true {
             presentPending(in: chat, request: request)
@@ -179,6 +208,9 @@ extension AIChatStore {
         if !reply.content.isEmpty { chat.info.preview = AIChatConversation.preview(from: reply.content) }
         save(chat, changes: [reply])
         historyRevision += 1
+        if state == .complete, !reply.content.isEmpty {
+            notifyReplyReady(in: chat, sink: .shared)
+        }
         if selected !== chat { chat.messages = [] }
     }
 }

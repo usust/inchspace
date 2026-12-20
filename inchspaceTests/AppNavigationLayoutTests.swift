@@ -27,6 +27,103 @@ final class AppNavigationLayoutTests: XCTestCase {
         verify(.terminal, visits: 1)
     }
 
+    func testSidebarSwitchesAndClosesPagesWithoutActivatingBackgroundPage() throws {
+        let navigation = PageNavigationFixture()
+        navigation.selection = .radixCalculator
+        let window = makeWindow(for: navigation)
+        defer { window.close() }
+        window.orderBack(nil)
+        waitForLayout(in: window) { navigation.appearances.last == .radixCalculator }
+        for page in [SidebarDestination.remoteFiles, .terminal, .radixCalculator] {
+            navigation.selection = page
+            waitForLayout(in: window) { navigation.appearances.last == page }
+        }
+
+        let previousVisits = navigation.appearances
+        try clickPage(1, close: true, in: window)
+        XCTAssertEqual(navigation.selection, .radixCalculator)
+        XCTAssertEqual(navigation.appearances, previousVisits)
+        try clickPage(1, in: window)
+        waitForLayout(in: window) { navigation.selection == .terminal }
+        try clickPage(1, close: true, in: window)
+        waitForLayout(in: window) { navigation.selection == .radixCalculator }
+        try clickPage(0, close: true, in: window)
+        waitForLayout(in: window) { navigation.selection == .overview }
+        XCTAssertNil(openPageScrollView(in: window))
+    }
+
+    func testCancelClosingDirtyPageKeepsItOpenUntilConfirmed() throws {
+        let navigation = PageNavigationFixture()
+        navigation.selection = .terminal
+        navigation.dirtyPage = .environmentVariables
+        let window = makeWindow(for: navigation)
+        defer { window.close() }
+        window.orderBack(nil)
+        waitForLayout(in: window) { navigation.appearances.last == .terminal }
+        navigation.selection = .environmentVariables
+        waitForLayout(in: window) { navigation.appearances.last == .environmentVariables }
+
+        func choose(_ title: String) throws {
+            try clickPage(1, close: true, in: window)
+            waitForLayout(in: window) { window.attachedSheet != nil }
+            XCTAssertEqual(navigation.selection, .environmentVariables)
+            let sheet = try XCTUnwrap(window.attachedSheet?.contentView)
+            let button = try XCTUnwrap(descendants(of: sheet).compactMap { $0 as? NSButton }.first { $0.title == title })
+            button.performClick(nil)
+            waitForLayout(in: window) { window.attachedSheet == nil }
+        }
+
+        try choose("继续编辑")
+        XCTAssertEqual(navigation.appearances, [.terminal, .environmentVariables])
+        try choose("放弃更改并关闭页面")
+        waitForLayout(in: window) { navigation.selection == .terminal }
+    }
+
+    func testLongListRevealsNewAndReselectedPagesInShortWindow() throws {
+        let navigation = PageNavigationFixture()
+        let window = makeWindow(for: navigation, size: NSSize(width: 1100, height: 568))
+        defer { window.close() }
+        waitForLayout(in: window) { navigation.appearances.last == .overview }
+        for page in OverviewToolLibrary.matches("") {
+            navigation.selection = page
+            waitForLayout(in: window) { navigation.appearances.last == page }
+        }
+        let list = try XCTUnwrap(openPageScrollView(in: window))
+        let document = try XCTUnwrap(list.documentView)
+        XCTAssertGreaterThan(document.bounds.height, list.bounds.height)
+        waitForLayout(in: window) { list.documentVisibleRect.maxY >= document.bounds.maxY - 1 }
+        list.contentView.scroll(to: .zero)
+        list.reflectScrolledClipView(list.contentView)
+        XCTAssertEqual(list.documentVisibleRect.minY, 0, accuracy: 1)
+        let count = navigation.appearances.count
+        NotificationCenter.default.post(name: .inchspaceGoToTool, object: navigation.selection)
+        waitForLayout(in: window) { list.documentVisibleRect.maxY >= document.bounds.maxY - 1 }
+        XCTAssertEqual(navigation.appearances.count, count)
+    }
+
+    func testClosingPageUnderSearchKeepsQueryAndReturnsToItsNeighbor() throws {
+        let navigation = PageNavigationFixture()
+        navigation.selection = .terminal
+        let window = makeWindow(for: navigation)
+        defer { window.close() }
+        window.orderBack(nil)
+        waitForLayout(in: window) { navigation.appearances.last == .terminal }
+        navigation.selection = .radixCalculator
+        waitForLayout(in: window) { navigation.appearances.last == .radixCalculator }
+        let field = try XCTUnwrap(toolbarSearchFields(in: window).first)
+        field.stringValue = "SFTP"
+        XCTAssertTrue(field.sendAction(field.action, to: field.target))
+        waitForLayout(in: window) { navigation.libraryVisible }
+        try clickPage(1, close: true, in: window)
+        waitForLayout(in: window) { navigation.selection == .terminal }
+        XCTAssertTrue(navigation.libraryVisible)
+        XCTAssertEqual(field.stringValue, "SFTP")
+        XCTAssertEqual(field.delegate?.control?(field, textView: NSTextView(),
+            doCommandBy: #selector(NSResponder.cancelOperation(_:))), true)
+        waitForLayout(in: window) { !navigation.libraryVisible && navigation.pageEnabled }
+        XCTAssertEqual(navigation.selection, .terminal)
+    }
+
     func testEveryDestinationUsesTheSameSidebarAndOneToolbarSearch() throws {
         let navigation = PageNavigationFixture()
         let window = makeWindow(for: navigation)
@@ -208,6 +305,27 @@ final class AppNavigationLayoutTests: XCTestCase {
         return descendants(of: sidebar).compactMap { $0 as? NSScrollView }.first
     }
 
+    private func openPageScrollView(in window: NSWindow) -> NSScrollView? {
+        guard let host = window.contentView,
+              let split = descendants(of: host).compactMap({ $0 as? NSSplitView }).first,
+              let sidebar = split.arrangedSubviews.first else { return nil }
+        return descendants(of: sidebar).compactMap { $0 as? NSScrollView }.first { !($0.documentView is NSTableView) }
+    }
+
+    private func clickPage(_ row: Int, close: Bool = false, in window: NSWindow) throws {
+        let list = try XCTUnwrap(openPageScrollView(in: window))
+        let frame = list.convert(list.bounds, to: nil)
+        // Use the two separate hit areas in a regular-height sidebar.
+        let point = NSPoint(x: close ? frame.maxX - 34 : frame.midX, y: frame.maxY - 19 - 38 * CGFloat(row))
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+            window.sendEvent(event)
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+    }
+
     private func descendants(of view: NSView) -> [NSView] {
         view.subviews.flatMap { [$0] + descendants(of: $0) }
     }
@@ -215,6 +333,7 @@ final class AppNavigationLayoutTests: XCTestCase {
 
 private final class PageNavigationFixture: ObservableObject {
     @Published var selection: SidebarDestination = .overview
+    var dirtyPage: SidebarDestination?
     var visits: [SidebarDestination: Int] = [:]
     var appearances: [SidebarDestination] = []
     var libraryVisible = false
@@ -240,6 +359,7 @@ private struct RouteFixturePage: WorkspacePage {
 
     var pageContent: some View {
         Text(destination.title)
+            .preference(key: UnsavedInlineEdits.self, value: destination == navigation.dirtyPage)
             .appWindowToolbar(destination, subtitle: destination.summary) { EmptyView() }
             .toolbar {
                 ToolbarItem(id: "test-action-" + destination.rawValue, placement: .primaryAction) {

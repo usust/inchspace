@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct AIChatView: WorkspacePage {
     let store: AIChatStore
     @ObservedObject var settings: TerminalAISettings
+    var bitwarden: BitwardenStore = .shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isEnabled) private var enabled
     @AppStorage("aiChat.historyVisible") private var historyVisible = true
@@ -62,7 +63,11 @@ struct AIChatView: WorkspacePage {
             else if let chat = store.selected { store.stop(chat) }
         }
         .task { await store.start(settings: settings) }
-        .onDisappear { if let chat = store.selected { store.flushDraft(in: chat) } }
+        .onDisappear {
+            guard let chat = store.selected else { return }
+            chat.bitwardenLookup = nil
+            store.flushDraft(in: chat)
+        }
         .alert("重命名对话", isPresented: presented($renaming), presenting: renaming) { chat in
             TextField("对话标题", text: $newTitle)
             Button("取消", role: .cancel) {}
@@ -97,6 +102,7 @@ struct AIChatView: WorkspacePage {
                 }
                 AIChatConversationView(store: store, chat: chat, settings: settings, focusRequest: focusRequest)
                     .id(chat.id)
+                    .environment(bitwarden)
             }
             .disabled(overlay || !enabled).accessibilityHidden(overlay)
         }
@@ -135,6 +141,13 @@ struct AIChatView: WorkspacePage {
             Spacer(minLength: 0)
             AIChatModelPicker(store: store, chat: chat, settings: settings)
                 .id(chat.id).layoutPriority(1)
+            Button("查询 Bitwarden 密码", systemImage: "key.horizontal") {
+                chat.bitwardenLookup = chat.bitwardenLookup == nil ? BitwardenChatLookup() : nil
+            }
+            .foregroundStyle(chat.bitwardenLookup == nil ? Color.primary : Color.accentColor)
+            .help(chat.bitwardenLookup == nil ? "在对话中查询 Bitwarden 密码，仅在本机处理" : "收起本机密码查询")
+            .disabled(chat.info.isGenerating)
+            .accessibilityIdentifier("aiChat.openBitwarden")
             Menu("更多对话操作", systemImage: "ellipsis.circle") {
                 actions(chat)
                 Divider()

@@ -121,11 +121,25 @@ final class AppWindowPreferencesTests: XCTestCase {
         let preferences = AppWindowPreferences(defaults: defaults)
         XCTAssertTrue(preferences.shortcutOpensLaunchpad)
         XCTAssertEqual(defaults.string(forKey: "navigation.destination"), SidebarDestination.terminal.rawValue)
-        preferences.prepareLaunchpadForNewWindow()
+        AppVisibilityController(preferences: preferences).prepareDestinationForNewWindow(.workspace)
 
         XCTAssertEqual(defaults.string(forKey: "navigation.destination"), SidebarDestination.workspace.rawValue)
         XCTAssertEqual(defaults.string(forKey: "launchpad.category"), LaunchItemCategory.website.rawValue)
         XCTAssertEqual(preferences.shortcut, shortcut)
+    }
+
+    func testToolMenuOnlyPreselectsDestinationWhenCreatingMainWindow() {
+        let (defaults, suiteName) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let controller = AppVisibilityController(preferences: AppWindowPreferences(defaults: defaults))
+        controller.prepareDestinationForNewWindow(.environmentVariables)
+        XCTAssertEqual(defaults.string(forKey: "navigation.destination"), SidebarDestination.environmentVariables.rawValue)
+
+        let window = MiniaturizationWindow()
+        controller.registerMainWindow(window)
+        defer { window.close() }
+        controller.prepareDestinationForNewWindow(.radixCalculator)
+        XCTAssertEqual(defaults.string(forKey: "navigation.destination"), SidebarDestination.environmentVariables.rawValue)
     }
 
     func testApplyingPortablePreferencesKeepsDeviceSpecificSettings() {

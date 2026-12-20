@@ -87,7 +87,7 @@ nonisolated enum ArchiveCleaner {
         return Result(output: output, removedPaths: removedPaths)
     }
 
-    private static func entries(in archive: URL, limits: Limits?) throws -> [Substring] {
+    static func entries(in archive: URL, limits: Limits?) throws -> [Substring] {
         // libarchive normally hides paired __MACOSX/._ files as resource forks.
         let (status, listing) = try run([
             "LC_ALL=en_US.UTF-8", "/usr/bin/tar", "--options", "zip:!mac-ext", "-tf", archive.path

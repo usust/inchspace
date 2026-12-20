@@ -45,6 +45,13 @@ struct RunnerLocalServicesView: View {
         }
         .padding(.horizontal, AppTokens.compactMargin).padding(.bottom, AppTokens.cardPadding)
         .frame(maxWidth: AppTokens.browserWidth).frame(maxWidth: .infinity)
+        .onChange(of: store.requestedLocalServiceID, initial: true) { _, id in
+            guard let id else { return }
+            store.requestedLocalServiceID = nil
+            guard let service = store.localServices.first(where: { $0.id == id }) else { return }
+            search = service.identifier
+            selectedID = id
+        }
         .confirmationDialog(pendingRemoval.map { "移除“\($0.serviceName)”？" } ?? "移除服务？", isPresented: Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }), titleVisibility: .visible) {
             Button("移除登记", role: .destructive) { if let pendingRemoval { store.removeManagedService(pendingRemoval) } }
         } message: { Text("只从运行中心移除登记，系统中的服务保持原状。") }

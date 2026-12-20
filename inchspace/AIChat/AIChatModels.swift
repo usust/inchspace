@@ -82,6 +82,13 @@ nonisolated struct AIChatMessage: Codable, Equatable, Identifiable, Sendable {
     var toolRecords: [AIChatToolRecord]?
     var answeredWithoutTools: Bool?
 
+    /// A local question can be searched again from its card, never retried with a model.
+    var isLocalBitwardenReply: Bool {
+        role == .assistant && model == nil && provider == nil && toolRecords?.contains {
+            $0.tool == .openBitwarden && $0.state == .completed
+        } == true
+    }
+
     mutating func interruptTools() {
         guard var records = toolRecords else { return }
         for index in records.indices { records[index].interrupt() }

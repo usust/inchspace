@@ -13,11 +13,13 @@ struct LaunchpadGroupOverlay: View {
     @ObservedObject var dragCoordinator: LaunchpadDragCoordinator
     let pageCapacity: Int
     let onOpenItem: (LaunchItem) -> Void
+    var onRepair: ((LaunchItem) -> Void)? = nil
     let onRenameItem: (LaunchItem) -> Void
     let onDismiss: () -> Void
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var pendingRemoval: LaunchItem?
+    @FocusState private var focusedID: UUID?
     @State private var name: String
     @State private var itemFrames = LaunchpadFrameStore()
     @State private var dragSlots: LaunchpadDragSlotSnapshot?
@@ -30,6 +32,7 @@ struct LaunchpadGroupOverlay: View {
         dragCoordinator: LaunchpadDragCoordinator,
         pageCapacity: Int,
         onOpenItem: @escaping (LaunchItem) -> Void,
+        onRepair: ((LaunchItem) -> Void)? = nil,
         onRenameItem: @escaping (LaunchItem) -> Void,
         onDismiss: @escaping () -> Void
     ) {
@@ -38,6 +41,7 @@ struct LaunchpadGroupOverlay: View {
         self.dragCoordinator = dragCoordinator
         self.pageCapacity = pageCapacity
         self.onOpenItem = onOpenItem
+        self.onRepair = onRepair
         self.onRenameItem = onRenameItem
         self.onDismiss = onDismiss
         _name = State(initialValue: group.name)
@@ -59,9 +63,13 @@ struct LaunchpadGroupOverlay: View {
                                 .textFieldStyle(.plain)
                                 .onSubmit(saveName)
                                 .help("编辑分组名称")
-                            Text("\(group.itemIDs.count) 个应用")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            if LaunchpadRepository.normalizedName(name) == nil {
+                                Text("名称不能为空，关闭时将保留原名称。")
+                                    .font(.caption).foregroundStyle(AppSeverity.error.color)
+                            } else {
+                                Text("\(group.itemIDs.count) 个应用")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
                         }
                         Button("关闭分组", systemImage: "xmark", action: close)
                             .labelStyle(.iconOnly)
@@ -158,6 +166,8 @@ struct LaunchpadGroupOverlay: View {
 
         return VStack(spacing: 8) {
             LaunchpadIconImage(item: item, size: 58)
+                .saturation(item.isAvailable ? 1 : 0)
+                .overlay(alignment: .bottomTrailing) { if !item.isAvailable { LaunchpadUnavailableBadge() } }
                 .overlay(alignment: .topTrailing) {
                     if dragCoordinator.state.isEditing && !isDragged {
                         LaunchpadRemoveButton(
@@ -186,6 +196,9 @@ struct LaunchpadGroupOverlay: View {
         .contentShape(Rectangle())
         .contextMenu {
             Button("打开", systemImage: "arrow.up.forward.app") { onOpenItem(item) }
+            if !item.isAvailable, let onRepair {
+                Button(item.category == .website ? "编辑网站…" : "重新定位…", systemImage: item.category.librarySymbol) { onRepair(item) }
+            }
             Button("重命名…", systemImage: "pencil") { onRenameItem(item) }
             Button("移出分组", systemImage: "arrowshape.turn.up.right") {
                 moveOut(item.id)
@@ -211,17 +224,23 @@ struct LaunchpadGroupOverlay: View {
         )
         .allowsWindowActivationEvents(!dragCoordinator.state.isEditing)
         .focusable()
+        .focused($focusedID, equals: item.id)
         .accessibilityElement(children: dragCoordinator.state.isEditing ? .contain : .combine)
-        .accessibilityLabel(item.name)
+        .help(item.isAvailable ? item.name : "\(item.name) · 目标不可用，右键编辑入口")
+        .accessibilityLabel(item.isAvailable ? item.name : "\(item.name) · 目标不可用")
+        .accessibilityActions {
+            if !item.isAvailable, let onRepair { Button("编辑入口…") { onRepair(item) } }
+        }
         .onDeleteCommand { pendingRemoval = item }
         .accessibilityAction(named: Text("向前移动")) { move(item, by: -1) }
         .accessibilityAction(named: Text("向后移动")) { move(item, by: 1) }
         .accessibilityAction { onOpenItem(item) }
-        .onKeyPress(.return) {
-            guard !dragCoordinator.state.isEditing else { return .ignored }
+        .onKeyPress(keys: [.return]) { key in
+            guard !dragCoordinator.state.isEditing, !key.modifiers.contains(.option) else { return .ignored }
             onOpenItem(item)
             return .handled
         }
+        .modifier(LaunchpadRepairOverlay(item: item, editing: dragCoordinator.state.isEditing, focused: focusedID == item.id, repair: onRepair))
     }
 
     private func handlePointerChanged(item: LaunchItem, value: DragGesture.Value, bounds: CGRect) {
@@ -350,7 +369,8 @@ struct LaunchpadGroupOverlay: View {
     }
 
     private func saveName() {
-        repository.renameGroup(id: group.id, to: name)
+        guard let trimmed = LaunchpadRepository.normalizedName(name), trimmed != group.name else { return }
+        repository.renameGroup(id: group.id, to: trimmed)
     }
 
     private func finishEditing() {

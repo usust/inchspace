@@ -17,6 +17,7 @@ final class SFTPJumpHostTests {
     private var commands: [[String]] = []
     private var passwords: [UUID] = []
     private var helpers: [String] = []
+    private var helperFixtures: [String: Data] = [:]
 
     deinit { try? FileManager.default.removeItem(at: root) }
 
@@ -28,6 +29,12 @@ final class SFTPJumpHostTests {
         SFTPTransport(knownHostsURL: root.appending(path: "known_hosts"), password: { id in
             self.passwords.append(id)
             return "fake-\(id)"
+        }, writeHelper: { [self] bytes, url, options in
+            #expect(options == [.atomic, .completeFileProtection])
+            // Keep the synthetic body in memory. A real, empty marker exercises
+            // the per-connection path, mode and removal on cancellation.
+            helperFixtures[url.path] = bytes
+            try Data().write(to: url, options: .withoutOverwriting)
         }, run: { [self] executable, args, input, environment, _ in
             commands.append([executable] + args)
             if executable == "/usr/bin/ssh-keyscan" {
@@ -68,7 +75,9 @@ final class SFTPJumpHostTests {
             #expect(pin.hasSuffix("ssh-ed25519 \(isGateway ? gatewayKey : targetKey)\n"))
             if let path = environment?["SSH_ASKPASS"], args.contains("-M") {
                 helpers.append(path)
-                let helper = try String(contentsOfFile: path, encoding: .utf8)
+                let attributes = try FileManager.default.attributesOfItem(atPath: path)
+                #expect(attributes[.posixPermissions] as? Int == 0o700)
+                let helper = String(decoding: try #require(helperFixtures[path]), as: UTF8.self)
                 #expect(helper.contains("fake-\(isGateway ? gateway.id : target.id)"))
                 #expect(args.contains("PubkeyAuthentication=no"))
                 #expect(!args.contains("-i"))
@@ -82,6 +91,64 @@ final class SFTPJumpHostTests {
             if isGateway && failGateway { return ProcessResult(status: 255, output: "Permission denied (password)") }
             return ProcessResult(status: 0, output: executable == "/usr/bin/sftp" ? "Remote working directory: /home/dev\n" : "")
         })
+    }
+
+    @Test func protectedWriteDenialStopsLoginAndCleansUpWithoutRetrying() async throws {
+        try await trustBoth(service(.sshKey))
+        var offline = transport
+        var writes: [URL] = []
+        offline.writeHelper = { _, url, options in
+            #expect(options == [.atomic, .completeFileProtection])
+            writes.append(url)
+            try Data().write(to: url, options: .withoutOverwriting)
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        let jump = SFTPJumpHost(server: gateway, credential: credential(gateway, .password))
+        let service = RemoteFileService(jumpHost: jump, transport: offline)
+        do {
+            _ = try await service.connect(server: target, credential: credential(target, .password))
+            Issue.record("Login must stop when protected storage is unavailable")
+        } catch let error as RemoteFileError {
+            #expect(error.localizedDescription.contains("解锁"))
+        }
+        #expect(writes.count == 1)
+        #expect(writes.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
+        #expect(!commands.contains { $0.contains("-M") || $0.first == "/usr/bin/sftp" })
+        #expect(service.server == nil)
+    }
+
+    @Test func systemProtectedWriterEitherCompletesOrStopsBeforeLogin() async throws {
+        try await trustBoth(service(.sshKey))
+        var offline = transport
+        var denied = false
+        var files: [URL] = []
+        offline.writeHelper = { [self] data, file, options in
+            #expect(options == [.atomic, .completeFileProtection])
+            files.append(file)
+            do {
+                try SFTPTransport.system.writeHelper(data, file, options)
+            } catch CocoaError.fileWriteNoPermission {
+                denied = true
+                throw CocoaError(.fileWriteNoPermission)
+            }
+            let content = try Data(contentsOf: file)
+            #expect(content == data)
+            helperFixtures[file.path] = content
+        }
+        let jump = SFTPJumpHost(server: gateway, credential: credential(gateway, .password))
+        let service = RemoteFileService(jumpHost: jump, transport: offline)
+        defer { service.disconnect() }
+        do {
+            _ = try await service.connect(server: target, credential: credential(target, .password))
+            #expect(!denied && files.count == 2)
+            #expect(service.server?.id == target.id)
+        } catch let error as RemoteFileError where denied {
+            #expect(error.localizedDescription.contains("解锁"))
+            #expect(service.server == nil)
+            #expect(!commands.contains { $0.first == "/usr/bin/sftp" })
+        }
+        #expect(!files.isEmpty)
+        #expect(files.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
     }
 
     private func service(_ authentication: ServerAuthentication) -> RemoteFileService {
@@ -203,6 +270,49 @@ final class SFTPJumpHostTests {
             await Task.yield()
         }
         #expect(paths.allSatisfy { path in commands.contains { $0.contains(path) && $0.contains("exit") } })
+    }
+
+    @Test(arguments: ["admin@jump.test", "dev@private.test"])
+    func disconnectRemovesAskpassBeforeAuthenticationReturns(endpoint: String) async throws {
+        let service = service(.password)
+        try await trustBoth(service)
+        expiredMaster = endpoint
+        var cleanup: Task<Void, Never>?
+        onRestart = { [self] in
+            guard let path = helpers.last else { Issue.record("Missing authentication helper"); return }
+            #expect(FileManager.default.fileExists(atPath: path))
+            cleanup = service.disconnectAndWait()
+            #expect(!FileManager.default.fileExists(atPath: path))
+        }
+        await #expect(throws: CancellationError.self) {
+            try await service.connect(server: target, credential: credential(target, .password))
+        }
+        #expect(cleanup != nil)
+        await cleanup?.value
+        #expect(!commands.contains { $0.first == "/usr/bin/sftp" })
+    }
+
+    @Test func quitWaitsForIdleTargetThenGatewayAndRemovesTheirDirectories() async throws {
+        let service = service(.password)
+        try await trustBoth(service)
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(root.path, forKey: "remoteFiles.lastLocalPath")
+        let workspace = RemoteFileWorkspace(defaults: defaults) { _, _ in service }
+        let tab = workspace.active
+        tab.requestConnection(to: target, credential: credential(target, .password),
+                              jumpHost: SFTPJumpHost(server: gateway, credential: credential(gateway, .password)))
+        let deadline = ContinuousClock.now + .seconds(3)
+        while tab.connectionState == .connecting && ContinuousClock.now < deadline { await Task.yield() }
+        try #require(tab.connectionState == .connected)
+        let directories = helpers.map { URL(fileURLWithPath: $0).deletingLastPathComponent() }
+        try #require(directories.count == 2)
+        commands.removeAll()
+        await workspace.prepareForTermination()
+        #expect(!workspace.hasPendingShutdownWork)
+        #expect(commands.filter { $0.contains("exit") }.compactMap(\.last) == ["dev@private.test", "admin@jump.test"])
+        #expect(directories.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
     }
 
     @Test func failedGatewayOrForwardingNeverFallsBackToDirectSFTP() async throws {

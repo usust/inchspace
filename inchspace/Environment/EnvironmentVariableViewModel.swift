@@ -4,6 +4,17 @@ import Foundation
 
 @MainActor
 final class EnvironmentVariableViewModel: ObservableObject {
+    struct Draft: Equatable {
+        var value: String
+        var exportToPath: Bool
+    }
+    // Keep drafts in this page's memory only. A name can have a definition in more than one file.
+    @Published private(set) var drafts: [EnvironmentBatchDefinition: Draft] = [:]
+    private var draftSources: [EnvironmentBatchDefinition: EnvironmentWritePreview] = [:]
+    @Published private(set) var privateNames: Set<String>
+    private var privateAliases: Set<String> = []
+    private let defaults: UserDefaults
+    private static let privateNamesKey = "environment.privateNames"
     @Published private(set) var variables: [EnvironmentVariable] = []
     @Published private(set) var scanIssues: [EnvironmentScanIssue] = []
     @Published var searchText = ""
@@ -21,11 +32,65 @@ final class EnvironmentVariableViewModel: ObservableObject {
     @Published private(set) var isLoading = false
 
     let service: EnvironmentVariableService
-    private let terminalManager: TerminalManager
+    @Published private(set) var lastWrittenFile: URL?
 
-    init(service: EnvironmentVariableService, terminalManager: TerminalManager) {
+    init(service: EnvironmentVariableService, terminalManager: TerminalManager, defaults: UserDefaults = .standard) {
         self.service = service
-        self.terminalManager = terminalManager
+        self.defaults = defaults
+        privateNames = Set(defaults.stringArray(forKey: Self.privateNamesKey) ?? [])
+    }
+
+    static func looksSensitive(_ name: String) -> Bool {
+        let key = name.uppercased().replacingOccurrences(of: "_", with: "")
+        return ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "PASSPHRASE", "APIKEY", "PRIVATEKEY", "ACCESSKEY", "CREDENTIAL"]
+            .contains(where: key.contains)
+    }
+
+    func automaticallyPrivate(_ name: String) -> Bool { Self.looksSensitive(name) || privateAliases.contains(name) }
+    func isPrivate(_ name: String) -> Bool { automaticallyPrivate(name) || privateNames.contains(name) }
+
+    // Shell expansion can put a sensitive value in another variable with an ordinary name.
+    private func refreshPrivateAliases() {
+        let dependencies = service.dependentNames
+        var visited = privateNames.union(dependencies.keys.filter(Self.looksSensitive))
+        var pending = Array(visited)
+        while let name = pending.popLast() {
+            for next in dependencies[name] ?? [] where visited.insert(next).inserted { pending.append(next) }
+        }
+        privateAliases = visited.subtracting(privateNames)
+    }
+
+    func togglePrivate(_ name: String) {
+        guard !automaticallyPrivate(name) else { return }
+        if !privateNames.insert(name).inserted { privateNames.remove(name) }
+        persistPrivateNames()
+    }
+
+    private func persistPrivateNames() {
+        refreshPrivateAliases()
+        defaults.set(privateNames.sorted(), forKey: Self.privateNamesKey)
+    }
+
+    func presentationValue(name: String, value: String, revealed: Bool = false) -> String {
+        isPrivate(name) && !revealed ? "••••••••" : value
+    }
+
+    func updateDraft(_ draft: Draft?, name: String, source: EnvironmentVariableSource) {
+        let id = EnvironmentBatchDefinition(name: name, file: source.fileURL)
+        let original = Draft(value: source.value, exportToPath: source.isExportedToPath)
+        if let draft, draft != original {
+            if draftSources[id] == nil { draftSources[id] = writePreview(name: name, destination: source.fileURL) }
+            drafts[id] = draft
+        } else {
+            draftSources[id] = nil
+            drafts[id] = nil
+        }
+    }
+
+    func draftNeedsReview(name: String, preview: EnvironmentWritePreview) -> Bool {
+        let id = EnvironmentBatchDefinition(name: name, file: preview.target)
+        guard let original = draftSources[id] else { return false }
+        return original != preview
     }
 
     var filteredVariables: [EnvironmentVariable] {
@@ -35,7 +100,7 @@ final class EnvironmentVariableViewModel: ObservableObject {
             guard !searchText.isEmpty else { return true }
             let displayedSources = sources(for: variable)
             return variable.name.localizedCaseInsensitiveContains(searchText)
-                || displayedSources.contains { $0.value.localizedCaseInsensitiveContains(searchText) }
+                || (!isPrivate(variable.name) && displayedSources.contains { $0.value.localizedCaseInsensitiveContains(searchText) })
                 || displayedSources.contains { $0.displayName.localizedCaseInsensitiveContains(searchText) }
         }
     }
@@ -63,7 +128,9 @@ final class EnvironmentVariableViewModel: ObservableObject {
             return displayedSources.last(where: \.isEnabled)?.value
                 ?? displayedSources.last?.value
                 ?? variable.effectiveValue
-        case .process, .file: return sources(for: variable).last?.value ?? variable.effectiveValue
+        case .process, .file:
+            let displayed = sources(for: variable)
+            return displayed.last(where: \.isEnabled)?.value ?? displayed.last?.value ?? variable.effectiveValue
         }
     }
 
@@ -88,6 +155,7 @@ final class EnvironmentVariableViewModel: ObservableObject {
         defer { hasLoaded = true }
         isLoading = true
         variables = service.reloadEnvironment()
+        refreshPrivateAliases()
         scanIssues = service.scanIssues
         isLoading = false
     }
@@ -121,28 +189,64 @@ final class EnvironmentVariableViewModel: ObservableObject {
         }
     }
 
-    func save(name: String, value: String, destination: URL?, exportToPath: Bool) {
+    func save(name: String, value: String, destination: URL?, exportToPath: Bool, reviewed: EnvironmentWritePreview? = nil) {
         do {
+            let preview = writePreview(name: name, destination: destination)
+            if let reviewed {
+                guard reviewed == preview else { throw EnvironmentServiceError.changedSource }
+            } else if draftNeedsReview(name: name, preview: preview) { throw EnvironmentServiceError.changedSource }
             let variable = try service.updateEnvironmentVariable(
                 name: name,
                 value: value,
                 destination: editingSource?.fileURL ?? destination,
-                exportToPath: exportToPath
+                exportToPath: exportToPath,
+                expected: preview
             )
-            let savedURL = editingSource?.fileURL
-                ?? destination
-                ?? variable.sources.last(where: { !$0.isProcessEnvironment && $0.isEnabled })?.fileURL
-            let sourced = savedURL.map(terminalManager.sourceEnvironmentFile) ?? false
+            discardDrafts(named: name, in: [preview.target])
+            presentedError = nil
             showsEditor = false
-            load()
-            showToast(sourced ? "\(name) 已保存并在当前终端重新加载" : "\(name) 已保存")
+            didSave(name: variable.name, to: preview.target)
         } catch {
             presentedError = EnvironmentPresentedError(error)
         }
     }
 
+    func didSave(name: String, to file: URL) {
+        lastWrittenFile = file
+        load()
+        let effective = variables.first { $0.name == name }?.sources.last { $0.isEnabled && $0.fileURL != nil }?.fileURL
+        if let effective, effective != file {
+            showToast("已写入 ~/\(file.lastPathComponent)，寸空间中由 ~/\(effective.lastPathComponent) 覆盖。")
+        } else { showToast("\(name) 已写入 ~/\(file.lastPathComponent)，已打开的终端需手动重载。") }
+    }
+
+    func writePreview(name: String, destination: URL?) -> EnvironmentWritePreview {
+        let existing = editingVariable?.name == name && showsEditor ? editingVariable : variables.first { $0.name == name }
+        return service.writePreview(existing: existing, destination: showsEditor ? editingSource?.fileURL ?? destination : destination)
+    }
+
+    func reloadFiles(for rows: [EnvironmentVariable]) -> [URL] {
+        let targets: Set<URL>
+        if !rows.isEmpty { targets = Set(rows.flatMap { sources(for: $0).filter(\.isEnabled).compactMap(\.fileURL) }) }
+        else if case let .file(file) = sourceFilter { targets = [file] }
+        else if let lastWrittenFile { targets = [lastWrittenFile] }
+        else { targets = Set(variables.flatMap { sources(for: $0).filter(\.isEnabled).compactMap(\.fileURL) }) }
+        return service.shellConfigURLs.filter { targets.contains($0) }
+    }
+
+    func copyReload(for file: URL) {
+        guard let command = service.reloadCommand(for: file) else { presentedError = EnvironmentPresentedError(EnvironmentServiceError.changedSource); return }
+        copy(command)
+    }
+
     func editableSources(for variable: EnvironmentVariable) -> [EnvironmentVariableSource] {
         sources(for: variable).filter { $0.fileURL != nil }
+    }
+
+    /// Destructive changes are per file, even when the variable appears more than once in one file.
+    func deletionFiles(for variable: EnvironmentVariable) -> [URL] {
+        let files = Set(editableSources(for: variable).compactMap(\.fileURL))
+        return service.shellConfigURLs.filter(files.contains)
     }
 
     func setEnabled(_ enabled: Bool, variable: EnvironmentVariable, source: EnvironmentVariableSource) {
@@ -157,9 +261,12 @@ final class EnvironmentVariableViewModel: ObservableObject {
         }
     }
 
-    func delete(_ variable: EnvironmentVariable, sources: [URL]? = nil) {
+    func delete(_ variable: EnvironmentVariable, sources: [URL]) {
         do {
+            guard !sources.isEmpty, Set(sources).isSubset(of: deletionFiles(for: variable)) else { throw EnvironmentServiceError.changedSource }
             try service.deleteEnvironmentVariable(name: variable.name, from: sources)
+            discardDrafts(named: variable.name, in: sources)
+            presentedError = nil
             pendingDeletion = nil
             selectedVariable = nil
             load()
@@ -167,6 +274,15 @@ final class EnvironmentVariableViewModel: ObservableObject {
         } catch {
             presentedError = EnvironmentPresentedError(error)
         }
+    }
+
+    func discardDrafts(named name: String, in files: [URL]?) {
+        drafts = drafts.filter { key, _ in
+            guard key.name == name else { return true }
+            guard let file = key.file, let files else { return false }
+            return !files.contains(file)
+        }
+        draftSources = draftSources.filter { drafts[$0.key] != nil }
     }
 
     func definitions(for ids: Set<String>, change: EnvironmentBatchChange) -> [EnvironmentBatchDefinition] {
@@ -201,6 +317,13 @@ final class EnvironmentVariableViewModel: ObservableObject {
         let requested = Set(group.map(\.name)), worker = service.worker()
         let copies = names.filter { requested.contains($0.key) }
         let skipped = try await Task.detached { try worker().duplicateDeclarations(copies, in: file) }.value
+        let protectedCopies = copies.compactMap { source, copy in
+            skipped[source] == nil && isPrivate(source) && !isPrivate(copy) ? copy : nil
+        }
+        if !protectedCopies.isEmpty {
+            privateNames.formUnion(protectedCopies)
+            persistPrivateNames()
+        }
         return Dictionary(uniqueKeysWithValues: group.compactMap { item in skipped[item.name].map { (item, .skipped($0)) } })
     }
 

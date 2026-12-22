@@ -21,6 +21,26 @@ final class PetAlertTests: XCTestCase {
     }
 
     func testSettingsSearchFindsEveryDisplayedTitleAndNestedOption() {
+        XCTAssertTrue(PetSettingsSection.matches("桌宠 定时 免打扰").contains(.general))
+        XCTAssertTrue(PetSettingsSection.matches("宠物 扬声器").contains(.audio))
+        XCTAssertTrue(PetSettingsSection.matches("Nyako").contains(.appearance))
+        XCTAssertEqual(PetCharacter.matching("机器人"), PetCharacter.characters(in: .robot))
+        XCTAssertEqual(PetCharacter.matching("桌面宠物 二次元 nyako"), [.nyako])
+        XCTAssertTrue(PetAlertSettings.search("桌宠 剪贴板 排除应用").kinds.contains(.clipboard))
+        XCTAssertTrue(PetAlertSettings.search("GitHub 仓库").kinds.contains(.githubActions))
+        XCTAssertTrue(PetAlertSettings.search("邮件 自动化").mail)
+        XCTAssertEqual(PetSettingsQuery("桌宠 剪贴板 排除应用").matchingLabel(in: PetAlertKind.clipboard.settingsLabels), "排除应用…")
+        XCTAssertTrue(PetSettingsSection.matches("免打扰").contains(.general))
+        for label in ["按账户合并同时到达的邮件", "静音时长", "到明天早上 8 点", "清空错过的提醒"] {
+            XCTAssertTrue(PetSettingsSection.matches(label).contains(.general), label)
+        }
+        for (label, kind) in ["跟随前台窗口边缘": PetAlertKind.dock, "排除应用": .clipboard, "选择城市": .weatherSun, "选择项目": .git,
+                              "owner/repo": .githubActions, "导入图片或图集": .customPet, "专注时只显示重要提醒": .focus] {
+            XCTAssertTrue(PetAlertSettings.search(label).kinds.contains(kind), label)
+        }
+        XCTAssertTrue(PetSettingsSection.matches("双击").contains(.shortcuts))
+        XCTAssertTrue(PetSettingsSection.matches("选择宠物").contains(.appearance))
+        XCTAssertTrue(Set(PetAlertGroup.system.kinds).isSubset(of: PetAlertSettings.search("系统状态").kinds))
         XCTAssertEqual(PetAlertSettings.search("").kinds, PetAlertGroup.frequent)
         for name in ["", "新邮件提醒", "邮件", "邮箱", "apple mail", "iCloud", "outlook"] {
             XCTAssertTrue(PetAlertSettings.search(name).mail, name)

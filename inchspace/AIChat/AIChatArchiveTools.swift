@@ -18,7 +18,7 @@ struct AIChatArchiveTools {
         if model.loadError != nil { return "归档记录载入失败，请前往「自动归档」重试。" }
         guard model.isReady else { return "工作区尚未载入。打开「自动归档」可能恢复上次的操作，并按已有监听设置立即整理。" }
         guard model.screen == .dashboard, model.hasArchiveConsent else {
-            return "请先在「自动归档」选择工作区。完成授权会开启监听并开始整理。"
+            return "请先在「自动归档」选择工作区并确认 AI 授权。可选择仅整理一次或持续监视。"
         }
         switch tool {
         case .archivePause:

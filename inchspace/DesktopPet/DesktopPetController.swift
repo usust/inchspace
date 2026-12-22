@@ -311,27 +311,36 @@ final class DesktopPetController: ObservableObject {
         if enabled {
             start()
         } else {
-            subscriptions.removeAll()
-            clickWork?.cancel()
-            resetFeedback?.cancel()
-            feedback = nil
-            mailAlerts.onUnreadChange = nil
-            mailAlerts.onTimeout = nil
-            mailAlerts.onHoverChange = nil
-            mailAlerts.setHeld(false)
-            mailAlerts.setCapturing(false)
-            mailAlerts.setPetVisible(false)
-            alerts.setPetVisible(false)
-            showingAlert = nil
-            showingMail = nil
-            mood = .normal
-            mailBubble?.dismiss()
-            mailBubble = nil
-            rendered = nil
-            panel?.close()
-            panel = nil
+            stopPet()
             updateMonitoring()
         }
+    }
+
+    func prepareForTermination() {
+        stopPet()
+        if monitoring { monitor.stop(); monitoring = false }
+    }
+
+    private func stopPet() {
+        subscriptions.removeAll()
+        clickWork?.cancel()
+        resetFeedback?.cancel()
+        feedback = nil
+        mailAlerts.onUnreadChange = nil
+        mailAlerts.onTimeout = nil
+        mailAlerts.onHoverChange = nil
+        mailAlerts.setHeld(false)
+        mailAlerts.setCapturing(false)
+        mailAlerts.setPetVisible(false)
+        alerts.setPetVisible(false)
+        showingAlert = nil
+        showingMail = nil
+        mood = .normal
+        mailBubble?.dismiss()
+        mailBubble = nil
+        rendered = nil
+        panel?.close()
+        panel = nil
     }
 
     func setPageVisible(_ visible: Bool) {

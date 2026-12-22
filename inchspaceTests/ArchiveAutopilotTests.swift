@@ -5,6 +5,128 @@ import XCTest
 
 @MainActor
 final class ArchiveAutopilotTests: XCTestCase {
+    func testExclusionsCoverScanContextModelSamplesAndSubtreeMoves() async throws {
+        let f = try Fixture()
+        defer { f.remove() }
+        let service = try await f.service()
+        let folder = f.workspace.appendingPathComponent("Project", isDirectory: true)
+        let privateFolder = folder.appendingPathComponent("HiddenStuff", isDirectory: true)
+        try FileManager.default.createDirectory(at: privateFolder, withIntermediateDirectories: true)
+        let allowed = try f.file("Project/Invoice.txt")
+        let blocked = try ["Project/HiddenStuff/Private.txt", "Project/keyword.txt", "Project/photo.JPG", "Project/oversize.dat"].map(f.file)
+        try Data(repeating: 1, count: 1_000_001).write(to: blocked[3])
+        var config = await service.snapshot().configuration
+        config.folders.append(ArchiveFolder(role: .excluded, url: privateFolder))
+        config.exclusionRules = try .parse(extensions: "*.jpg，JPG", keywords: "KEYword", maximumMB: "1")
+        XCTAssertEqual(config.exclusionCount, 4)
+        XCTAssertThrowsError(try ArchiveExclusionRules.parse(extensions: "", keywords: "", maximumMB: "-1"))
+        try await service.configure(config)
+        let context = try await service.prepareAIContext()
+        XCTAssertEqual(context.files.map(\.source), [allowed])
+        XCTAssertEqual(context.folders.count, 1)
+        XCTAssertFalse(context.directories.contains { $0.relativePath.contains("HiddenStuff") })
+        XCTAssertFalse(context.warnings.joined().contains("HiddenStuff"))
+        let batch = try await service.prepareContext(paths: blocked.map(\.path) + [allowed.path])
+        XCTAssertEqual(batch.files.map(\.source), [allowed])
+        var seen: [String] = []
+        let pilot = f.autopilot(service, planner: f.planner(audit: { request in
+            XCTAssertEqual(request.folders.flatMap(\.samples), ["Invoice.txt"])
+            return .init(folders: [])
+        }, review: { request in
+            seen.append(request.file.source.lastPathComponent)
+            XCTAssertTrue(request.siblings.isEmpty)
+            XCTAssertTrue(request.candidates.flatMap(\.folder.samples).allSatisfy { $0 == "Invoice.txt" })
+            return .init(proposedName: request.file.source.lastPathComponent, folder: request.folder)
+        }))
+        _ = try await pilot.run()
+        do { try await pilot.retryFile(blocked[1].path); XCTFail("排除项不应被重试") } catch is ArchiveNeedsReview {}
+        XCTAssertEqual(seen, ["Invoice.txt"])
+        XCTAssertTrue(blocked.allSatisfy(ArchiveFileSystem.exists))
+        config.folders.removeLast()
+        XCTAssertThrowsError(try config.validateSubtreeMove(folder, to: f.workspace.appending(path: "Another")))
+        let saved = await service.snapshot().configuration
+        let restored = try JSONDecoder().decode(ArchiveConfiguration.self, from: JSONEncoder().encode(saved))
+        XCTAssertEqual(restored.exclusionCount, 4)
+    }
+
+    func testBrowseOnlyGuardsWatcherAndWorkAcrossRelaunchAndUnpairedConsent() async throws {
+        let f = try Fixture()
+        let suite = "archive-browse-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite); f.remove() }
+        let service = try await f.service()
+        let first = ArchiveViewModel(defaults: defaults)
+        await first.bootstrap(service: service)
+        await first.adopt(f.workspace)
+        XCTAssertNotNil(first.workspaceScope, "\(first.activity)")
+        first.browseOnly()
+        XCTAssertEqual(first.screen, .dashboard)
+        XCTAssertFalse(first.hasArchiveConsent)
+        defaults.set(true, forKey: "archive.autopilot.watching")
+        let next = ArchiveViewModel(defaults: defaults)
+        await next.bootstrap(service: service)
+        next.setWatching(true)
+        next.organize()
+        await next.reorganizeEverything()
+        XCTAssertFalse(next.isWatching)
+        XCTAssertFalse(next.isRunning)
+        defaults.set(true, forKey: "archive.autopilot.aiConsent")
+        let legacy = ArchiveViewModel(defaults: defaults)
+        await legacy.bootstrap(service: service)
+        XCTAssertTrue(legacy.isOnboarded)
+        XCTAssertFalse(legacy.isWatching)
+        XCTAssertFalse(legacy.hasArchiveConsent)
+    }
+
+    func testBrowserLabelsExcludedRowsAndStopsAtReplacedWorkspace() async throws {
+        let f = try Fixture()
+        defer { f.remove() }
+        let service = try await f.service()
+        let root = f.workspace, folder = root.appending(path: "Ignored", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        _ = try f.file("Ignored/file.txt")
+        _ = try f.file("photo.JPG")
+        _ = try f.file("keep.txt")
+        var config = await service.snapshot().configuration
+        config.folders[0].bookmark = try SecurityScopedBookmarkService.makeWritableBookmark(for: root)
+        config.folders.append(ArchiveFolder(role: .excluded, url: folder))
+        config.exclusionRules = .init(extensions: ["jpg"])
+        let scope = try ArchiveWorkspaceScope(config)
+        let rows = try XCTUnwrap(ArchiveViewModel.list(root, scope: scope))
+        XCTAssertEqual(rows.filter { !$0.excluded }.map(\.name), ["keep.txt"])
+        XCTAssertEqual(rows.filter(\.excluded).count, 2)
+        XCTAssertTrue(rows.filter(\.excluded).allSatisfy { ArchiveItemStatus($0).title == "已排除" && $0.status == .skipped })
+        XCTAssertTrue(try XCTUnwrap(ArchiveViewModel.list(folder, scope: scope)).allSatisfy(\.excluded))
+        XCTAssertNil(ArchiveViewModel.list(f.root, scope: scope))
+        try FileManager.default.moveItem(at: root, to: f.root.appending(path: "old"))
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        XCTAssertNil(ArchiveViewModel.list(root, scope: scope))
+    }
+
+    func testBrowserReportsExcludedEmptyFolderAndRefreshesAfterRuleRemoval() async throws {
+        let f = try Fixture()
+        let suite = "archive-browser-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite); f.remove() }
+        let service = try await f.service()
+        let folder = f.workspace.appending(path: "Private", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let model = ArchiveViewModel(defaults: defaults)
+        await model.bootstrap(service: service)
+        await model.adopt(f.workspace)
+        model.browseOnly()
+        try await model.updateExclusions(directories: [folder], rules: .init())
+        XCTAssertFalse(model.isBrowsingExcludedFolder)
+        model.showFolder("Private")
+        XCTAssertTrue(model.isBrowsingExcludedFolder)
+        model.searchText = "sample"
+        XCTAssertFalse(model.isBrowsingExcludedFolder)
+        model.searchText = ""
+        try await model.updateExclusions(directories: [], rules: .init())
+        XCTAssertFalse(model.isBrowsingExcludedFolder)
+        XCTAssertFalse(model.isWatching)
+    }
+
     // MARK: Step 1 – one file at a time
 
     func testRenamesWithEvidenceAndRecordsEveryFile() async throws {

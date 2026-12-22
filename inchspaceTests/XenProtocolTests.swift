@@ -1,6 +1,15 @@
 import XCTest
 @testable import inchspace
 
+// Serialization and rollback tests use only public fixture metadata. The system
+// writer and its locked-device behavior are exercised separately below.
+private nonisolated func xenFixture(at file: URL) -> XenPersistence {
+    XenPersistence(url: file) { data, url, options in
+        XCTAssertEqual(options, [.atomic, .completeFileProtectionUnlessOpen])
+        try data.write(to: url, options: .atomic)
+    }
+}
+
 final class XenProtocolTests: XCTestCase {
     func testNestedXMLRPCRoundTripAndEscaping() throws {
         let value = XenValue.dictionary([
@@ -59,7 +68,7 @@ final class XenProtocolTests: XCTestCase {
     func testPersistenceContainsNoSecretsAndValidatesDuplicates() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }
-        let persistence = XenPersistence(url: folder.appendingPathComponent("clusters.json"))
+        let persistence = xenFixture(at: folder.appendingPathComponent("clusters.json"))
         XCTAssertEqual(try persistence.load(), [])
         let cluster = XenCluster(name: "Lab", address: "https://192.0.2.10")
         try persistence.save([cluster])
@@ -330,6 +339,28 @@ final class XenHTTPProtocolTests: XCTestCase {
 
 @MainActor
 final class XenStoreTests: XCTestCase {
+    func testSystemProtectedConfigurationIsReadableOrBlocksEditsUntilAccessReturns() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("clusters.json")
+        let persistence = XenPersistence(url: file)
+        let cluster = XenCluster(name: "Lab", address: "https://192.0.2.10")
+        try persistence.save([cluster])
+        let credentials = XenMemoryCredentials()
+        let store = XenStore(persistence: persistence, credentials: credentials,
+                             alerts: XenAlertCenter(url: folder.appendingPathComponent("alerts.json")))
+        do {
+            let loaded = try persistence.load()
+            XCTAssertEqual(loaded, [cluster])
+            XCTAssertEqual(store.clusters, loaded)
+            XCTAssertNil(store.configurationError)
+        } catch CocoaError.fileReadNoPermission {
+            XCTAssertTrue(store.configurationError?.contains("解锁") == true)
+            XCTAssertThrowsError(try store.save(cluster, password: "fixture"))
+            XCTAssertTrue(credentials.values.isEmpty)
+        }
+    }
+
     func testBatchPowerRejectsDisconnectedClusterBeforeSubmission() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -345,7 +376,7 @@ final class XenStoreTests: XCTestCase {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }
         let credentials = XenMemoryCredentials()
-        let store = XenStore(persistence: XenPersistence(url: folder.appendingPathComponent("clusters.json")), credentials: credentials, alerts: XenAlertCenter(url: folder.appendingPathComponent("alerts.json")))
+        let store = XenStore(persistence: xenFixture(at: folder.appendingPathComponent("clusters.json")), credentials: credentials, alerts: XenAlertCenter(url: folder.appendingPathComponent("alerts.json")))
         let cluster = XenCluster(name: "Lab", address: "https://192.0.2.10")
         try store.save(cluster, password: "private")
         XCTAssertFalse(store.state(cluster.id).connected)
@@ -370,6 +401,134 @@ final class XenStoreTests: XCTestCase {
         XCTAssertThrowsError(try store.save(cluster, password: "new"))
         XCTAssertEqual(store.clusters.first?.name, "Lab")
         XCTAssertEqual(credentials.values[cluster.id], "old")
+    }
+
+    func testCredentialReadFailureDoesNotTreatAnExistingSecretAsMissing() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let credentials = XenMemoryCredentials()
+        let store = XenStore(persistence: XenPersistence(url: folder.appendingPathComponent("clusters.json")), credentials: credentials,
+                             alerts: XenAlertCenter(url: folder.appendingPathComponent("alerts.json")), observesEvents: false)
+        let cluster = XenCluster(name: "Lab", address: "https://192.0.2.10")
+        try store.save(cluster, password: "old")
+        credentials.readError = XenError.invalid("钥匙串暂时不可用")
+        var edited = cluster; edited.name = "Edited"
+        XCTAssertThrowsError(try store.save(edited, password: "new"))
+        XCTAssertEqual(store.clusters.first?.name, "Lab")
+        XCTAssertEqual(credentials.values[cluster.id], "old")
+    }
+
+    func testDisconnectCancelsOutstandingXVATransferBeforeClosingTheSession() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let wire = XenScriptedTransport([
+            response(.string("OpaqueRef:session")), poolResponse(), poolResponse(),
+            response(.dictionary([:])), response(.dictionary([:])), response(.dictionary([:])), response(.dictionary([:])),
+            response(.string("")), response(.string(""))
+        ])
+        let cluster = XenCluster(name: "Lab", address: "https://192.0.2.10")
+        let store = XenStore(persistence: XenPersistence(url: folder.appendingPathComponent("clusters.json")), credentials: XenMemoryCredentials(),
+                             alerts: XenAlertCenter(url: folder.appendingPathComponent("alerts.json")), observesEvents: false, transportFactory: { _ in wire })
+        await store.connect(cluster, password: "fixture")
+        XCTAssertTrue(store.state(cluster.id).connected)
+        let transfer = XenFileTransfer(allowsUntrusted: false, destination: nil) { _ in }
+        store.fileTransfers[cluster.id] = transfer
+        store.transferTaskRefs[cluster.id] = "OpaqueRef:transfer"
+        await store.disconnect(cluster.id)
+        XCTAssertTrue(transfer.wasCancelled)
+        XCTAssertNil(store.fileTransfers[cluster.id])
+        XCTAssertNil(store.transferTaskRefs[cluster.id])
+        XCTAssertFalse(store.state(cluster.id).connected)
+        let requests = await wire.requests.suffix(2)
+        XCTAssertTrue(requests.first?.1.contains("task.cancel") == true)
+        XCTAssertTrue(requests.last?.1.contains("session.logout") == true)
+    }
+
+    func testLostSessionStopsLocalTransferWithoutReplayingIt() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let wire = XenScriptedTransport([
+            response(.string("OpaqueRef:session")), poolResponse(), poolResponse(),
+            response(.dictionary([:])), response(.dictionary([:])), response(.dictionary([:])), response(.dictionary([:])),
+            failure("SESSION_INVALID")
+        ])
+        let cluster = XenCluster(name: "Lab", address: "https://192.0.2.10")
+        let store = XenStore(persistence: XenPersistence(url: folder.appendingPathComponent("clusters.json")), credentials: XenMemoryCredentials(),
+                             alerts: XenAlertCenter(url: folder.appendingPathComponent("alerts.json")), observesEvents: false, transportFactory: { _ in wire })
+        await store.connect(cluster, password: "fixture")
+        let transfer = XenFileTransfer(allowsUntrusted: false, destination: nil) { _ in }
+        store.fileTransfers[cluster.id] = transfer
+        await store.refresh(cluster.id, kind: .pool)
+        XCTAssertTrue(transfer.wasCancelled)
+        XCTAssertFalse(store.state(cluster.id).connected)
+        let count = await wire.requests.count
+        XCTAssertEqual(count, 8)
+    }
+
+    func testRemoveAbortsWhenCredentialReadFailsForAReasonOtherThanMissing() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let cluster = XenCluster(name: "Lab", address: "https://192.0.2.10")
+        let file = folder.appendingPathComponent("clusters.json")
+        let persistence = xenFixture(at: file)
+        try persistence.save([cluster])
+        let credentials = XenMemoryCredentials()
+        credentials.values[cluster.id] = "old"
+        credentials.readError = XenError.invalid("钥匙串不可用")
+        let store = XenStore(persistence: persistence, credentials: credentials,
+                             alerts: XenAlertCenter(url: folder.appendingPathComponent("alerts.json")), observesEvents: false)
+        await store.remove(cluster.id)
+        XCTAssertEqual(store.clusters, [cluster])
+        XCTAssertTrue(store.error?.contains("未删除配置") == true)
+        XCTAssertEqual(credentials.values[cluster.id], "old")
+        XCTAssertEqual(try persistence.load(), [cluster])
+    }
+
+    func testRemoveRestoresPasswordOrReportsRollbackFailureIfProfileCannotBeWritten() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("clusters.json")
+        let credentials = XenMemoryCredentials()
+        let store = XenStore(persistence: XenPersistence(url: file), credentials: credentials,
+                             alerts: XenAlertCenter(url: folder.appendingPathComponent("alerts.json")), observesEvents: false)
+        let cluster = XenCluster(name: "Lab", address: "https://192.0.2.10")
+        try store.save(cluster, password: "old")
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+        await store.remove(cluster.id)
+        XCTAssertEqual(credentials.values[cluster.id], "old")
+        XCTAssertEqual(store.clusters, [cluster])
+        credentials.saveError = XenError.invalid("不可写")
+        await store.remove(cluster.id)
+        XCTAssertTrue(store.error?.contains("无法恢复原凭据") == true)
+        XCTAssertEqual(store.clusters, [cluster])
+    }
+
+    func testInvalidLibraryCannotBeOverwrittenByAddingCluster() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("clusters.json")
+        let original = Data("truncated".utf8)
+        try original.write(to: file)
+        let credentials = XenMemoryCredentials()
+        let store = XenStore(persistence: XenPersistence(url: file), credentials: credentials,
+                             alerts: XenAlertCenter(url: folder.appendingPathComponent("alerts.json")), observesEvents: false)
+        let cluster = XenCluster(name: "Lab", address: "https://192.0.2.10")
+        XCTAssertThrowsError(try store.save(cluster, password: "new"))
+        XCTAssertTrue(credentials.values.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: file), original)
+        store.retryConfiguration()
+        XCTAssertNotNil(store.configurationError)
+        try JSONEncoder().encode([cluster]).write(to: file, options: .atomic)
+        store.retryConfiguration()
+        XCTAssertNil(store.configurationError)
+        XCTAssertEqual(store.clusters, [cluster])
+        XCTAssertFalse(store.state(cluster.id).connecting)
+        XCTAssertTrue(credentials.values.isEmpty)
     }
     func testPartialInventoryFailurePreservesIndependentDomains() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -397,11 +556,17 @@ final class XenStoreTests: XCTestCase {
 
 private nonisolated final class XenMemoryCredentials: XenCredentialStorage {
     var values: [UUID: String] = [:]
+    var readError: Error?
+    var saveError: Error?
     func password(for id: UUID) throws -> String {
-        guard let value = values[id] else { throw XenError.invalid("missing test credential") }
+        if let readError { throw readError }
+        guard let value = values[id] else { throw XenError.missingCredential }
         return value
     }
-    func save(_ password: String, for id: UUID) throws { values[id] = password }
+    func save(_ password: String, for id: UUID) throws {
+        if let saveError { throw saveError }
+        values[id] = password
+    }
     func delete(for id: UUID) throws { values[id] = nil }
 }
 

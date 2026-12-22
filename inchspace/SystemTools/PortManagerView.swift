@@ -94,7 +94,7 @@ struct PortManagerView: WorkspacePage {
                         Text(item.name).tag(Int(item.id))
                     }
                 }.labelsHidden().pickerStyle(.menu).frame(maxWidth: 210)
-            }.padding(12)
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(12)
             Divider()
             table
             Divider()
@@ -103,7 +103,13 @@ struct PortManagerView: WorkspacePage {
                 HStack { Text("显示 \(filtered.count) / 共 \(ports.count)").monospacedDigit(); Spacer(); Text("当前用户可读取的进程") }
                     .font(.caption).foregroundStyle(.secondary).padding(12)
             } else {
-                AppBatchBar(count: selection.count, clear: { selection.removeAll() }) { actions(for: selectedPorts) }
+                let rows = selectedPorts
+                AppBatchBar(count: selection.count, unit: "个端口 · \(Set(rows.map(\.pid)).count) 个进程", clear: { selection.removeAll() }) {
+                    ViewThatFits(in: .horizontal) {
+                        HStack { actions(for: rows) }.fixedSize()
+                        Menu("端口操作") { actions(for: rows) }
+                    }
+                }
             }
         }
         .appInspector(isPresented: $showsInspector, storageKey: "ports.inspectorWidth", selectionKey: selection) {

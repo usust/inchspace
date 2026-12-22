@@ -14,17 +14,10 @@ struct inchspaceApp: App {
     @StateObject private var updateManager = UpdateManager()
     @StateObject private var visibilityController = AppVisibilityController.shared
 
-    @StateObject private var repository = LaunchpadRepository()
-    @StateObject private var terminalManager = TerminalManager()
-
     var body: some Scene {
         Window("寸空间", id: "main") {
-            ContentView(repository: repository, terminalManager: terminalManager, aiChat: appDelegate.aiChat, remoteFiles: appDelegate.remoteFiles)
-                // The unified toolbar contributes 52 pt to the outer window height.
-                .frame(minWidth: 960, minHeight: 568)
+            WorkspaceRoot(appDelegate: appDelegate)
                 .environmentObject(visibilityController)
-                .background(MainWindowBridge(controller: visibilityController))
-                .background(WindowOpeningBridge(controller: visibilityController))
         }
         .defaultLaunchBehavior(.presented)
         .defaultSize(width: 1280, height: 840)
@@ -40,9 +33,33 @@ struct inchspaceApp: App {
             }
         }
         Settings {
-            SettingsView(repository: repository, updateManager: updateManager, terminalManager: terminalManager)
-                .environmentObject(visibilityController)
+            if appDelegate.presentsWorkspace {
+                SettingsView(repository: appDelegate.repository, updateManager: updateManager, terminalManager: appDelegate.terminalManager)
+                    .environmentObject(visibilityController)
+            }
         }
         .windowResizability(.contentSize)
+    }
+}
+
+/// Test hosts and duplicate instances must never mount the user's workspace.
+private struct WorkspaceRoot: View {
+    @ObservedObject var appDelegate: InchspaceApplicationDelegate
+    @EnvironmentObject private var visibilityController: AppVisibilityController
+
+    var body: some View {
+        Group {
+            if appDelegate.presentsWorkspace {
+                ContentView(repository: appDelegate.repository, runnerStore: appDelegate.runnerStore, xenStore: appDelegate.xenStore,
+                            serverManager: appDelegate.serverManager, terminalManager: appDelegate.terminalManager,
+                            aiChat: appDelegate.aiChat, remoteFiles: appDelegate.remoteFiles, fileSyncStore: appDelegate.fileSyncStore,
+                            pythonEnvironmentStore: appDelegate.pythonStore, projects: appDelegate.projects,
+                            environmentService: appDelegate.environmentService, pageCounts: appDelegate.pageCounts)
+                    .background(MainWindowBridge(controller: visibilityController))
+                    .background(WindowOpeningBridge(controller: visibilityController))
+            } else { Color.clear }
+        }
+        // The unified toolbar contributes 52 pt to the outer window height.
+        .frame(minWidth: 960, minHeight: 568)
     }
 }

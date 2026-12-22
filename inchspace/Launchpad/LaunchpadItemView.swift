@@ -6,6 +6,16 @@
 import AppKit
 import SwiftUI
 
+struct LaunchpadUnavailableBadge: View {
+    var body: some View {
+        Image(systemName: "exclamationmark.triangle.fill")
+            .symbolRenderingMode(.palette).foregroundStyle(.black, AppSeverity.warning.color)
+            .font(.system(size: 16, weight: .medium))
+            .padding(3).background(AppTokens.surfaceCard, in: Circle())
+            .accessibilityHidden(true)
+    }
+}
+
 struct LaunchpadEntryCell<SelectionMenu: View>: View {
     let entry: LaunchEntry
     let groupItems: [LaunchItem]
@@ -14,6 +24,7 @@ struct LaunchpadEntryCell<SelectionMenu: View>: View {
     let isGroupCandidate: Bool
     let isEditing: Bool
     let onOpen: () -> Void
+    let onRepair: ((LaunchItem) -> Void)?
     let onRename: () -> Void
     let onMoveToGroup: (UUID) -> Void
     let onDelete: () -> Void
@@ -58,9 +69,13 @@ struct LaunchpadEntryCell<SelectionMenu: View>: View {
         .onHover { isHovering = $0 }
         .contextMenu { if usesSelectionMenu { selectionMenu() } else { contextMenu } }
         .accessibilityElement(children: isEditing ? .contain : .combine)
-        .accessibilityLabel(entry.displayName)
+        .help(isAvailable ? entry.displayName : "\(entry.displayName) · 目标不可用，右键编辑入口")
+        .accessibilityLabel(isAvailable ? entry.displayName : "\(entry.displayName) · 目标不可用")
         .accessibilityHint(entryHint)
         .accessibilityAction { onOpen() }
+        .accessibilityActions {
+            if !isAvailable, case .item(let item) = entry, let onRepair { Button("编辑入口…") { onRepair(item) } }
+        }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: isHovering)
         .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.75), value: isGroupCandidate)
     }
@@ -101,6 +116,7 @@ struct LaunchpadEntryCell<SelectionMenu: View>: View {
                     .zIndex(2)
                 }
             }
+            .overlay(alignment: .bottomTrailing) { if !isAvailable { LaunchpadUnavailableBadge() } }
             .animation(
                 reduceMotion ? nil : .easeOut(duration: 0.12),
                 value: isEditing && !isDragged
@@ -136,6 +152,7 @@ struct LaunchpadEntryCell<SelectionMenu: View>: View {
 
             switch item.target {
             case .application, .directory:
+                if !item.isAvailable, let onRepair { Button("重新定位…", systemImage: "folder") { onRepair(item) } }
                 Button("在访达中显示", systemImage: "finder", action: onReveal)
             case .website:
                 Button("编辑网站…", systemImage: "slider.horizontal.3", action: onEditWebsite)
@@ -161,8 +178,8 @@ struct LaunchpadEntryCell<SelectionMenu: View>: View {
     private var entryHint: String {
         if isEditing { return "空格取起，方向键选择位置，再按空格放置" }
         return switch entry {
-        case .item: "按 Return 打开，空格取起，Command E 整理"
-        case .group: "按 Return 打开分组，空格取起，Command E 整理"
+        case .item: "按回车打开，空格取起，⌘E 整理"
+        case .group: "按回车打开分组，空格取起，⌘E 整理"
         }
     }
 
@@ -191,7 +208,7 @@ struct LaunchpadEntryCell<SelectionMenu: View>: View {
 enum LaunchpadRemoveControlLayout {
     static let visualSize: CGFloat = 18
     static let symbolSize: CGFloat = visualSize / 2
-    static let hitSize: CGFloat = 40
+    static let hitSize = AppTokens.minRowHeight
     private static let cornerInset = visualSize * 0.45
 
     static var badgeOffset: CGSize {
@@ -248,7 +265,12 @@ struct LaunchpadRemoveButton: View {
     }
 }
 
+extension EnvironmentValues {
+    @Entry var pauseWebsiteIcons = false
+}
+
 struct LaunchpadIconImage: View {
+    @Environment(\.pauseWebsiteIcons) private var paused
     let item: LaunchItem
     let size: CGFloat
     @State private var image: NSImage?
@@ -266,8 +288,10 @@ struct LaunchpadIconImage: View {
             }
         }
         .frame(width: size, height: size)
-        .task(id: item.iconCacheKey) {
-            image = await LaunchpadIconProvider.shared.image(for: item)
+        .task(id: paused && item.category == .website ? nil : item.iconCacheKey) {
+            guard !paused || item.category != .website else { return }
+            let loaded = await LaunchpadIconProvider.shared.image(for: item)
+            if !Task.isCancelled { image = loaded }
         }
     }
 
@@ -364,5 +388,34 @@ struct LaunchpadPositionedFloatingPreview: View {
             .scaleEffect(scale)
             .position(location)
         }
+    }
+}
+
+
+/// Kept outside the drag gesture, so a repair click cannot also launch the old target.
+struct LaunchpadRepairOverlay: ViewModifier {
+    let item: LaunchItem?
+    let editing: Bool
+    let focused: Bool
+    let repair: ((LaunchItem) -> Void)?
+    @State private var hovered = false
+
+    func body(content: Content) -> some View {
+        if let item, !item.isAvailable, !editing, let repair {
+            let title = item.category == .website ? "编辑网站" : "重新定位"
+            content
+                .onKeyPress(keys: [.return]) { key in
+                    guard key.modifiers.contains(.option) else { return .ignored }
+                    repair(item)
+                    return .handled
+                }
+                .overlay(alignment: .top) {
+                    if hovered || focused {
+                        Button(title) { repair(item) }
+                            .buttonStyle(.borderedProminent).controlSize(.small)
+                            .accessibilityLabel("\(title) · \(item.name)").help("\(title)（⌥↩）")
+                    }
+                }.onHover { hovered = $0 }
+        } else { content }
     }
 }

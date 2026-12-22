@@ -23,6 +23,8 @@ final class HostsViewModel: ObservableObject {
     @Published var showsRaw = false
     @Published var showsBackups = false
     @Published var backups: [URL] = []
+    @Published var restorePreview: HostsRestorePreview?
+    @Published var previewing = false
     @Published var isSaving = false
     private let service = HostsService()
     private let writeDocument: @Sendable (HostsDocument, String) throws -> Void
@@ -104,17 +106,40 @@ final class HostsViewModel: ObservableObject {
     }
 
     func loadBackups() {
+        presentedError = nil
+        restorePreview = nil
         do { backups = try service.backups(); showsBackups = true }
         catch { presentedError = ServerPresentedError(error) }
     }
 
-    func restore(_ backup: URL) {
+    func previewRestore(_ backup: URL) {
+        guard !isSaving, !previewing else { return }
+        presentedError = nil
+        previewing = true
+        let service = self.service
+        Task {
+            defer { previewing = false }
+            do { restorePreview = try await Task.detached { try service.previewRestore(backup) }.value }
+            catch { presentedError = ServerPresentedError(error) }
+        }
+    }
+
+    func restore(_ preview: HostsRestorePreview) {
+        guard !isSaving, preview.hasChanges else { return }
         isSaving = true
         let service = self.service
         Task {
-            do { try await Task.detached { try service.restore(backup) }.value; document = try service.load(); showsBackups = false; successMessage = "Hosts 备份已恢复。" }
-            catch { presentedError = ServerPresentedError(error) }
-            isSaving = false
+            defer { restorePreview = nil; isSaving = false }
+            do {
+                try await Task.detached { try service.restore(preview) }.value
+                document = try service.load()
+                showsBackups = false
+                successMessage = "Hosts 备份已恢复。"
+            } catch {
+                // A failed or cancelled install may still have rotated the pre-restore backup.
+                if let latest = try? service.backups() { backups = latest }
+                presentedError = ServerPresentedError(error)
+            }
         }
     }
 

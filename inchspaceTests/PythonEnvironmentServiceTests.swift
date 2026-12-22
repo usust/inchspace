@@ -3,6 +3,19 @@ import XCTest
 
 @MainActor
 final class PythonEnvironmentServiceTests: XCTestCase {
+    func testSelectionSummaryUsesConfigurationWithoutRunningPython() throws {
+        let root = try temporaryDirectory()
+        let rows = try ["one", "two", "unknown", "broken"].map { try fixture(in: root, name: $0) }
+        for (row, field) in zip(rows, ["version", "version_info"]) {
+            try "\(field) = 3.13.0\n".write(toFile: row.path + "/pyvenv.cfg", atomically: true, encoding: .utf8)
+        }
+        try FileManager.default.removeItem(atPath: rows[3].pythonPath)
+        let summary = try PythonSelectionSummary(rows)
+        XCTAssertEqual(summary.versions, ["3.13.0": 2])
+        XCTAssertEqual(summary.missingVersion, 1)
+        XCTAssertEqual(summary.issues, ["broken"])
+    }
+
     private func temporaryDirectory() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("inchspace-python-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)

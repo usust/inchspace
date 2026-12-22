@@ -218,8 +218,13 @@ extension XenStore {
             request.httpMethod = importing ? "PUT" : "GET"
             if importing { request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type") }
             let staging = file.deletingLastPathComponent().appendingPathComponent(file.lastPathComponent + "." + record.id.uuidString + ".partial")
-            let transfer = XenFileTransfer(allowsUntrusted: cluster.allowsUntrustedCertificate, destination: importing ? nil : staging, trustedHosts: trustedHosts) { progress in
-                Task { @MainActor in self.transferProgress[cluster.id] = progress }
+            let transfer = XenFileTransfer(allowsUntrusted: cluster.allowsUntrustedCertificate, destination: importing ? nil : staging, trustedHosts: trustedHosts) { [weak store = self] progress in
+                guard let store else { return }
+                Task { @MainActor in
+                    guard store.connectionIdentity(cluster.id) == identity,
+                          store.transferTaskRefs[cluster.id] == taskRef else { return }
+                    store.transferProgress[cluster.id] = progress
+                }
             }
             self.fileTransfers[cluster.id] = transfer
             self.transferTaskRefs[cluster.id] = taskRef
@@ -230,7 +235,9 @@ extension XenStore {
                 var transportError: Error?
                 do { try await transfer.run(request: request, source: importing ? file : nil) }
                 catch { transportError = error }
+                guard self.connectionIdentity(cluster.id) == identity else { throw XenError.unknown("集群连接已中断。") }
                 let result = try await client.waitForTask(.string(taskRef), identity: identity, timeout: 600)
+                guard self.connectionIdentity(cluster.id) == identity else { throw XenError.unknown("集群连接已中断。") }
                 serverCompleted = true
                 if importing {
                     let importedRef = try XenTaskResult.reference(result)

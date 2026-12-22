@@ -40,28 +40,82 @@ final class CodexChatServiceTests: XCTestCase {
         XCTAssertEqual(Set(remaining.map(\.id)), Set(ids.dropFirst(3)))
     }
 
-    func testUnsupportedDeletionReturnsAnErrorDespiteInterleavedNotification() async throws {
-        let root = try temporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: root) }
+    private func fakeServer(in root: URL, replies: String) throws -> CodexChatService {
         let executable = root.appending(path: "codex")
-        let script = #"""
+        let script = """
         #!/bin/sh
         read -r initialize
         echo '{"id":1,"result":{}}'
         read -r initialized
-        read -r delete
-        echo '{"method":"thread/status/changed","params":{}}'
-        echo '{"id":2,"error":{"code":-32601,"message":"method not found"}}'
-        """#
+        read -r request
+        \(replies)
+        """
         try script.write(to: executable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
-        let service = CodexChatService(executable: executable, environment: [:])
+        return CodexChatService(executable: executable, environment: [:])
+    }
+
+    func testUnsupportedDeletionReturnsAnErrorDespiteInterleavedNotification() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = try fakeServer(in: root, replies: #"""
+        echo '{"method":"thread/status/changed","params":{}}'
+        echo '{"id":2,"error":{"code":-32601,"message":"method not found"}}'
+        """#)
         do {
             try await service.delete(id: UUID())
             XCTFail("删除失败时应向调用方报告错误")
         } catch {
             XCTAssertTrue(error.localizedDescription.contains("请更新 Codex"), error.localizedDescription)
         }
+    }
+
+    func testServerFailureReportsOnlyTheCodeAndRecoveryGuidance() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = try fakeServer(in: root, replies: #"""
+        echo '{"id":2,"error":{"code":-32000,"message":"private conversation /Users/example"}}'
+        """#)
+        do {
+            _ = try await service.list()
+            XCTFail("Expected a server failure")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("-32000"))
+            XCTAssertTrue(error.localizedDescription.contains("刷新"))
+            XCTAssertFalse(error.localizedDescription.contains("private"))
+            XCTAssertFalse(error.localizedDescription.contains("/Users/"))
+        }
+    }
+
+    func testRejectsOversizedResponseWithoutNewline() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = try fakeServer(in: root, replies: """
+        /bin/dd if=/dev/zero bs=1048576 count=4 2>/dev/null
+        printf x
+        """)
+        do {
+            try await service.delete(id: UUID())
+            XCTFail("Expected a bounded response")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("单条响应过大"), error.localizedDescription)
+        }
+    }
+
+    func testLongPreviewsAreAcceptedOnPaginatedLists() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = UUID()
+        let service = try fakeServer(in: root, replies: #"""
+        printf '%s' '{"id":2,"result":{"data":[{"id":"\#(id)","preview":"'
+        /bin/dd if=/dev/zero bs=1048576 count=4 2>/dev/null | /usr/bin/tr '\000' 'a'
+        echo '","cwd":"/tmp","updatedAt":123}]}}'
+        read -r archived
+        echo '{"id":3,"result":{"data":[]}}'
+        """#)
+        let chats = try await service.list()
+        XCTAssertEqual(chats.map(\.id), [id])
+        XCTAssertEqual(chats.first?.preview.utf8.count, 4 * 1024 * 1024)
     }
 
     private func temporaryDirectory() throws -> URL {

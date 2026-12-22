@@ -7,6 +7,11 @@ struct AIChatConversationView: View {
     let focusRequest: Int
     @State private var focused = true
     @State private var isComposing = false
+    private struct QueryChoice {
+        let question: String
+        let model: AIChatModel?
+    }
+    @State private var queryChoice: QueryChoice?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(BitwardenStore.self) private var bitwarden: BitwardenStore?
@@ -25,11 +30,17 @@ struct AIChatConversationView: View {
     }
 
     private func send() {
-        store.send(chat, bitwardenUnlockID: bitwarden?.unlockID)
+        guard !chat.info.isGenerating, !isComposing, !enteringCredentials else { return }
+        if BitwardenChatLookup.needsChoice(chat.info.draft, assistantEnabled: chat.assistantEnabled) {
+            queryChoice = QueryChoice(question: chat.info.draft, model: store.model(for: chat))
+            return
+        }
+        store.send(chat, bitwardenUnlockID: bitwarden?.unlockID, localVaultAvailable: bitwarden != nil)
     }
 
     var body: some View {
-        let localLookup = bitwarden?.unlockID != nil && chat.directBitwardenSite != nil
+        let localLookup = bitwarden != nil && chat.directBitwardenSite != nil
+        let confirmLookup = BitwardenChatLookup.needsChoice(chat.info.draft, assistantEnabled: chat.assistantEnabled)
         VStack(spacing: 0) {
             if empty {
                 Spacer(minLength: 12)
@@ -51,10 +62,14 @@ struct AIChatConversationView: View {
                     AIChatApprovalCard(store: store, chat: chat, approval: approval)
                         .id(approval.id)
                 }
-                composer(localLookup: localLookup).disabled(enteringCredentials)
-                if !available && !localLookup {
+                // Keep the editor and its undo stack alive, but leave the available height to the
+                // local unlock form. Typed credentials must only go to the secure field.
+                composer(localLookup: localLookup, confirmLookup: confirmLookup)
+                    .disabled(enteringCredentials).accessibilityHidden(enteringCredentials)
+                    .frame(height: enteringCredentials ? 0 : nil).clipped()
+                if !available && !localLookup && !confirmLookup && chat.bitwardenLookup == nil {
                     HStack(spacing: 6) {
-                        Text(store.model(for: chat) == nil ? "选择模型后即可向 AI 提问。" : "服务配置已变更，请重新选择模型。")
+                        Text(store.model(for: chat) == nil ? "向 AI 提问需选择模型，本机密码查询可直接使用。" : "服务配置已变更，请重新选择模型。")
                             .foregroundStyle(.secondary)
                         Button("前往 AI 设置") { AIChatView.openSettings() }.buttonStyle(.link)
                     }.font(.callout)
@@ -72,11 +87,27 @@ struct AIChatConversationView: View {
         .onChange(of: focusRequest) { if chat.bitwardenLookup == nil { focused = true } }
         .onChange(of: chat.bitwardenLookup?.id) { focused = chat.bitwardenLookup?.unlockID != nil || chat.bitwardenLookup == nil }
         .onChange(of: available) { chat.inputError = nil }
+        .alert("选择这次查询的处理方式", isPresented: Binding(
+            get: { queryChoice != nil }, set: { if !$0 { queryChoice = nil } }), presenting: queryChoice) { request in
+            Button("在本机查询") {
+                guard let bitwarden else { return }
+                store.lookupLocally(chat, question: request.question, unlockID: bitwarden.unlockID)
+            }.disabled(bitwarden == nil).keyboardShortcut(.defaultAction)
+            if let model = request.model {
+                Button("发送给 \(model.providerName)") {
+                    guard store.selected === chat, chat.info.draft == request.question, store.model(for: chat) == model else { return }
+                    store.send(chat)
+                }.disabled(!available || store.model(for: chat) != model)
+            }
+            Button("取消", role: .cancel) {}
+        } message: { _ in
+            Text("本机查询会打开 Bitwarden，目标不明确时请自行输入关键词。选择模型会将这条提问发给所选服务商。")
+        }
     }
 
-    private func composer(localLookup: Bool) -> some View {
+    private func composer(localLookup: Bool, confirmLookup: Bool) -> some View {
         let generating = chat.info.isGenerating
-        let canSend = !isComposing && (localLookup || available) && !chat.needsPage && store.writes.error == nil
+        let canSend = !isComposing && (localLookup || confirmLookup || available) && !chat.needsPage && store.writes.error == nil
             && !chat.info.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let shape = RoundedRectangle(cornerRadius: AppTokens.radiusFloating, style: .continuous)
         return VStack(spacing: AppTokens.inlineGap) {
@@ -85,7 +116,7 @@ struct AIChatConversationView: View {
                              isComposing: $isComposing, onSubmit: send, onCancel: { store.stop(chat) })
                 .padding(.horizontal, 6)
             HStack(spacing: AppTokens.inlineGap) {
-                AIChatModelPicker(store: store, chat: chat, settings: settings, compact: true)
+                AIChatModelPicker(store: store, chat: chat, settings: settings)
                 AIChatAssistantToggle(chat: chat) { prompt in
                     guard !isComposing, !chat.info.isGenerating, chat.assistantEnabled else { return }
                     store.updateDraft(prompt + chat.info.draft, in: chat)
@@ -95,8 +126,21 @@ struct AIChatConversationView: View {
                 if generating {
                     Text(chat.approval == nil ? "正在生成" : "等待确认").font(.callout).foregroundStyle(.secondary).fixedSize()
                 } else if localLookup {
-                    Label("仅本机", systemImage: "lock.shield").font(.caption).foregroundStyle(.secondary).fixedSize()
+                    Label("仅本机查询", systemImage: "lock.shield").font(.callout).foregroundStyle(.secondary).fixedSize()
                         .help("这次查询由本机的 Bitwarden 处理，问题和结果不会发给模型。")
+                } else if confirmLookup {
+                    Label("确认查询方式", systemImage: "lock.shield").font(.callout).foregroundStyle(.secondary).fixedSize()
+                } else if available, !chat.info.draft.isEmpty, let model = store.model(for: chat) {
+                    HStack(spacing: AppTokens.inlineGap) {
+                        Text("发送至 \(model.providerName)").lineLimit(1).truncationMode(.middle)
+                            .help("\(model.providerName) · \(model.address)")
+                        if focused {
+                            ViewThatFits(in: .horizontal) {
+                                Text("⇧↩ 换行").foregroundStyle(.tertiary).fixedSize()
+                                EmptyView()
+                            }
+                        }
+                    }.font(.callout).foregroundStyle(.secondary)
                 } else if focused {
                     Text("⇧↩ 换行").font(.caption).foregroundStyle(.tertiary).fixedSize()
                 }
@@ -112,9 +156,9 @@ struct AIChatConversationView: View {
                         .background(generating || canSend ? Color.accentColor : AppTokens.surfaceHover, in: Circle())
                 }
                 .buttonStyle(.plain).disabled(!generating && !canSend)
-                .help(generating ? "停止生成（Esc）" : "发送（Return）")
+                .help(generating ? "停止生成（Esc）" : localLookup ? "在本机查询（Return）" : "发送（Return） · 换行（⇧↩）")
                 .accessibilityIdentifier(generating ? "aiChat.stop" : "aiChat.send")
-                .accessibilityLabel(generating ? "停止生成" : "发送消息")
+                .accessibilityLabel(generating ? "停止生成" : localLookup ? "在本机查询" : "发送消息")
             }
         }
         .padding(AppTokens.rowGap)

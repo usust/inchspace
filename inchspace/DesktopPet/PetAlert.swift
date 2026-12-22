@@ -435,6 +435,9 @@ final class PetAlertSink: ObservableObject {
         } ?? queue.endIndex
         queue.insert(Pending(alert: item, remaining: interrupted ? timeLeft : nil, replay: interrupted && replaying), at: index)
         if queue.count > 16 {
+            // A recovered server or a completed approval can expire between periodic cleanups.
+            queue.removeAll { !$0.alert.isValid() }
+            guard queue.count > 16 else { return }
             // Prefer unfinished, already visible items over other items of the same priority.
             let lowest = options.prioritize ? queue.map(\.alert.priority).min() : nil
             let candidates = queue.indices.filter { lowest == nil || queue[$0].alert.priority == lowest }
@@ -490,7 +493,8 @@ final class PetAlertSink: ObservableObject {
         guard !paused, !quiet, let alert = notice, alert.id == id else { return }
         advance()
         guard let index, alert.actions.indices.contains(index) else { return }
-        Task { [weak self] in
+        // Copy actions must reserve the pasteboard on this click, before another event can run.
+        Task.immediate { [weak self] in
             guard let self, isEnabled(alert.kind), !quiet, alert.isValid() else { return }
             let action = alert.actions[index]
             do {

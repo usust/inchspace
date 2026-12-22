@@ -18,7 +18,7 @@ enum ToolSection: String, CaseIterable, Identifiable {
 
     var destinations: [SidebarDestination] {
         switch self {
-        case .development: [.terminal, .runner, .pythonEnvironments, .environmentVariables, .radixCalculator, .codexChats]
+        case .development: [.projects, .terminal, .runner, .toolbox, .pythonEnvironments, .environmentVariables, .radixCalculator, .codexChats]
         case .files: [.remoteFiles, .fileSync, .autoArchive, .archiveCleaner]
         case .connections: [.servers, .developer, .portManager, .hotspot]
         case .system: [.appLanguage, .appRepair, .sleepConfiguration]
@@ -29,7 +29,7 @@ enum ToolSection: String, CaseIterable, Identifiable {
 
 enum SidebarDestination: String, CaseIterable, Identifiable, Codable, Transferable, Sendable {
     case overview, workspace, aiChat
-    case terminal, runner, pythonEnvironments, environmentVariables, radixCalculator, codexChats
+    case projects, terminal, runner, toolbox, pythonEnvironments, environmentVariables, radixCalculator, codexChats
     case servers, remoteFiles, fileSync, autoArchive, archiveCleaner
     case developer, portManager, hotspot, appLanguage, appRepair, sleepConfiguration
     case screenTranslation, desktopPet, bitwarden
@@ -51,6 +51,8 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Codable, Transferab
         case .overview: "总览"
         case .workspace: "启动台"
         case .aiChat: "AI 对话"
+        case .projects: "项目工作区"
+        case .toolbox: "开发工具箱"
         case .terminal: "终端"
         case .runner: "运行中心"
         case .pythonEnvironments: "Python 环境"
@@ -79,6 +81,8 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Codable, Transferab
         case .overview: "rectangle.3.group"
         case .workspace: "square.grid.3x3"
         case .aiChat: "sparkles"
+        case .projects: "folder.badge.gearshape"
+        case .toolbox: "hammer.fill"
         case .terminal: "apple.terminal"
         case .runner: "play.square.stack"
         case .pythonEnvironments: "shippingbox"
@@ -107,6 +111,8 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Codable, Transferab
         case .overview: "查看收藏、工具与资源"
         case .workspace: "快速打开收藏的应用、目录与网站"
         case .aiChat: "使用本地或云端模型连续问答，管理聊天记录"
+        case .projects: "集中查看关联资源与任务，确认后启动项目"
+        case .toolbox: "格式化 JSON、换算时间戳与转换 URL 编码"
         case .terminal: "本地 Shell 与 SSH 会话"
         case .runner: "管理命令任务与后台服务"
         case .pythonEnvironments: "创建环境与管理依赖包"
@@ -115,7 +121,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Codable, Transferab
         case .codexChats: "查看和删除本机 Codex 对话"
         case .servers: "管理主机、凭据与 Xen 集群"
         case .remoteFiles: "浏览目录与传输文件"
-        case .fileSync: "同步本机与服务器目录"
+        case .fileSync: "从服务器同步到 Mac"
         case .autoArchive: "按规则整理文件与目录"
         case .archiveCleaner: "移除 ZIP 中的 macOS 元数据文件"
         case .developer: "编辑本机域名与 IP 映射"
@@ -132,6 +138,8 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Codable, Transferab
 
     private var aliases: String {
         switch self {
+        case .projects: "project 工作空间 项目启动"
+        case .toolbox: "JSON 格式化 压缩 校验 Unix timestamp 时间 日期 百分号 编解码 encode decode"
         case .developer: "开发工具 DNS hosts"
         case .appRepair: "quarantine 签名 隔离"
         case .servers: "SSH Xen 虚拟机 集群"

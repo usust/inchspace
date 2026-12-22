@@ -10,11 +10,15 @@ struct LocalToolSearchField: View {
     var findTitle: String?
     var onCancel: (() -> Void)?
     var onSubmit: (() -> Void)?
+    var onMove: ((Int) -> Bool)?
+    var typeToSearch = false
+    var literalInput = false
     @State private var localRequest = 0
 
     var body: some View {
         let field = NativeSearchField(prompt: prompt, text: $text, focusRequest: focusRequest + localRequest,
-                                      endEditingRequest: endEditingRequest, onCancel: onCancel, onSubmit: onSubmit)
+                                      endEditingRequest: endEditingRequest, onCancel: onCancel, onSubmit: onSubmit,
+                                      onMove: onMove, typeToSearch: typeToSearch, literalInput: literalInput)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: 300)
         if let findTitle {
@@ -32,11 +36,27 @@ private struct NativeSearchField: NSViewRepresentable {
     let endEditingRequest: Int
     let onCancel: (() -> Void)?
     let onSubmit: (() -> Void)?
+    let onMove: ((Int) -> Bool)?
+    let typeToSearch: Bool
+    let literalInput: Bool
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeNSView(context: Context) -> SearchField {
         let field = SearchField()
+        if literalInput {
+            // Replacing NSSearchField's default cell also replaces its editing defaults.
+            field.cell = LiteralSearchCell(textCell: "")
+            field.isEditable = true
+            field.isSelectable = true
+            field.isBezeled = true
+            field.bezelStyle = .roundedBezel
+            field.usesSingleLineMode = true
+            field.font = .systemFont(ofSize: NSFont.systemFontSize)
+            field.isAutomaticTextCompletionEnabled = false
+            field.maximumRecents = 0
+            field.recentsAutosaveName = nil
+        }
         field.delegate = context.coordinator
         field.target = context.coordinator
         field.action = #selector(Coordinator.searchChanged(_:))
@@ -51,7 +71,8 @@ private struct NativeSearchField: NSViewRepresentable {
         field.placeholderString = prompt
         field.setAccessibilityLabel(prompt)
         field.toolTip = prompt
-        if field.stringValue != text { field.stringValue = text }
+        if field.stringValue != text, (field.currentEditor() as? NSTextView)?.hasMarkedText() != true { field.stringValue = text }
+        field.typeToSearch = typeToSearch && field.isEnabled
         if context.coordinator.lastEndRequest != endEditingRequest {
             context.coordinator.lastEndRequest = endEditingRequest
             if field.currentEditor() != nil { field.window?.makeFirstResponder(nil) }
@@ -62,6 +83,10 @@ private struct NativeSearchField: NSViewRepresentable {
             context.coordinator.lastRequest = focusRequest
             field.requestFocus()
         }
+    }
+
+    static func dismantleNSView(_ field: SearchField, coordinator: Coordinator) {
+        field.typeToSearch = false
     }
 
     final class Coordinator: NSObject, NSSearchFieldDelegate {
@@ -81,6 +106,8 @@ private struct NativeSearchField: NSViewRepresentable {
 
         func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
             guard control.isEnabled, !textView.hasMarkedText() else { return false }
+            if command == #selector(NSResponder.moveDown(_:)), let move = parent.onMove { return move(1) }
+            if command == #selector(NSResponder.moveUp(_:)), let move = parent.onMove { return move(-1) }
             if command == #selector(NSResponder.cancelOperation(_:)), let cancel = parent.onCancel {
                 cancel()
                 return true
@@ -91,8 +118,33 @@ private struct NativeSearchField: NSViewRepresentable {
         }
     }
 
+    final class LiteralSearchCell: NSSearchFieldCell {
+        private lazy var editor = LiteralFieldEditor(allowsUndo: false)
+        override func fieldEditor(for controlView: NSView) -> NSTextView? { editor }
+    }
+
     final class SearchField: NSSearchField {
         private var pendingFocus = false
+        private var monitor: Any?
+        var typeToSearch = false {
+            didSet {
+                guard oldValue != typeToSearch else { return }
+                if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
+                if typeToSearch {
+                    // Move focus before dispatch so AppKit and the active input method handle the original keystroke.
+                    monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                        guard let self, let window, event.window === window, window.isKeyWindow,
+                              window.attachedSheet == nil, !isHiddenOrHasHiddenAncestor,
+                              !(window.firstResponder is NSTextView), !(window.firstResponder is NSTextField),
+                              event.modifierFlags.intersection([.command, .control, .option, .function]).isEmpty,
+                              event.charactersIgnoringModifiers?.first?.isLetter == true || event.charactersIgnoringModifiers?.first?.isNumber == true
+                        else { return event }
+                        self.requestFocus()
+                        return event
+                    }
+                }
+            }
+        }
 
         func requestFocus() {
             pendingFocus = true

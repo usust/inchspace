@@ -21,6 +21,7 @@ struct ServerEditorView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var manager: ServerManager
     let originalServer: Server?
+    let dependencies: ServerDependencies
     let onSave: (Server) -> Void
 
     @State private var step: Step = .basic
@@ -30,9 +31,12 @@ struct ServerEditorView: View {
     @State private var usesEmptyPassword = false
     @State private var tagText = ""
     @State private var errorMessage: String?
+    @State private var changeReview: ServerImpactReview?
+    @State private var confirmedChange = false
 
-    init(manager: ServerManager, server: Server?, onSave: @escaping (Server) -> Void) {
+    init(manager: ServerManager, server: Server?, dependencies: ServerDependencies = .init(), onSave: @escaping (Server) -> Void) {
         self.manager = manager
+        self.dependencies = dependencies
         originalServer = server
         self.onSave = onSave
         let credentialID = server?.credentialID ?? UUID()
@@ -45,11 +49,25 @@ struct ServerEditorView: View {
         VStack(spacing: 0) {
             header
             formContent
+            if let errorMessage {
+                AppBanner(errorMessage, severity: .error).padding([.horizontal, .bottom], AppTokens.compactMargin)
+            }
             Divider().opacity(0.5)
             footer
         }
         .frame(width: AppTokens.sheetWide, height: 515)
         .onAppear { credential.serverID = server.id }
+        .sheet(item: $changeReview, onDismiss: {
+            guard confirmedChange else { return }
+            confirmedChange = false
+            commit()
+        }) { review in
+            // Never navigate away from an unsaved server draft, including credential fields.
+            ServerImpactSheet(review: review, servers: manager.servers, dependencies: dependencies) {
+                confirmedChange = true
+                changeReview = nil
+            }
+        }
     }
 
     private var header: some View {
@@ -77,9 +95,6 @@ struct ServerEditorView: View {
                 case .basic: basicForm
                 case .authentication: authenticationForm
                 case .advanced: advancedForm
-                }
-                if let errorMessage {
-                    AppBanner(errorMessage, severity: .error)
                 }
             }
             .padding(AppTokens.compactMargin)
@@ -266,19 +281,28 @@ struct ServerEditorView: View {
 
     private func save() {
         guard validateAllSteps() else { return }
+        if let originalServer, originalServer.savedConnection(in: [server]) == nil,
+           !dependencies.impact(of: [originalServer], in: manager.servers).isEmpty {
+            changeReview = ServerImpactReview(targets: [originalServer], action: .change(server))
+            return
+        }
+        commit()
+    }
+
+    private func commit() {
         server.updatedAt = Date()
         credential.serverID = server.id
-        let names = tagText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        server.tagIDs = names.compactMap { manager.tag(named: $0)?.id }
-        if originalServer == nil {
-            manager.add(server, credential: credential, password: password)
-        } else {
-            let wasPasswordAuthentication = originalServer.flatMap(manager.credential)?.authentication == .password
-            let updatedPassword: String? = usesEmptyPassword ? "" : (password.isEmpty && wasPasswordAuthentication ? nil : password)
-            manager.update(server, credential: credential, password: updatedPassword)
+        let names = tagText.split(separator: ",").map(String.init)
+        let wasPasswordAuthentication = originalServer.flatMap(manager.credential)?.authentication == .password
+        let updatedPassword: String? = usesEmptyPassword ? "" : (password.isEmpty && wasPasswordAuthentication ? nil : password)
+        do {
+            let saved = try manager.saveServer(server, credential: credential, password: updatedPassword,
+                                               adding: originalServer == nil, tagNames: names)
+            onSave(saved)
+            dismiss()
+        } catch {
+            errorMessage = error.localizedDescription
         }
-        onSave(server)
-        dismiss()
     }
 
     private func validateAllSteps() -> Bool {

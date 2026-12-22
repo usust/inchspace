@@ -238,6 +238,37 @@ final class RemoteFileViewModelTests: XCTestCase {
         XCTAssertEqual(model.transfers.transfers.first?.state, .cancelled)
     }
 
+    func testInvalidNameKeepsPromptOpenAndDoesNotSilentlyTrimOrCreate() throws {
+        let model = try makeModel()
+        model.promptForNewDirectory(isLocal: true)
+        var prompt = try XCTUnwrap(model.fileNamePrompt)
+        for name in ["", " ", ".", "..", " padded", "padded ", "a/b", "a\nb", "a\0b", "a\tb", String(repeating: "a", count: 256)] {
+            prompt.name = name
+            XCTAssertNotNil(prompt.validationError, name)
+            model.applyFileNamePrompt(prompt)
+            XCTAssertEqual(model.fileNamePrompt?.id, prompt.id)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["remote"])
+        prompt.name = ".中文 目录"
+        XCTAssertNil(prompt.validationError)
+        XCTAssertNotNil(prompt.notice)
+        model.applyFileNamePrompt(prompt)
+        XCTAssertNil(model.fileNamePrompt)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appending(path: prompt.name).path))
+    }
+
+    func testRemoteNameLimitsUseUTF8AndAllowUnixNames() {
+        var prompt = FileNamePrompt(kind: .createDirectory, isLocal: false, item: nil, name: String(repeating: "名", count: 85))
+        XCTAssertNil(prompt.validationError)
+        prompt.name += "a"
+        XCTAssertNotNil(prompt.validationError)
+        prompt.name = "12:30"
+        XCTAssertNil(prompt.validationError)
+        prompt.name = ".env"
+        XCTAssertNil(prompt.validationError)
+        XCTAssertNotNil(prompt.notice)
+    }
+
     func testDisconnectClearsRemotePromptsAndIgnoresLateRename() throws {
         let model = try makeModel()
         let file = item("before.txt")

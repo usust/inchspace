@@ -5,21 +5,24 @@ import SwiftUI
     let id = UUID()
     let recordID: UUID?
     let query: String?
-    /// Only direct questions are bound to the unlock in effect when the user pressed Send.
+    /// A direct request may start before the local vault has opened. Once started it is never replayed.
+    let requiresAssistant: Bool
     let unlockID: UUID?
     private(set) var started = false
 
-    /// The toolbar key is the only entry point for a free-form local search.
+    /// The toolbar key and an ambiguous request can open a blank local search.
     init() {
         recordID = nil
         query = nil
         unlockID = nil
+        requiresAssistant = false
     }
 
-    init(query: String, recordID: UUID? = nil, unlockID: UUID? = nil) {
+    init(query: String, recordID: UUID? = nil, unlockID: UUID? = nil, requiresAssistant: Bool = false) {
         self.recordID = recordID
         self.query = query
         self.unlockID = unlockID
+        self.requiresAssistant = requiresAssistant
     }
 
     /// Keep the site for explicit retries. Remounting the card must not replay a search.
@@ -56,6 +59,7 @@ import SwiftUI
     /// A direct lookup must match the *whole* user question. Never use a model-supplied
     /// substring here. Free-form requests go through the usual tool confirmation.
     static func directSite(in question: String) -> String? {
+        let question = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let name = siteName(in: question), !question.contains(where: \.isNewline) else { return nil }
         let site = String(name)
         let suffix = question[name.endIndex...]
@@ -75,6 +79,29 @@ import SwiftUI
               !["不", "别", "如何", "怎么", "什么是", "修改", "更改", "重置", "重设", "设置", "删除", "生成", "忘记",
                 "找回", "解释", "翻译", "假设", "举例", "查", "和", "或", "的"].contains(where: site.contains) else { return nil }
         return site
+    }
+
+    /// Ambiguous questions can open a blank local search, but mustn't supply search terms automatically.
+    static func needsChoice(_ text: String, assistantEnabled: Bool) -> Bool {
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard value.contains("密码") || value.contains("password") else { return false }
+        if directSite(in: value) != nil { return !assistantEnabled }
+        // A second clause asking how to change a password must not obscure a lookup
+        // in the first one. Only the entire single-site request may start a search.
+        let clauses = value.split { $0.isNewline || "，,。！？!?；;".contains($0) }
+        if clauses.count > 1 && clauses.contains(where: { directSite(in: String($0)) != nil }) { return true }
+        if !["不要查", "别查", "不用查", "不要显示", "不要复制"].contains(where: value.contains),
+           ["帮我查", "查一下", "帮我找", "帮我复制", "帮我显示", "show my", "find my", "look up my"].contains(where: value.contains) {
+            return true
+        }
+        if value.contains("密码") && ["怎么查", "如何查", "怎么找", "如何找"].contains(where: value.contains),
+           !["找回", "修改", "重设", "重置"].contains(where: value.contains) { return true }
+        if ["如何", "怎么", "重置", "修改", "重设", "更改", "设置", "生成", "不要查", "别查", "什么是", "解释", "翻译",
+            "how to", "how do", "reset password", "change password", "generate password", "what is a password"].contains(where: value.contains) {
+            return false
+        }
+        return ["查", "我的", "多少", "密码是", "的密码", "登录密码", "显示", "复制", "bitwarden", "密码库",
+                "my password", "password for", "find ", "show ", "what's my", "what is my"].contains(where: value.contains)
     }
 
     static func keyword(suggested: String?, in question: String) -> String? {
@@ -108,12 +135,13 @@ struct AIChatBitwardenCard: View {
     let lookup: BitwardenChatLookup
     let chat: AIChatSession
     @Environment(BitwardenStore.self) private var store
-    @FocusState private var searchFocused: Bool
+    @State private var searchRequest = 0
     @State private var hostID = UUID()
     @State private var visibleCount = 3
 
     private var ready: Bool { store.hostID == hostID && store.phase == .ready && store.activity == nil }
-    private var enabled: Bool { lookup.unlockID == nil || chat.assistantEnabled }
+    private var enabled: Bool { !lookup.requiresAssistant || chat.assistantEnabled }
+    private var ownsHost: Bool { store.hostID == hostID }
     // A lock or expired session should leave the unlock prompt visible, but the
     // original direct request cannot run automatically in a different session.
     private var sameUnlock: Bool { lookup.unlockID == nil || lookup.unlockID == store.unlockID }
@@ -121,10 +149,13 @@ struct AIChatBitwardenCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: AppTokens.rowGap) {
             header
-            if store.phase == .ready {
+            if !ownsHost {
+                Label("正在另一窗口查询，切回此窗口即可继续。", systemImage: "lock.shield")
+                    .foregroundStyle(.secondary)
+            } else if store.phase == .ready {
                 if lookup.query == nil { search }
                 BitwardenFeedback(store: store)
-                if store.hostID == hostID, let items = store.results {
+                if let items = store.results {
                     results(items)
                 } else if let query = lookup.query, ready, lookup.started || !sameUnlock {
                     Button("重新查询「\(query)」", systemImage: "arrow.clockwise") { store.search(for: query) }
@@ -144,17 +175,13 @@ struct AIChatBitwardenCard: View {
         .onChange(of: enabled, initial: true) { _, enabled in
             if !enabled, chat.bitwardenLookup === lookup { chat.bitwardenLookup = nil }
         }
-        .onChange(of: ready, initial: true) { _, ready in
-            guard ready, enabled, sameUnlock, chat.bitwardenLookup === lookup, lookup.start() else { return }
-            if let query = lookup.query {
-                store.search(for: query)
-            } else {
-                // Allow the conversation composer to relinquish first responder first.
-                Task { @MainActor in
-                    await Task.yield()
-                    if chat.bitwardenLookup === lookup { searchFocused = true }
-                }
-            }
+        .task(id: ready) {
+            // Starting a search changes readiness. Let the host finish attaching and
+            // the composer relinquish focus before starting this one-shot request.
+            await Task.yield()
+            guard !Task.isCancelled, ready, enabled, sameUnlock, chat.bitwardenLookup === lookup, lookup.start() else { return }
+            if let query = lookup.query { store.search(for: query) }
+            else { searchRequest += 1 }
         }
     }
 
@@ -162,11 +189,12 @@ struct AIChatBitwardenCard: View {
         HStack(spacing: AppTokens.inlineGap) {
             Image(systemName: "lock.shield.fill").font(.title3).foregroundStyle(Color.accentColor)
             Text("Bitwarden").font(.headline)
-            Text("仅本机").font(.caption).foregroundStyle(.secondary)
+            Text(store.automaticUnlock ? "本机自动解锁" : "仅本机").font(.caption).foregroundStyle(.secondary)
                 .padding(.horizontal, 7).padding(.vertical, 3).background(AppTokens.surfaceHover, in: Capsule())
                 .help("登录信息仅在本机显示，不会写入聊天记录或发给模型。")
             Spacer(minLength: 0)
-            if store.phase == .ready {
+            if ownsHost && store.phase == .ready {
+                BitwardenUnlockOptions(store: store)
                 if let query = lookup.query {
                     Button("同步后重查", systemImage: "arrow.triangle.2.circlepath") {
                         store.search(for: query, syncFirst: true)
@@ -175,7 +203,7 @@ struct AIChatBitwardenCard: View {
                     .accessibilityIdentifier("aiChat.bitwarden.refresh")
                 }
                 Button("锁定", systemImage: "lock", action: store.lock)
-                    .help("锁定密码库并清除当前结果")
+                    .help(store.lockHelp)
                     .accessibilityIdentifier("aiChat.bitwarden.lock")
             }
             Button("收起查询", systemImage: "xmark") { chat.bitwardenLookup = nil }
@@ -188,9 +216,8 @@ struct AIChatBitwardenCard: View {
     private var search: some View {
         @Bindable var store = store
         return HStack(spacing: AppTokens.inlineGap) {
-            TextField("在本机搜索网站、名称或用户名", text: $store.query)
-                .textFieldStyle(.roundedBorder).focused($searchFocused)
-                .onSubmit(store.search)
+            LocalToolSearchField(prompt: "在本机搜索网站、名称或用户名", text: $store.query, focusRequest: searchRequest,
+                                 onSubmit: store.search, literalInput: true)
                 .onChange(of: store.query) { visibleCount = 3 }
                 .accessibilityIdentifier("aiChat.bitwarden.search")
             Button("搜索", systemImage: "magnifyingglass", action: store.search)

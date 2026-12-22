@@ -3,6 +3,115 @@ import XCTest
 
 @MainActor
 final class ServerManagerTests: XCTestCase {
+    func testDeleteRetryReloadsFailedServerAndRequiresFreshReview() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let persistence = ServerPersistence(fileURL: root.appending(path: "servers.json"))
+        let failed = Server(name: "失败", host: "one.invalid", user: "demo", credentialID: UUID())
+        let other = Server(name: "成功", host: "two.invalid", user: "demo", credentialID: UUID())
+        try persistence.save(ServerLibrary(servers: [failed, other]))
+        var attempts = 0
+        let store = SSHCredentialStore(storedPassword: { id in
+            if id == failed.id {
+                attempts += 1
+                if attempts == 1 { throw CocoaError(.fileWriteNoPermission) }
+            }
+            return nil
+        }, savePassword: { _, _ in XCTFail() }, deletePassword: { _ in XCTFail() })
+        let manager = ServerManager(persistence: persistence, credentialStore: store)
+        let batch = AppBatchOperation<String>()
+        var review: ServerImpactReview?
+        ServerImpactReview.delete(manager.servers, manager: manager, batch: batch, review: { review = $0 }, completed: { _ in })
+        for _ in 0..<100 where batch.running { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(batch.canRetry)
+        XCTAssertEqual(manager.servers.map(\.id), [failed.id])
+        var changed = failed
+        changed.name = "新名称"
+        manager.update(changed, credential: .init(id: changed.credentialID, serverID: changed.id, authentication: .agent), password: nil)
+        let dependent = Server(name: "关联", host: "child.invalid", user: "test", credentialID: UUID(), jumpHostID: failed.id)
+        manager.add(dependent, credential: .init(id: dependent.credentialID, serverID: dependent.id, authentication: .agent), password: nil)
+        batch.retry()
+        let next = try XCTUnwrap(review)
+        XCTAssertEqual(next.targets.map(\.name), [changed.name])
+        let impact = ServerDependencies().impact(of: next.targets, in: manager.servers)
+        XCTAssertEqual(impact.items.map(\.id), [.server(dependent.id)])
+        XCTAssertFalse(batch.running)
+        XCTAssertEqual(manager.servers.count, 2)
+    }
+
+    func testConnectionChangeReportsTasksAndJumpDependentsWithoutModifyingEither() throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let gateway = Server(name: "网关", host: "gateway.invalid", user: "test", credentialID: UUID())
+        let child = Server(name: "内部主机", host: "child.invalid", user: "test", credentialID: UUID(), jumpHostID: gateway.id)
+        let sync = FileSyncStore(fileURL: root.appending(path: "sync.json"))
+        let task = FileSyncTask(name: "资料", serverID: gateway.id, remotePath: "/fixture", localPath: root.path, localBookmark: Data([1]))
+        XCTAssertTrue(sync.save(task))
+        let dependencies = ServerDependencies(sync: sync)
+        let impact = dependencies.impact(of: [gateway], in: [gateway, child])
+        XCTAssertEqual(impact.items.map(\.name), [task.name, child.name])
+        XCTAssertEqual(impact.items.map(\.id), [.sync(task.id), .server(child.id)])
+        XCTAssertEqual(impact.enabledCount, 1)
+        XCTAssertTrue(impact.warning(deleting: true).contains("不会自动改绑"))
+        XCTAssertTrue(impact.warning(deleting: false).contains("新地址"))
+        XCTAssertEqual(dependencies.impact(of: [gateway, child], in: [gateway, child]).items.map(\.id), [.sync(task.id)])
+        XCTAssertTrue(dependencies.impact(of: [child], in: [gateway, child]).isEmpty)
+        XCTAssertEqual(sync.tasks, [task])
+    }
+
+    func testImpactSearchKeepsEveryObjectAndOnlyRequestsReadOnlyRoutes() throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let gateway = Server(name: "跳板", host: "gateway.invalid", user: "test", credentialID: UUID())
+        let servers = (1...6).map { index in
+            Server(name: "同名站点", host: "host-\(index).invalid", user: "test", credentialID: UUID(), jumpHostID: gateway.id)
+        }
+        let sync = FileSyncStore(fileURL: root.appending(path: "sync.json"))
+        for index in 1...7 {
+            let task = FileSyncTask(name: "资源 \(index)", serverID: gateway.id, remotePath: "/src/\(index)",
+                                    localPath: root.appending(path: "dst-\(index)").path, localBookmark: Data([1]), enabled: index < 5)
+            XCTAssertTrue(sync.save(task))
+        }
+        let original = sync.tasks
+        let dependencies = ServerDependencies(sync: sync)
+        let impact = dependencies.impact(of: [gateway], in: [gateway] + servers)
+        XCTAssertEqual(impact.items.count, 13)
+        XCTAssertEqual(impact.enabledCount, 4)
+        XCTAssertEqual(impact.filtered(by: "跳板 HOST-6").map(\.id), [.server(servers[5].id)])
+        let last = try XCTUnwrap(original.first { $0.remotePath == "/src/7" })
+        XCTAssertEqual(impact.filtered(by: "已暂停 dst-7").map(\.id), [.sync(last.id)])
+        XCTAssertTrue(impact.filtered(by: "不存在").isEmpty)
+        XCTAssertEqual(impact.filtered(by: " "), impact.items)
+        let edit = UUID(), transfer = UUID()
+        var routes: [WorkspaceEntry.Target] = []
+        for location in [ServerImpactItem.Location.sync(last.id), .server(servers[5].id), .document(edit), .transfer(transfer)] {
+            dependencies.locate(location) { routes.append($0) }
+        }
+        XCTAssertEqual(routes, [.sync(last.id), .server(servers[5].id), .document(edit), .transfer(transfer)])
+        XCTAssertEqual(original, sync.tasks)
+        XCTAssertTrue(sync.running.isEmpty)
+        XCTAssertNil(sync.requestedReview)
+    }
+
+    func testChangingServerShowsLocalDeletionRiskForEnabledSyncOnly() throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let server = Server(name: "演示", host: "fixture.invalid", user: "test", credentialID: UUID())
+        let sync = FileSyncStore(fileURL: root.appending(path: "sync.json"))
+        let enabled = FileSyncTask(name: "同步", serverID: server.id, remotePath: "/data", localPath: root.appending(path: "data").path,
+                                   localBookmark: Data([1]), deletesLocalFiles: true, historyPolicy: .init())
+        var paused = enabled.duplicateDraft
+        paused.localPath = root.appending(path: "paused").path
+        paused.localBookmark = Data([2]); paused.enabled = false
+        XCTAssertTrue(sync.save(enabled))
+        XCTAssertTrue(sync.save(paused))
+        let impact = ServerDependencies(sync: sync).impact(of: [server], in: [server])
+        XCTAssertEqual(impact.deletionCount, 1)
+        XCTAssertTrue(impact.warning(deleting: false).contains("删除新地址上不存在的本地文件"))
+        XCTAssertFalse(impact.warning(deleting: true).contains("新地址"))
+        XCTAssertEqual(impact.filtered(by: "历史版本已开启").count, 2)
+    }
+
     func testQuickConnectParsesCommandsAndAddressesWithoutExecutingShellText() throws {
         for input in ["ssh admin@example.test -p 2222", "ssh -p2222 admin@example.test", "ssh://admin@example.test:2222"] {
             let address = try XCTUnwrap(QuickSSHAddress(input))
@@ -37,6 +146,168 @@ final class ServerManagerTests: XCTestCase {
         do { try await manager.apply(.delete, to: servers[0]); XCTFail("Expected failure") } catch { }
         XCTAssertEqual(manager.servers.map(\.id), servers.map(\.id))
         XCTAssertTrue(manager.isFavorite(servers[0]))
+    }
+
+    func testFailedServerWriteRestoresEmptyPasswordAndRemovesNewCredential() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let persistence = ServerPersistence(fileURL: root.appendingPathComponent("servers.json"))
+        let credential = SSHCredential(serverID: UUID(), authentication: .password)
+        let original = Server(id: credential.serverID, name: "主机", host: "old.test", user: "test", credentialID: credential.id)
+        try persistence.save(ServerLibrary(servers: [original], credentials: [credential]))
+        var passwords = [original.id: ""]
+        let store = SSHCredentialStore(storedPassword: { passwords[$0] }, savePassword: { passwords[$1] = $0 },
+                                       deletePassword: { passwords[$0] = nil })
+        let manager = ServerManager(persistence: persistence, credentialStore: store)
+        let initial = manager.servers
+        let backup = root.appendingPathComponent("saved.json")
+        try files.moveItem(at: persistence.fileURL, to: backup)
+        try files.createDirectory(at: persistence.fileURL, withIntermediateDirectories: false)
+
+        var edited = original
+        edited.host = "new.test"
+        manager.update(edited, credential: credential, password: "replacement")
+        XCTAssertNotNil(manager.presentedError)
+        XCTAssertEqual(manager.servers, initial)
+        XCTAssertEqual(passwords, [original.id: ""])
+
+        let another = SSHCredential(serverID: UUID(), authentication: .password)
+        let added = Server(id: another.serverID, name: "新主机", host: "another.test", user: "test", credentialID: another.id)
+        manager.presentedError = nil
+        manager.add(added, credential: another, password: "new")
+        XCTAssertNotNil(manager.presentedError)
+        XCTAssertEqual(manager.servers, initial)
+        XCTAssertEqual(manager.credentials, [credential])
+        XCTAssertEqual(passwords, [original.id: ""])
+
+        try files.removeItem(at: persistence.fileURL)
+        try files.moveItem(at: backup, to: persistence.fileURL)
+        manager.update(edited, credential: credential, password: "replacement")
+        XCTAssertEqual(try persistence.loadOrMigrate().servers.map(\.host), [edited.host])
+        XCTAssertEqual(passwords, [original.id: "replacement"])
+    }
+
+    func testFailedPasswordUpdateLeavesOriginalServerAndCredentialUntouched() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let persistence = ServerPersistence(fileURL: root.appendingPathComponent("servers.json"))
+        var credential = SSHCredential(serverID: UUID(), authentication: .agent)
+        var server = Server(id: credential.serverID, name: "主机", host: "old.test", user: "test", credentialID: credential.id)
+        try persistence.save(ServerLibrary(servers: [server], credentials: [credential]))
+        let store = SSHCredentialStore(storedPassword: { _ in nil }, savePassword: { _, _ in throw CocoaError(.fileWriteNoPermission) },
+                                       deletePassword: { _ in XCTFail("未写入密码时不应删除已有记录") })
+        let manager = ServerManager(persistence: persistence, credentialStore: store)
+        server.host = "new.test"
+        credential.authentication = .password
+        manager.update(server, credential: credential, password: "new")
+
+        XCTAssertNotNil(manager.presentedError)
+        let original = try persistence.loadOrMigrate()
+        XCTAssertEqual(original.servers.first?.host, "old.test")
+        XCTAssertEqual(manager.servers, original.servers)
+        XCTAssertEqual(manager.credentials, original.credentials)
+    }
+
+    func testUnreadableServerLibraryCannotBeOverwrittenByAddingServer() throws {
+        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let damaged = Data("{\"servers\":[".utf8)
+        try damaged.write(to: fileURL)
+        let store = SSHCredentialStore(storedPassword: { _ in XCTFail(); return nil },
+                                       savePassword: { _, _ in XCTFail() }, deletePassword: { _ in XCTFail() })
+        let manager = ServerManager(persistence: ServerPersistence(fileURL: fileURL), credentialStore: store)
+        XCTAssertNotNil(manager.presentedError)
+        manager.presentedError = nil
+        let credential = SSHCredential(serverID: UUID(), authentication: .password)
+        let server = Server(id: credential.serverID, name: "主机", host: "new.test", user: "test", credentialID: credential.id)
+        manager.add(server, credential: credential, password: "test")
+        XCTAssertNotNil(manager.presentedError)
+        XCTAssertTrue(manager.servers.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: fileURL), damaged)
+    }
+
+    func testEditorKeepsTagsAndCredentialsUnchangedOnKeychainReadFailureThenRetries() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let persistence = ServerPersistence(fileURL: root.appendingPathComponent("servers.json"))
+        let tag = ServerTag(name: "Linux")
+        try persistence.save(ServerLibrary(tags: [tag]))
+        let credential = SSHCredential(serverID: UUID(), authentication: .password)
+        let server = Server(id: credential.serverID, name: "主机", host: "example.test", user: "test", credentialID: credential.id)
+        var reads = 0
+        var writes = 0
+        let store = SSHCredentialStore(storedPassword: { _ in
+            reads += 1
+            if reads == 1 { throw CocoaError(.fileReadNoPermission) }
+            return nil
+        }, savePassword: { _, _ in writes += 1 }, deletePassword: { _ in XCTFail() })
+        let manager = ServerManager(persistence: persistence, credentialStore: store)
+        let names = [" linux ", "新标签", "Linux", " "]
+        XCTAssertThrowsError(try manager.saveServer(server, credential: credential, password: "test", adding: true, tagNames: names))
+        XCTAssertEqual(writes, 0)
+        XCTAssertTrue(manager.servers.isEmpty)
+        XCTAssertEqual(manager.tags, [tag])
+        XCTAssertEqual(try persistence.loadOrMigrate().tags, [tag])
+        XCTAssertNil(manager.presentedError, "编辑失败应由编辑器直接显示，不应在关闭后再弹出提示")
+
+        let saved = try manager.saveServer(server, credential: credential, password: "test", adding: true, tagNames: names)
+        let loaded = try persistence.loadOrMigrate()
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(writes, 1)
+        XCTAssertEqual(loaded.tags.map(\.name), ["Linux", "新标签"])
+        XCTAssertEqual(loaded.tags, manager.tags)
+        XCTAssertEqual(saved.tagIDs, loaded.tags.map(\.id))
+        XCTAssertEqual(loaded.servers.first?.tagIDs, saved.tagIDs)
+        XCTAssertEqual(manager.servers, [saved])
+    }
+
+    func testFailedPasswordRollbackWarnsAboutKeychainWithoutExposingPasswords() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let persistence = ServerPersistence(fileURL: root.appendingPathComponent("servers.json"))
+        let credential = SSHCredential(serverID: UUID(), authentication: .password)
+        var server = Server(id: credential.serverID, name: "主机", host: "old.test", user: "test", credentialID: credential.id)
+        try persistence.save(ServerLibrary(servers: [server], credentials: [credential]))
+        var writes = 0
+        let store = SSHCredentialStore(storedPassword: { _ in "old-value" }, savePassword: { password, _ in
+            writes += 1
+            if password == "old-value" { throw ServerPresentedError(password) }
+        }, deletePassword: { _ in XCTFail() })
+        let manager = ServerManager(persistence: persistence, credentialStore: store)
+        try files.removeItem(at: persistence.fileURL)
+        try files.createDirectory(at: persistence.fileURL, withIntermediateDirectories: false)
+        server.host = "new.test"
+        manager.update(server, credential: credential, password: "new-value")
+        XCTAssertEqual(writes, 2)
+        XCTAssertEqual(manager.servers.first?.host, "old.test")
+        let message = try XCTUnwrap(manager.presentedError?.message)
+        XCTAssertTrue(message.contains("未能恢复钥匙串"))
+        XCTAssertFalse(message.contains("old-value"))
+        XCTAssertFalse(message.contains("new-value"))
+    }
+
+    func testPasswordDeleteFailureLeavesServerAvailableForRetry() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let persistence = ServerPersistence(fileURL: root.appendingPathComponent("servers.json"))
+        let credential = SSHCredential(serverID: UUID(), authentication: .password)
+        let server = Server(id: credential.serverID, name: "主机", host: "example.test", user: "test", credentialID: credential.id)
+        try persistence.save(ServerLibrary(servers: [server], credentials: [credential]))
+        var attempts = 0
+        let store = SSHCredentialStore(storedPassword: { _ in "" }, savePassword: { _, _ in XCTFail() }, deletePassword: { _ in
+            attempts += 1
+            if attempts == 1 { throw CocoaError(.fileWriteNoPermission) }
+        })
+        let manager = ServerManager(persistence: persistence, credentialStore: store)
+        do { try await manager.apply(.delete, to: server); XCTFail() } catch {}
+        XCTAssertEqual(manager.servers.first?.id, server.id)
+        XCTAssertEqual(try persistence.loadOrMigrate().servers.first?.id, server.id)
+        try await manager.apply(.delete, to: server)
+        XCTAssertEqual(attempts, 2)
+        XCTAssertTrue(manager.servers.isEmpty)
+        XCTAssertTrue(try persistence.loadOrMigrate().servers.isEmpty)
     }
 
     func testBatchDuplicateRetriesOnlyFailedServerAndRollsBackItsCredential() async throws {

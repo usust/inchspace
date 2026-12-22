@@ -295,7 +295,7 @@ final class BitwardenStoreTests: XCTestCase {
         XCTAssertEqual(store.phase, .ready)
     }
 
-    func testSyncAndSessionExpiryRemoveSelectionAndPassword() async throws {
+    func testSyncRefreshesQueryWithoutPasswordReadAndExpiryLocks() async throws {
         let store = makeStore()
         try await unlock(store)
         try await find(store)
@@ -305,14 +305,35 @@ final class BitwardenStoreTests: XCTestCase {
         XCTAssertNil(store.revealed)
         store.sync()
         try await waitFor { store.notice != nil }
-        XCTAssertNil(store.selected)
-        XCTAssertNil(store.results)
+        XCTAssertEqual(store.selected, fixture.first)
+        XCTAssertEqual(store.results, [fixture.first])
+        XCTAssertEqual(fixture.searches, 2)
+        XCTAssertNil(store.revealed)
+        XCTAssertEqual(fixture.reads.count, 1)
         try await find(store, query: "expired")
         XCTAssertEqual(store.error, .locked)
         XCTAssertEqual(store.phase, .locked)
         XCTAssertNil(store.unlockID)
         XCTAssertTrue(store.query.isEmpty)
         XCTAssertEqual(fixture.locks, 1)
+    }
+
+    func testSyncSkipsUnsubmittedTextAndChangedQuery() async throws {
+        let store = makeStore()
+        defer { store.lock() }
+        try await unlock(store)
+        store.query = "demo"
+        store.sync()
+        try await waitFor { store.activity == nil }
+        XCTAssertEqual(fixture.searches, 0)
+        try await find(store, query: "absent")
+        XCTAssertEqual(store.results, [])
+        fixture.onSync = { [weak store] in store?.query = "both" }
+        store.sync()
+        try await waitFor { store.activity == nil }
+        XCTAssertNil(store.results)
+        XCTAssertEqual(fixture.searches, 1)
+        XCTAssertTrue(fixture.reads.isEmpty)
     }
 
     func testLeavingThePageClearsLocalFieldsButKeepsTheSessionUntilManualLock() async throws {

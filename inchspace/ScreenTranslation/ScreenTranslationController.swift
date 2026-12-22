@@ -6,11 +6,34 @@ import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
+struct TranslationShortcuts: Codable, Equatable {
+    enum Action: String, CaseIterable { case capture = "截图翻译", selection = "划词翻译" }
+
+    var capture = AppGlobalShortcut(keyCode: UInt32(kVK_ANSI_S), modifiers: UInt32(controlKey | optionKey), keyLabel: "S")
+    var selection = AppGlobalShortcut(keyCode: UInt32(kVK_ANSI_D), modifiers: UInt32(controlKey | optionKey), keyLabel: "D")
+
+    subscript(_ action: Action) -> AppGlobalShortcut {
+        get { action == .capture ? capture : selection }
+        set { if action == .capture { capture = newValue } else { selection = newValue } }
+    }
+
+    func conflict(_ shortcut: AppGlobalShortcut, for action: Action, global: AppGlobalShortcut?) -> String? {
+        guard shortcut.hasActivationModifier else { return "请同时按下 ⌘、⌥ 或 ⌃ 中的至少一个键。" }
+        if shortcut.opensLaunchpadInApp { return "该快捷键已用于应用内打开启动台。" }
+        if let global, shortcut.usesSameKeys(as: global) { return "该快捷键已用于唤起寸空间。" }
+        let other: Action = action == .capture ? .selection : .capture
+        return shortcut.usesSameKeys(as: self[other]) ? "该快捷键已用于\(other.rawValue)。" : nil
+    }
+}
+
 @MainActor
 final class ScreenTranslationController: NSObject, ObservableObject, NSWindowDelegate {
     static let shared = ScreenTranslationController()
-    static let captureShortcut = AppGlobalShortcut(keyCode: UInt32(kVK_ANSI_S), modifiers: UInt32(controlKey | optionKey), keyLabel: "S")
-    static let selectionShortcut = AppGlobalShortcut(keyCode: UInt32(kVK_ANSI_D), modifiers: UInt32(controlKey | optionKey), keyLabel: "D")
+    static var captureShortcut: AppGlobalShortcut { shared.shortcuts.capture }
+    static var selectionShortcut: AppGlobalShortcut { shared.shortcuts.selection }
+    private static let shortcutsKey = "translation.shortcuts"
+    private let defaults: UserDefaults
+    @Published private(set) var shortcuts = TranslationShortcuts()
 
     private let captureKey = GlobalHotKeyManager(identifier: 2)
     private let selectionKey = GlobalHotKeyManager(identifier: 3)
@@ -20,6 +43,31 @@ final class ScreenTranslationController: NSObject, ObservableObject, NSWindowDel
     @Published private(set) var latest: ScreenTranslationJob?
     private var panel: TranslationPanel?
     private var hasStarted = false
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        super.init()
+        if let data = defaults.data(forKey: Self.shortcutsKey),
+           let value = try? JSONDecoder().decode(TranslationShortcuts.self, from: data),
+           TranslationShortcuts.Action.allCases.allSatisfy({ value.conflict(value[$0], for: $0, global: nil) == nil }) {
+            shortcuts = value
+        }
+    }
+
+    func setShortcut(_ shortcut: AppGlobalShortcut, for action: TranslationShortcuts.Action, global: AppGlobalShortcut) -> String? {
+        if let conflict = shortcuts.conflict(shortcut, for: action, global: global) { return conflict }
+        if let conflict = ToolShortcuts.shared.owner(shortcut) ?? ToolShortcuts.reserved(shortcut) {
+            return "该快捷键已用于\(conflict)。"
+        }
+        let key = action == .capture ? captureKey : selectionKey
+        if hasStarted {
+            guard key.register(shortcut) else { return "该快捷键已被系统或其他应用占用。" }
+            if action == .capture { captureKeyAvailable = true } else { selectionKeyAvailable = true }
+        }
+        shortcuts[action] = shortcut
+        if let data = try? JSONEncoder().encode(shortcuts) { defaults.set(data, forKey: Self.shortcutsKey) }
+        return nil
+    }
 
     func start() {
         guard !hasStarted else { return }
@@ -37,8 +85,8 @@ final class ScreenTranslationController: NSObject, ObservableObject, NSWindowDel
 
     func registerShortcuts() {
         guard hasStarted else { return }
-        captureKeyAvailable = captureKey.register(Self.captureShortcut)
-        selectionKeyAvailable = selectionKey.register(Self.selectionShortcut)
+        captureKeyAvailable = ToolShortcuts.reserved(shortcuts.capture) == nil && captureKey.register(shortcuts.capture)
+        selectionKeyAvailable = ToolShortcuts.reserved(shortcuts.selection) == nil && selectionKey.register(shortcuts.selection)
     }
 
     func capture() {

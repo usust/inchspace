@@ -12,27 +12,36 @@ import SwiftUI
 struct ContentView: View {
     @Environment(\.openSettings) private var openSettings
     @ObservedObject var repository: LaunchpadRepository
-    @StateObject private var runnerStore = RunnerStore()
-    @StateObject private var xenStore = XenStore()
-    @StateObject private var serverManager = ServerManager()
+    @ObservedObject var runnerStore: RunnerStore
+    @ObservedObject var xenStore: XenStore
+    @ObservedObject var serverManager: ServerManager
     @State private var quickConnectHost: String?
     @ObservedObject var terminalManager: TerminalManager
     let aiChat: AIChatStore
     @ObservedObject var remoteFiles: RemoteFileWorkspace
-    @StateObject private var fileSyncStore = FileSyncStore()
-    @StateObject private var pythonEnvironmentStore = PythonEnvironmentStore()
+    @ObservedObject var fileSyncStore: FileSyncStore
+    @ObservedObject var pythonEnvironmentStore: PythonEnvironmentStore
+    @ObservedObject var projects: ProjectStore
+    @State private var toolbox = DeveloperToolbox()
     @StateObject private var archiveModel = ArchiveViewModel.shared
     @State private var cleaningQueue = ArchiveCleaningQueue()
     @StateObject private var repairModel = AppRepairViewModel()
-    @State private var environmentService = EnvironmentVariableService()
+    let environmentService: EnvironmentVariableService
     @State private var radixCalculator = RadixCalculator()
-    @State private var pageCounts = AIChatPageCounts()
+    let pageCounts: AIChatPageCounts
     @AppStorage("navigation.destination") private var destination: SidebarDestination = .overview
     @AppStorage("settings.category") private var settingsTab: SettingsTab = .general
     @Environment(\.scenePhase) private var scenePhase
 
+    private var sources: WorkspaceSources {
+        WorkspaceSources(runner: runnerStore, servers: serverManager, sync: fileSyncStore,
+                         launchpad: repository, remote: remoteFiles, chat: aiChat,
+                         extras: projects.extras(python: pythonEnvironmentStore, chat: aiChat))
+    }
+
     var body: some View {
-        AppNavigationShell(selection: $destination, detail: detailView)
+        AppNavigationShell(selection: $destination, sources: sources, detail: detailView)
+            .environment(\.workspaceProjects, projects)
             .onReceive(NotificationCenter.default.publisher(for: .inchspaceOpenSettings)) { notification in
                 if let rawValue = notification.userInfo?["tab"] as? String,
                    let requestedTab = SettingsTab(rawValue: rawValue) {
@@ -51,10 +60,13 @@ struct ContentView: View {
                 DashboardQuickConnectView(manager: serverManager, host: quickConnectHost ?? "")
             }
             .onAppear {
+                AppVisibilityController.shared.workspaceSources = sources
                 PetAlertSink.shared.repository = repository
                 configureTerminalIntegration()
                 PetTaskSources.shared.attach(servers: serverManager, files: remoteFiles.active, chat: aiChat)
                 handlePetRequest()
+                // Replies in flight verify the identity of this executor on every event.
+                guard aiChat.toolExecutor == nil else { return }
                 aiChat.toolExecutor = AIChatToolExecutor(
                     runner: runnerStore, servers: serverManager, terminal: terminalManager, python: pythonEnvironmentStore,
                     sync: AIChatSyncTools(store: fileSyncStore, servers: serverManager),
@@ -71,8 +83,6 @@ struct ContentView: View {
             .onChange(of: remoteFiles.active.id) { _, _ in
                 PetTaskSources.shared.attach(servers: serverManager, files: remoteFiles.active, chat: aiChat)
             }
-            .onDisappear { remoteFiles.disconnectAll() }
-            .task { fileSyncStore.start(manager: serverManager) }
             .onReceive(NotificationCenter.default.publisher(for: .inchspaceCreateFileSync)) { notification in
                 let request = notification.object as? FileSyncDraftRequest
                 let serverID = request?.serverID ?? notification.object as? UUID
@@ -83,9 +93,6 @@ struct ContentView: View {
                     fileSyncStore.showsEditor = true
                 }
             }
-            .task { await runnerStore.bootstrap() }
-            .task { await xenStore.restoreConnections() }
-            .task { _ = environmentService.reloadEnvironment() }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase != .active { repository.saveImmediately() }
             }
@@ -98,6 +105,12 @@ struct ContentView: View {
             WorkspaceOverview(runner: runnerStore, servers: serverManager, sync: fileSyncStore)
         case .workspace:
             WorkbenchView(repository: repository)
+        case .projects:
+            ProjectWorkspaceView(store: projects, launchpad: repository, servers: serverManager,
+                                 runner: runnerStore, sync: fileSyncStore, python: pythonEnvironmentStore,
+                                 chat: aiChat, settings: terminalManager.aiSettings)
+        case .toolbox:
+            DeveloperToolboxView(model: toolbox)
         case .aiChat:
             AIChatView(store: aiChat, settings: terminalManager.aiSettings, bitwarden: .shared)
         case .bitwarden:
@@ -117,7 +130,10 @@ struct ContentView: View {
         case .pythonEnvironments:
             PythonEnvironmentView(store: pythonEnvironmentStore, terminalManager: terminalManager)
         case .servers:
-            ServerManagerView(manager: serverManager, xenStore: xenStore) { openSFTP($0, directory: nil) }
+            ServerManagerView(manager: serverManager, xenStore: xenStore,
+                              dependencies: ServerDependencies(sync: fileSyncStore, terminal: terminalManager, files: remoteFiles)) {
+                openSFTP($0, directory: nil)
+            }
         case .remoteFiles:
             RemoteFileView(model: remoteFiles.active, workspace: remoteFiles, serverManager: serverManager, openSSH: openSSH)
                 .id(remoteFiles.active.id)
@@ -153,9 +169,9 @@ struct ContentView: View {
         case let .tool(destination, perform):
             route = WorkspaceRoute(destination: destination, perform: perform)
         case .ssh(let host):
-            route = WorkspaceRoute(destination: .servers) { quickConnectHost = host }
+            route = WorkspaceRoute(destination: .servers, perform: { quickConnectHost = host })
         case .terminal(let directory):
-            route = WorkspaceRoute(destination: .terminal) { terminalManager.openLocalSession(directory: directory.path) }
+            route = WorkspaceRoute(destination: .terminal, perform: { terminalManager.openLocalSession(directory: directory.path) })
         case .draft(let text):
             route = WorkspaceRoute(destination: .aiChat) {
                 Task { await aiChat.preparePetDraft(text, settings: terminalManager.aiSettings) }
@@ -238,7 +254,11 @@ extension Notification.Name {
 #if DEBUG
 struct ContentView_Previews: PreviewProvider {
     static var previews: some View {
-        ContentView(repository: LaunchpadRepository(), terminalManager: TerminalManager(), aiChat: AIChatStore(), remoteFiles: RemoteFileWorkspace())
+        ContentView(repository: LaunchpadRepository(), runnerStore: RunnerStore(), xenStore: XenStore(),
+                    serverManager: ServerManager(), terminalManager: TerminalManager(), aiChat: AIChatStore(),
+                    remoteFiles: RemoteFileWorkspace(), fileSyncStore: FileSyncStore(),
+                    pythonEnvironmentStore: PythonEnvironmentStore(), projects: ProjectStore(),
+                    environmentService: EnvironmentVariableService(), pageCounts: AIChatPageCounts())
             .environmentObject(AppVisibilityController.shared)
     }
 }

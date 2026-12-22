@@ -8,6 +8,7 @@ struct SleepConfigurationView: WorkspacePage {
     @State private var message: String?
     @State private var failed = false
     @State private var confirmsChanges = false
+    @State private var confirmsReload = false
     private let times = [0, 1, 2, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180]
 
     private var changes: [String] {
@@ -29,7 +30,7 @@ struct SleepConfigurationView: WorkspacePage {
         content
         .appWindowToolbar(.sleepConfiguration, subtitle: "设置休眠和屏保启动时间") {
             if busy { ProgressView("正在处理配置").controlSize(.small) }
-            Button("重新读取", systemImage: "arrow.clockwise", action: load)
+            Button("重新读取", systemImage: "arrow.clockwise", action: requestReload)
                 .disabled(busy).help(busy ? "正在处理配置" : "读取当前休眠和屏保配置")
                 .accessibilityLabel("重新读取休眠和屏保配置")
             Button("应用配置…", systemImage: "checkmark", action: { confirmsChanges = true })
@@ -38,12 +39,16 @@ struct SleepConfigurationView: WorkspacePage {
                 .help(busy ? "正在处理配置" : changes.isEmpty ? "调整休眠或屏保时间后可应用配置" : "检查更改并应用配置")
         }
         .appCommands {
-            if !busy { AppCommand("重新读取", key: "r", modifiers: .command, action: load) }
+            if !busy { AppCommand("重新读取", key: "r", modifiers: .command, action: requestReload) }
             if !busy && !changes.isEmpty { AppCommand("应用配置…") { confirmsChanges = true } }
         }
         .confirmationDialog("应用以下更改？", isPresented: $confirmsChanges, titleVisibility: .visible) {
             Button("应用配置", action: apply)
             Button("取消", role: .cancel) {}
+        } message: { Text(changes.joined(separator: "\n")) }
+        .confirmationDialog("放弃以下更改并重新读取？", isPresented: $confirmsReload, titleVisibility: .visible) {
+            Button("放弃更改并重新读取", role: .destructive, action: load)
+            Button("继续编辑", role: .cancel) {}
         } message: { Text(changes.joined(separator: "\n")) }
         .preference(key: UnsavedInlineEdits.self, value: !busy && !changes.isEmpty)
         .task { if current == nil { load() } }
@@ -51,7 +56,11 @@ struct SleepConfigurationView: WorkspacePage {
 
     private var retryAction: (() -> Void)? {
         guard failed else { return nil }
-        return { load() }
+        return requestReload
+    }
+
+    private func requestReload() {
+        if changes.isEmpty { load() } else { confirmsReload = true }
     }
 
     private var content: some View {
@@ -72,6 +81,11 @@ struct SleepConfigurationView: WorkspacePage {
                     timePicker("屏幕休眠", value: $configuration.powerDisplay)
                 }
                 screenSaverSection
+                if !changes.isEmpty {
+                    Section("待应用的更改") {
+                        ForEach(changes, id: \.self) { Text($0).monospacedDigit() }
+                    }
+                }
                 Section {
                     DisclosureGroup("查看配置命令") {
                         let commands = configuration.commands(from: changes.isEmpty ? nil : current)

@@ -32,11 +32,11 @@ final class AIChatGeneration {
 }
 
 extension AIChatStore {
-    func send(_ chat: AIChatSession, bitwardenUnlockID: UUID? = nil) {
+    func send(_ chat: AIChatSession, bitwardenUnlockID: UUID? = nil, localVaultAvailable: Bool = false) {
         let text = chat.info.draft
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         startReply(in: chat, question: AIChatMessage(sequence: chat.info.messageCount + 1, role: .user, content: text),
-                   replacing: false, bitwardenUnlockID: bitwardenUnlockID)
+                   replacing: false, bitwardenUnlockID: bitwardenUnlockID, localVaultAvailable: localVaultAvailable)
     }
 
     func regenerate(_ chat: AIChatSession) {
@@ -45,19 +45,34 @@ extension AIChatStore {
         startReply(in: chat, question: user, replacing: true)
     }
 
-    private func startReply(in chat: AIChatSession, question: AIChatMessage, replacing: Bool, bitwardenUnlockID: UUID? = nil) {
+    /// A one-time choice of the local vault must never opt this conversation into
+    /// model tools or fall through to a provider when the question is ambiguous.
+    func lookupLocally(_ chat: AIChatSession, question: String, unlockID: UUID?, requiresAssistant: Bool = false) {
         guard selected === chat, chat.generation == nil, !chat.info.isGenerating, !chat.needsPage,
-              writes.error == nil, let service else { return }
-        // Handle a current, explicit lookup before constructing a provider. The live
-        // card owns the search. Only the question and a status record are persisted.
-        if !replacing, let bitwardenUnlockID, let site = chat.directBitwardenSite {
-            let record = AIChatToolRecord(tool: .openBitwarden, state: .completed)
-            let reply = AIChatMessage(sequence: question.sequence + 1, role: .assistant, content: "", toolRecords: [record])
-            let lookup = BitwardenChatLookup(query: site, recordID: record.id, unlockID: bitwardenUnlockID)
-            recordTurn(in: chat, question: question, reply: reply, replacing: false, lookup: lookup)
+              writes.error == nil, chat.info.draft == question, !requiresAssistant || chat.assistantEnabled else { return }
+        guard let site = BitwardenChatLookup.directSite(in: question) else {
+            chat.bitwardenLookup = BitwardenChatLookup()
             return
         }
-        guard let model = model(for: chat), service.isAvailable(model) else {
+        let message = AIChatMessage(sequence: chat.info.messageCount + 1, role: .user, content: question)
+        let record = AIChatToolRecord(tool: .openBitwarden, state: .completed)
+        let reply = AIChatMessage(sequence: message.sequence + 1, role: .assistant, content: "", toolRecords: [record])
+        let lookup = BitwardenChatLookup(query: site, recordID: record.id, unlockID: unlockID,
+                                         requiresAssistant: requiresAssistant)
+        recordTurn(in: chat, question: message, reply: reply, replacing: false, lookup: lookup)
+    }
+
+    private func startReply(in chat: AIChatSession, question: AIChatMessage, replacing: Bool,
+                            bitwardenUnlockID: UUID? = nil, localVaultAvailable: Bool = false) {
+        guard selected === chat, chat.generation == nil, !chat.info.isGenerating, !chat.needsPage,
+              writes.error == nil else { return }
+        // Handle a current, explicit lookup before constructing a provider. The live
+        // card owns the search. Only the question and a status record are persisted.
+        if !replacing, localVaultAvailable || bitwardenUnlockID != nil, chat.directBitwardenSite != nil {
+            lookupLocally(chat, question: question.content, unlockID: bitwardenUnlockID, requiresAssistant: true)
+            return
+        }
+        guard let service, let model = model(for: chat), service.isAvailable(model) else {
             chat.inputError = AIChatError.unavailableModel.localizedDescription
             return
         }

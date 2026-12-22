@@ -1,4 +1,76 @@
+import AppKit
 import SwiftUI
+
+private struct RadixExpressionField: NSViewRepresentable {
+    let register: RadixRegister
+
+    final class ExpressionCell: NSTextFieldCell {
+        lazy var editor = LiteralFieldEditor(allowsUndo: true)
+        override func fieldEditor(for controlView: NSView) -> NSTextView? { editor }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(register) }
+
+    func makeNSView(context: Context) -> NSTextField {
+        let field = NSTextField()
+        let cell = ExpressionCell(textCell: "")
+        field.cell = cell
+        field.isEditable = true
+        field.isSelectable = true
+        field.isBezeled = false
+        field.isBordered = false
+        field.drawsBackground = false
+        field.usesSingleLineMode = true
+        field.isAutomaticTextCompletionEnabled = false
+        field.alignment = .right
+        field.placeholderString = "0"
+        field.setAccessibilityLabel("整数或表达式")
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        field.delegate = context.coordinator
+        cell.editor.onSubmit = { [weak field, weak coordinator = context.coordinator] in
+            guard let field, let coordinator else { return }
+            coordinator.register.calculate()
+            coordinator.refresh(field)
+        }
+        return field
+    }
+
+    func updateNSView(_ field: NSTextField, context: Context) {
+        context.coordinator.register = register
+        field.isEnabled = context.environment.isEnabled
+        let size: CGFloat = register.expression.count > 32 ? 18 : 28
+        if field.font?.pointSize != size { field.font = .monospacedSystemFont(ofSize: size, weight: .medium) }
+        context.coordinator.refresh(field)
+    }
+
+    @MainActor final class Coordinator: NSObject, NSTextFieldDelegate {
+        var register: RadixRegister
+        init(_ register: RadixRegister) { self.register = register }
+
+        // A keypad action or typed '=' can replace the entire expression. Keep
+        // AppKit's insertion point after the result, leaving ordinary edits alone.
+        func refresh(_ field: NSControl) {
+            let editor = field.currentEditor() as? NSTextView
+            guard editor?.hasMarkedText() != true, field.stringValue != register.expression else { return }
+            field.stringValue = register.expression
+            editor?.setSelectedRange(NSRange(location: register.expression.utf16.count, length: 0))
+        }
+
+        func controlTextDidChange(_ notification: Notification) {
+            guard let field = notification.object as? NSTextField,
+                  (field.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return }
+            register.edit(field.stringValue)
+            refresh(field)
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
+            guard !textView.hasMarkedText(), command == #selector(NSResponder.cancelOperation(_:)) else { return false }
+            register.press("AC")
+            refresh(control)
+            return true
+        }
+    }
+}
 
 struct RadixIntegerView: View {
     let calculator: RadixCalculator
@@ -6,20 +78,22 @@ struct RadixIntegerView: View {
     private var register: RadixRegister { calculator.register }
     private var compact: Bool { size.height < 550 }
     @FocusState private var editing: Bool
-    @State private var fieldText = ""
     @State private var historyVisible = false
     @State private var helpVisible = false
 
     var body: some View {
-        let stacked = size.width < 700
-        let layout = stacked ? AnyLayout(VStackLayout(spacing: 12)) : AnyLayout(HStackLayout(spacing: 14))
+        let keypad = RadixKeypad(register: register, height: compact ? 34 : min(50, max(38, (size.height - 360) / 6)))
         VStack(spacing: compact ? 8 : 14) {
             settings
             display
-            layout {
+            if size.width < 700 {
+                keypad
                 conversions
-                    .frame(width: stacked ? nil : min(AppTokens.browserWidth - 40, size.width - 40) * 0.37)
-                RadixKeypad(register: register, height: compact ? 34 : min(50, max(38, (size.height - 360) / 6)))
+            } else {
+                HStack(spacing: 14) {
+                    conversions.frame(width: min(AppTokens.browserWidth - 40, size.width - 40) * 0.37)
+                    keypad
+                }
             }
             RadixBitEditor(register: register, columns: size.width < 780 ? 16 : 32, compact: compact)
         }
@@ -27,14 +101,14 @@ struct RadixIntegerView: View {
     }
 
     private var settings: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: compact ? 7 : 10) {
             Text("字长").fontWeight(.medium)
             Picker("字长", selection: Binding(get: { register.width }, set: register.setWidth)) {
                 ForEach([8, 16, 32, 64], id: \.self) { Text("\($0) 位").tag($0) }
             }
             .pickerStyle(.segmented).labelsHidden().fixedSize()
             .accessibilityIdentifier("radix.width")
-            Text("\(register.width / 8) 字节").foregroundStyle(.secondary).monospacedDigit()
+            if size.width >= 690 { Text("\(register.width / 8) 字节").foregroundStyle(.secondary).monospacedDigit() }
             Divider().frame(height: 16)
             Picker("符号模式", selection: Binding(get: { register.signed }, set: register.setSigned)) {
                 Text("有符号").tag(true)
@@ -67,23 +141,9 @@ struct RadixIntegerView: View {
             Divider().frame(height: 32)
             VStack(alignment: .trailing, spacing: 3) {
                 status.font(.callout).lineLimit(1).truncationMode(.middle)
-                TextField("整数或表达式", text: $fieldText, prompt: Text("0"))
-                    .font(.system(size: register.expression.count > 32 ? 18 : 28, weight: .medium, design: .monospaced))
-                    .frame(height: 33).textFieldStyle(.plain).multilineTextAlignment(.trailing).autocorrectionDisabled()
+                RadixExpressionField(register: register)
+                    .frame(height: 33)
                     .focused($editing).accessibilityIdentifier("radix.expression")
-                    // AppKit keeps its own editor while focused. Apply transformed input, e.g. a typed
-                    // equals sign, after the edit so the next keystroke uses the displayed result.
-                    .onChange(of: register.expression, initial: true) { _, value in fieldText = value }
-                    .onChange(of: fieldText) { _, text in
-                        register.edit(text)
-                        fieldText = register.expression
-                    }
-                    .onSubmit {
-                        register.edit(fieldText)
-                        register.calculate()
-                        fieldText = register.expression
-                    }
-                    .onExitCommand { register.press("AC") }
             }
             RadixPaste { register.replace($0) }
         }
@@ -160,7 +220,9 @@ struct RadixIntegerView: View {
                         .lineLimit(base == .binary ? 4 : 2).minimumScaleFactor(0.82)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                .frame(maxWidth: .infinity, minHeight: 39, maxHeight: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: 39, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxHeight: .infinity)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain).help("切换到\(base.title)输入")

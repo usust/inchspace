@@ -28,11 +28,12 @@ struct RemoteFileTabs: View {
         .padding(.horizontal, 12).padding(.vertical, 6).background(AppTokens.surfaceInset)
         .confirmationDialog("关闭“\(workspace.pendingClose?.selectedServer?.name ?? "远程文件")”标签页？", isPresented: Binding(
             get: { workspace.pendingClose != nil }, set: { if !$0 { workspace.pendingClose = nil } }
-        ), titleVisibility: .visible, presenting: workspace.pendingClose) { tab in
-            Button("关闭标签页") { workspace.close(tab) }
+        ), titleVisibility: .visible, presenting: workspace.closeReview) { review in
+            Button("关闭标签页") { workspace.confirmClose(review) }
             Button("保留标签页", role: .cancel) { workspace.pendingClose = nil }
-        } message: { _ in
-            Text("此标签会保留可续传的任务。重连原服务器后，传输中和排队的文件会自动继续。其他任务将停止，正在替换的文件会继续收尾，编辑副本保留在本机。")
+        } message: { review in
+            let edits = review.edits.count
+            Text((edits > 0 ? "有 \(edits) 份编辑尚未回传。关闭后将停止跟踪，本地副本会保留。\n" : "") + "可续传的文件将在重连原服务器后自动继续。其他任务会停止，正在替换的文件会继续收尾。")
         }
         Divider()
     }
@@ -78,12 +79,14 @@ private struct RemoteFileTab: View {
             }
             .buttonStyle(.plain).help(detail).accessibilityValue(detail)
             .accessibilityAddTraits(selected ? .isSelected : [])
-            Button("关闭\(title)标签页", systemImage: "xmark", action: close)
-                .labelStyle(.iconOnly).font(.caption).buttonStyle(.borderless).foregroundStyle(.secondary)
+            Button(action: close) {
+                Image(systemName: "xmark").font(.caption).frame(width: 22, height: 22).contentShape(Rectangle())
+            }
+                .buttonStyle(.borderless).foregroundStyle(.secondary).accessibilityLabel("关闭\(title)标签页")
                 .help("关闭此标签页")
         }
         .font(.callout.weight(selected ? .semibold : .regular))
-        .padding(.horizontal, 10).frame(height: 28)
+        .padding(.leading, 10).padding(.trailing, 4).frame(height: 28)
         .background(selected ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
     }
 

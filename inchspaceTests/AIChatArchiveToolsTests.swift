@@ -31,7 +31,7 @@ final class AIChatArchiveToolsTests: XCTestCase {
         let defaults: UserDefaults
     }
 
-    private func fixture(consent: Bool = true, bookmark: Bool = true, watching: Bool = false) async throws -> Fixture {
+    private func fixture(consent: Bool = true, bookmark: Bool = true, watching: Bool = false, paired: Bool = true) async throws -> Fixture {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defaults.set(true, forKey: "archive.autopilot.onboarded")
         defaults.set(consent, forKey: "archive.autopilot.aiConsent")
@@ -53,12 +53,17 @@ final class AIChatArchiveToolsTests: XCTestCase {
             })
         }, group: { _ in .init(summary: nil, groups: []) }, nest: { _ in .init(summary: nil, groups: [], renames: []) })
         let model = ArchiveViewModel(defaults: defaults, planner: planner)
-        await model.bootstrap(service: service)
-        XCTAssertTrue(model.isReady)
         let settings = TerminalAISettings(defaults: defaults, keyStore: keys)
         try settings.apply(.init(service: .custom, baseURL: "https://archive.invalid/v1", model: "private-planner"), apiKeyDraft: "")
         model.attach(settings: settings)
+        if paired {
+            defaults.set(folder.id.uuidString, forKey: "archive.autopilot.consentWorkspace")
+            defaults.set(try XCTUnwrap(model.archiveModelDisclosure), forKey: "archive.autopilot.consentProvider")
+        }
         keys.reads = 0
+        await model.bootstrap(service: service)
+        XCTAssertTrue(model.isReady)
+        if watching { try await waitForIdle(model) }
         return .init(tools: AIChatArchiveTools(model: model), service: service, settings: settings, defaults: defaults)
     }
 
@@ -96,6 +101,47 @@ final class AIChatArchiveToolsTests: XCTestCase {
             XCTAssertTrue(try f.tools.targets(for: tool).isEmpty)
         }
         XCTAssertEqual(keys.reads, 0)
+    }
+
+    func testLegacyUnpairedArchiveConsentRequiresConfirmationEvenWithValidModel() async throws {
+        let f = try await fixture(watching: true, paired: false)
+        let model = f.tools.model
+        XCTAssertEqual(model.screen, .dashboard)
+        XCTAssertFalse(model.isWatching)
+        XCTAssertFalse(model.hasArchiveConsent)
+        XCTAssertTrue(model.isModelConfigured)
+        XCTAssertTrue(try f.tools.targets(for: .archiveOrganize).isEmpty)
+        XCTAssertTrue(try f.tools.targets(for: .archivePreview).isEmpty)
+        let summary = try await f.tools.execute(.archiveStatus, target: nil)
+        XCTAssertTrue(summary.summary.contains("授权"))
+        XCTAssertEqual(keys.reads, 0)
+        f.defaults.set(model.archiveModelDisclosure, forKey: "archive.autopilot.consentProvider")
+        XCTAssertFalse(model.hasArchiveConsent)
+        f.defaults.set(UUID().uuidString, forKey: "archive.autopilot.consentWorkspace")
+        XCTAssertFalse(model.hasArchiveConsent)
+        model.finishOnboarding(watching: false)
+        try await waitForIdle(model)
+        XCTAssertTrue(model.hasArchiveConsent)
+        XCTAssertFalse(model.isWatching)
+    }
+
+    func testPairedArchiveKeepsWatcherOnFailedSwapAndClearsConsentOnBrowseOnlySwap() async throws {
+        let f = try await fixture(watching: true)
+        let model = f.tools.model
+        defer { model.setWatching(false) }
+        XCTAssertTrue(model.hasArchiveConsent)
+        XCTAssertTrue(model.isWatching)
+        await model.adopt(root.appending(path: "absent"))
+        XCTAssertTrue(model.isWatching)
+        XCTAssertTrue(model.hasArchiveConsent)
+        XCTAssertEqual(model.workspace?.url.path, workspace.path)
+        let replacement = root.appending(path: "replacement")
+        try FileManager.default.createDirectory(at: replacement, withIntermediateDirectories: true)
+        await model.adopt(replacement)
+        XCTAssertFalse(model.isWatching)
+        XCTAssertFalse(model.hasArchiveConsent)
+        XCTAssertEqual(model.workspace?.url.path, replacement.path, "\(model.activity)")
+        XCTAssertTrue(try f.tools.targets(for: .archivePreview).isEmpty)
     }
 
     func testMissingBookmarkCannotFallBackToBarePath() async throws {
@@ -149,6 +195,9 @@ final class AIChatArchiveToolsTests: XCTestCase {
         XCTAssertEqual(keys.reads, 0)
         try f.settings.apply(.init(service: .custom, baseURL: "https://replacement.invalid/v1", model: "private-planner"), apiKeyDraft: "")
         try await stale(f.tools, .archiveOrganize, target)
+        XCTAssertTrue(try f.tools.targets(for: .archiveOrganize).isEmpty)
+        XCTAssertTrue(try f.tools.targets(for: .archivePreview).isEmpty)
+        try f.settings.apply(.init(service: .custom, baseURL: "https://archive.invalid/v1", model: "private-planner"), apiKeyDraft: "")
         let next = try XCTUnwrap(f.tools.targets(for: .archiveOrganize).first)
         f.defaults.set(false, forKey: "archive.autopilot.aiConsent")
         try await stale(f.tools, .archiveOrganize, next)
@@ -185,7 +234,7 @@ final class AIChatArchiveToolsTests: XCTestCase {
         keys.reads = 0
         XCTAssertTrue(try f.tools.targets(for: .archiveOrganize).isEmpty)
         XCTAssertNotNil(f.tools.unavailableReason(for: .archiveOrganize))
-        XCTAssertEqual(try f.tools.targets(for: .archivePreview).count, 1)
+        XCTAssertTrue(try f.tools.targets(for: .archivePreview).isEmpty)
         XCTAssertEqual(keys.reads, 0)
         XCTAssertEqual(reviews, 0)
     }

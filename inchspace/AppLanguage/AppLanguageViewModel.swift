@@ -15,6 +15,7 @@ final class AppLanguageViewModel: ObservableObject {
     @Published var filter: AppLanguageFilter = .all { didSet { reconcileSelection() } }
     @Published var selectedLanguage = ""
     @Published var savedLanguage = ""
+    @Published private(set) var drafts: [String: String] = [:]
     @Published var isScanning = false
     @Published var isSaving = false
     @Published var isRestarting = false
@@ -44,6 +45,12 @@ final class AppLanguageViewModel: ObservableObject {
 
     var selectedApp: LanguageApplication? { applications.first { $0.id == selection } }
 
+    func chooseDraft(_ language: String) {
+        guard let selection, preferenceReadable else { return }
+        selectedLanguage = language
+        drafts[selection] = language == savedLanguage ? nil : language
+    }
+
     func refresh() async {
         guard !isScanning, !isBusy else { return }
         isScanning = true
@@ -64,10 +71,11 @@ final class AppLanguageViewModel: ObservableObject {
         selectedLanguage = ""
         savedLanguage = ""
         preferenceReadable = false
-        guard let identifier = selectedApp?.bundleIdentifier else { return }
+        guard let app = selectedApp, let identifier = app.bundleIdentifier else { return }
         do {
             savedLanguage = try service.overrideLanguages(for: identifier)?.first ?? ""
-            selectedLanguage = savedLanguage
+            selectedLanguage = drafts[app.id] ?? savedLanguage
+            if selectedLanguage == savedLanguage { drafts[app.id] = nil }
             preferenceReadable = true
         } catch { self.error = error.localizedDescription }
     }
@@ -82,6 +90,7 @@ final class AppLanguageViewModel: ObservableObject {
             do { try await Task.detached { try service.setLanguage(language, for: app) }.value }
             catch { throw SystemToolError(message: "\(app.name) · \(error.localizedDescription)") }
         }, completion: { [weak self] succeeded in
+            self?.drafts = self?.drafts.filter { !succeeded.contains($0.key) } ?? [:]
             self?.selections.subtract(succeeded)
             self?.loadPreference()
             completion()
@@ -97,6 +106,7 @@ final class AppLanguageViewModel: ObservableObject {
         do {
             try await Task.detached(priority: .userInitiated) { try service.setLanguage(language, for: app) }.value
             savedLanguage = language ?? ""
+            drafts[app.id] = nil
             status = "已保存，重启后生效。"
             isSaving = false
             if restart { await restartApplication(app) }

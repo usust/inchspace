@@ -19,10 +19,12 @@ struct HotspotAssistantView: WorkspacePage {
             if let network {
                 AppCard {
                     VStack(alignment: .leading, spacing: 12) {
-                        AppStatusBadge(network.hasNetworkPath ? "网络已连接" : "未连接网络", severity: network.hasNetworkPath ? .success : .neutral)
-                        LabeledContent("上网接口", value: network.sources.isEmpty ? "待确认" : network.sources.map(\.label).joined(separator: "、"))
+                        AppStatusBadge(network.hasNetworkPath ? "本机已联网" : "本机未联网", severity: network.hasNetworkPath ? .success : .neutral)
+                        let sources = network.sources.isEmpty ? "待确认" : network.sources.map(\.label).joined(separator: "、")
                         let outlets = network.routeDiagram().guestPorts
-                        LabeledContent("可用共享端口", value: outlets.isEmpty ? "待确认" : outlets.map(\.label).joined(separator: "、"))
+                        let targets = outlets.isEmpty ? "待确认" : outlets.map(\.label).joined(separator: "、")
+                        LabeledContent("上网来源 → 可用共享端口", value: "\(sources) → \(targets)")
+                        Text("共享是否开启，请在系统设置中确认。").font(.callout).foregroundStyle(.secondary)
                         Divider()
                         advice(network.advice).font(.callout)
                         HStack {

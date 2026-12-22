@@ -11,7 +11,7 @@ struct TerminalSettingsSection: View {
 
     var body: some View {
         Group {
-            appearanceSettings
+            appearanceSettings.id("appearance")
                 .onChange(of: preferences.fontSize) { _, _ in manager.applyPreferences() }
                 .onChange(of: preferences.fontFamily) { _, _ in manager.applyPreferences() }
                 .onChange(of: preferences.lineHeight) { _, _ in manager.applyPreferences() }
@@ -24,8 +24,8 @@ struct TerminalSettingsSection: View {
                 .onChange(of: preferences.customCursorColor) { _, _ in manager.applyPreferences() }
                 .onChange(of: preferences.customSelectionColor) { _, _ in manager.applyPreferences() }
                 .onChange(of: preferences.copySelectionAutomatically) { _, _ in manager.applyPreferences() }
-            sessionSettings
-            interactionSettings
+            sessionSettings.id("session")
+            interactionSettings.id("interaction")
         }
     }
 

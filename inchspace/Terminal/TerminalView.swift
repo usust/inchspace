@@ -9,7 +9,9 @@ struct TerminalView: WorkspacePage {
     @SceneStorage("terminal.tabOrder") private var tabOrder = ""
     @SceneStorage("terminal.inspector") private var restoresInspector = false
     @State private var showsAppearance = false
-    @State private var pendingClose: TerminalSession?
+    @State private var pendingClose: TerminalCloseRequest?
+    @State private var renaming: TerminalSession?
+    @State private var draftName = ""
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(manager: TerminalManager, serverManager: ServerManager, openSFTP: @escaping (Server, String?) -> Void) {
@@ -29,7 +31,7 @@ struct TerminalView: WorkspacePage {
                         .id(session.id)
                 }
             }
-        .appWindowToolbar(.terminal, subtitle: manager.sessions.isEmpty ? "" : "\(manager.sessions.count) 个会话") { toolbarActions }
+        .appWindowToolbar(.terminal, subtitle: sessionSummary) { toolbarActions }
         .onAppear {
             manager.applyPreferences()
             if restoresInspector { copilot.isSidebarVisible = true }
@@ -38,23 +40,33 @@ struct TerminalView: WorkspacePage {
         .onReceive(manager.preferences.objectWillChange) { _ in
             DispatchQueue.main.async { manager.applyPreferences() }
         }
-        .alert("关闭“\(pendingClose?.title ?? "终端")”？", isPresented: Binding(
+        .alert("重命名终端标签", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } }), presenting: renaming) { session in
+            TextField("标签名称", text: $draftName)
+            Button("取消", role: .cancel) {}
+            Button("保存") {
+                guard manager.session(id: session.id) === session else { return }
+                session.renameTab(draftName)
+            }.keyboardShortcut(.defaultAction)
+        } message: { _ in Text("只更改本次会话的显示名称，留空可恢复终端自动标题。") }
+        .alert("关闭“\(pendingClose?.session.tabTitle ?? "终端")”？", isPresented: Binding(
             get: { pendingClose != nil },
             set: { if !$0 { pendingClose = nil } }
-        )) {
-            Button("取消", role: .cancel) { pendingClose = nil }
-            Button("关闭终端", role: .destructive) {
-                if let pendingClose { manager.close(pendingClose) }
-                pendingClose = nil
+        ), presenting: pendingClose) { request in
+            Button("取消", role: .cancel) {}
+            Button(request.paneID == nil ? "关闭会话" : "关闭分屏", role: .destructive) {
+                request.perform(in: manager, order: order)
             }
-        } message: {
-            Text("关闭后，该终端中的前台进程也会结束。")
+        } message: { request in
+            if case let .ssh(_, endpoint) = request.session.kind { Text(endpoint) }
+            Text(request.paneID == nil ? "关闭后，该会话中所有分屏的前台进程都会结束。" : "关闭后，该分屏的前台进程也会结束。")
         }
         .appCommands {
             AppCommand("新建会话", key: "n") { manager.openLocalSession() }
             AppCommand("新建本地终端", key: "t") { manager.openLocalSession() }
             AppCommand("终端外观…") { showsAppearance = true }
             if let session = manager.selectedSession {
+                AppCommand("重命名终端标签…") { rename(session) }
+                AppCommand(session.isTabPinned ? "取消固定终端标签" : "固定终端标签") { session.isTabPinned.toggle() }
                 if let server = manager.sftpServer(for: session, in: serverManager.servers) {
                     AppCommand("打开 SFTP 文件 · \(server.name)") { openSFTP(server, session.workingDirectory) }
                 }
@@ -70,7 +82,7 @@ struct TerminalView: WorkspacePage {
                 AppCommand("重置字号", key: "0") { session.resetFontSize() }
                 AppCommand("清除屏幕", key: "k") { session.clearScrollback() }
                 for (index, item) in orderedSessions.prefix(9).enumerated() {
-                    AppCommand("会话 \(index + 1) · \(item.title)", key: KeyEquivalent(Character(String(index + 1)))) { manager.select(item.id) }
+                    AppCommand("会话 \(index + 1) · \(item.tabTitle)", key: KeyEquivalent(Character(String(index + 1)))) { manager.select(item.id) }
                 }
             }
             for server in serverManager.servers {
@@ -79,10 +91,21 @@ struct TerminalView: WorkspacePage {
         }
     }
 
+    private var sessionSummary: String {
+        guard manager.sessions.count == 1, let session = manager.selectedSession else {
+            return manager.sessions.isEmpty ? "" : "\(manager.sessions.count) 个会话"
+        }
+        let marker = [session.isTabPinned ? "已固定" : nil, session.tabColor == .none ? nil : session.tabColor.rawValue + "标记"]
+            .compactMap { $0 }.map { " · " + $0 }.joined()
+        guard case .ssh(_, let endpoint) = session.kind else { return session.tabTitle + marker }
+        let name = session.tabName ?? manager.sftpServer(for: session, in: serverManager.servers)?.name ?? session.title
+        return "\(name) · \(endpoint) · \(session.connectionState.title)" + marker
+    }
+
     private var terminalContent: some View {
         VStack(spacing: 0) {
             if manager.sessions.count > 1 {
-                TerminalTabBar(manager: manager, sessions: orderedSessions, move: moveSession, requestClose: requestClose)
+                TerminalTabBar(manager: manager, sessions: orderedSessions, move: moveSession, rename: rename) { requestClose(TerminalCloseRequest($0)) }
             }
             if let session = manager.selectedSession {
                 terminalWorkspace(primary: session)
@@ -119,6 +142,8 @@ struct TerminalView: WorkspacePage {
         }
         Menu("更多操作", systemImage: "ellipsis") {
             if let session = manager.selectedSession {
+                TerminalTabOptions(session: session, rename: { rename(session) })
+                Divider()
                 Button("左右分屏", systemImage: "rectangle.split.2x1") { manager.split(.vertical) }
                 Button("上下分屏", systemImage: "rectangle.split.1x2") { manager.split(.horizontal) }
                 if session.panes.count > 1 {
@@ -136,7 +161,11 @@ struct TerminalView: WorkspacePage {
         .popover(isPresented: $showsAppearance) {
             TerminalThemeChooser(preferences: manager.preferences).padding(16).frame(width: 360)
         }
-        newTerminalMenu
+        if manager.sessions.isEmpty {
+            newTerminalMenu.labelStyle(.titleAndIcon)
+        } else {
+            newTerminalMenu.appPrimaryToolbarAction()
+        }
     }
 
     private func toolbarSymbol(_ name: String) -> some View {
@@ -172,7 +201,6 @@ struct TerminalView: WorkspacePage {
         } primaryAction: {
             manager.openLocalSession()
         }
-        .appPrimaryToolbarAction()
         .help("新建终端（⌘T）")
     }
 
@@ -235,40 +263,30 @@ struct TerminalView: WorkspacePage {
         serverManager.connect(to: server)
     }
 
-    private func requestClose(_ session: TerminalSession) {
-        if manager.preferences.confirmBeforeClosing && session.isRunning {
-            pendingClose = session
-        } else {
-            manager.close(session)
-        }
+    private func requestClose(_ request: TerminalCloseRequest) {
+        if request.needsConfirmation(in: manager) { pendingClose = request }
+        else { request.perform(in: manager, order: order) }
     }
 
     private func closeActivePane() {
         guard let session = manager.selectedSession else { return }
-        if session.panes.count > 1 {
-            _ = session.closePane(session.activePaneID)
-        } else {
-            requestClose(session)
-        }
+        requestClose(TerminalCloseRequest(session, activePaneOnly: true))
     }
 
-    private var orderedSessions: [TerminalSession] {
-        let ids = tabOrder.split(separator: ",").compactMap { UUID(uuidString: String($0)) }
-        return ids.compactMap(manager.session(id:)) + manager.sessions.filter { !ids.contains($0.id) }
+    private func rename(_ session: TerminalSession) {
+        draftName = session.tabTitle
+        renaming = session
     }
+
+    private var order: TerminalTabOrder { TerminalTabOrder(sessions: manager.sessions, saved: tabOrder) }
+    private var orderedSessions: [TerminalSession] { order.ids.compactMap(manager.session(id:)) }
 
     private func moveSession(_ source: UUID, _ target: UUID) {
-        var ids = orderedSessions.map(\.id)
-        guard let old = ids.firstIndex(of: source), let new = ids.firstIndex(of: target), old != new else { return }
-        ids.remove(at: old)
-        ids.insert(source, at: new)
-        tabOrder = ids.map(\.uuidString).joined(separator: ",")
+        if let moved = order.moving(source, to: target) { tabOrder = moved }
     }
 
     private func selectRelative(_ offset: Int) {
-        let tabs = orderedSessions
-        guard let index = tabs.firstIndex(where: { $0.id == manager.selectedSessionID }) else { return }
-        manager.select(tabs[(index + offset + tabs.count) % tabs.count].id)
+        if let id = order.relative(to: manager.selectedSessionID, offset: offset) { manager.select(id) }
     }
 
 }
@@ -312,9 +330,9 @@ private struct TerminalWorkspaceView: View {
         return VStack(spacing: 0) {
             if session.panes.count > 1 {
                 HStack(spacing: 8) {
-                    Button(session.title) { session.activate(terminalPane) }
+                    Button(session.tabTitle) { session.activate(terminalPane) }
                         .font(.caption).buttonStyle(.plain).lineLimit(1)
-                        .accessibilityLabel("激活\(session.title)的此分屏")
+                        .accessibilityLabel("激活\(session.tabTitle)的此分屏")
                         .accessibilityAddTraits(isActive ? .isSelected : [])
                     Spacer()
                     Button("关闭分屏", systemImage: "xmark") {
@@ -322,7 +340,7 @@ private struct TerminalWorkspaceView: View {
                         closeActivePane()
                     }
                     .labelStyle(.iconOnly).buttonStyle(.borderless).help("关闭此分屏")
-                    .accessibilityLabel("关闭\(session.title)的此分屏")
+                    .accessibilityLabel("关闭\(session.tabTitle)的此分屏")
                 }
                 .frame(height: 24).padding(.horizontal, 8)
             }

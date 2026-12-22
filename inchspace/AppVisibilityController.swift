@@ -188,7 +188,8 @@ final class AppVisibilityController: NSObject, ObservableObject {
     var openSettingsWindow: (() -> Void)?
     private var openMainWindow: (() -> Void)?
     private var statusItem: NSStatusItem?
-    private lazy var statusMenu = makeStatusMenu()
+    var workspaceSources: WorkspaceSources?
+    private var queuedNavigation: (() -> Void)?
     private let initializedWindows = NSHashTable<NSWindow>.weakObjects()
     private var hasStarted = false
     private var hasScheduledStateRefresh = false
@@ -229,6 +230,10 @@ final class AppVisibilityController: NSObject, ObservableObject {
             )
         }
         mainWindow = window
+        if let navigation = queuedNavigation {
+            queuedNavigation = nil
+            DispatchQueue.main.async { navigation() }
+        }
         if isNewWindow {
             let center = NotificationCenter.default
             center.addObserver(
@@ -307,6 +312,42 @@ final class AppVisibilityController: NSObject, ObservableObject {
         NotificationCenter.default.post(name: .inchspaceGoToTool, object: SidebarDestination.workspace)
     }
 
+    private func navigate(_ action: @escaping () -> Void) {
+        if hasModalEditor || NSApp.keyWindow is NSSavePanel {
+            NSApp.activate(ignoringOtherApps: true)
+            (NSApp.modalWindow ?? mainWindow?.attachedSheet ?? NSApp.keyWindow)?.makeKeyAndOrderFront(nil)
+            return
+        }
+        let deliver = { [weak self] in
+            guard let self, mainWindow != nil, !hasModalEditor, !(NSApp.keyWindow is NSSavePanel) else { return }
+            action()
+        }
+        if mainWindow == nil { queuedNavigation = deliver; showMainWindow() }
+        else { showMainWindow(); DispatchQueue.main.async { deliver() } }
+    }
+
+    func review(_ target: WorkspaceEntry.Target, pending: Bool = false, petQuery: String? = nil,
+                settingsAction: ToolSettingsRequest.Action? = nil) {
+        navigate { [weak self] in
+            if case let .tool(page) = target, let settingsAction {
+                WorkspaceRoute.request(page) { ToolSettingsRequest.shared.action = settingsAction }
+                return
+            }
+            if target == .tool(.desktopPet), let petQuery {
+                WorkspaceRoute.request(.desktopPet) { PetSettingsRequest.shared.query = petQuery }
+                return
+            }
+            guard pending, let sources = self?.workspaceSources else { WorkspaceRoute.review(target); return }
+            var route = sources.route(to: target)
+            route.isStillValid = { sources.isPending(target) }
+            NotificationCenter.default.post(name: .inchspaceGoToTool, object: route)
+        }
+    }
+
+    func openSearch() {
+        navigate { NotificationCenter.default.post(name: .inchspaceShowToolSearch, object: nil) }
+    }
+
     func hide() {
         guard !NSApp.isHidden else { return }
         NSApp.hide(nil)
@@ -352,8 +393,12 @@ final class AppVisibilityController: NSObject, ObservableObject {
 
     @discardableResult
     func setGlobalShortcut(_ shortcut: AppGlobalShortcut) -> Bool {
+        guard shortcut.hasActivationModifier else {
+            shortcutRegistrationError = "请同时按下 ⌘、⌥ 或 ⌃ 中的至少一个键。"
+            return false
+        }
         // Recording suspends our other hotkeys, so Carbon alone cannot detect these conflicts.
-        if let conflict = shortcut.reservedAction {
+        if let conflict = shortcut.reservedAction ?? ToolShortcuts.shared.owner(shortcut) ?? ToolShortcuts.reserved(shortcut) {
             shortcutRegistrationError = "该快捷键已用于\(conflict)，请选择其他组合"
             return false
         }
@@ -370,11 +415,13 @@ final class AppVisibilityController: NSObject, ObservableObject {
         // 防止录入当前组合时同时触发全局唤起动作。
         hotKeyManager.suspend()
         ScreenTranslationController.shared.suspendShortcuts()
+        ToolShortcuts.shared.suspend()
     }
 
     func endShortcutRecording() {
         registerStoredShortcut()
         ScreenTranslationController.shared.registerShortcuts()
+        ToolShortcuts.shared.resume()
     }
 
     enum ShortcutAction { case hide, showWindow, showLaunchpad }
@@ -400,7 +447,9 @@ final class AppVisibilityController: NSObject, ObservableObject {
     func registerStoredShortcut() {
         // Apply the same conflict check on upgrade as when recording a new key.
         let shortcut = preferences.shortcut
-        if let conflict = shortcut.reservedAction {
+        if !shortcut.hasActivationModifier {
+            shortcutRegistrationError = "为避免影响正常输入，\(shortcut.displayName) 未启用。请录制包含 ⌘、⌥ 或 ⌃ 的快捷键。"
+        } else if let conflict = shortcut.reservedAction ?? ToolShortcuts.reserved(shortcut) {
             shortcutRegistrationError = "\(shortcut.displayName) 已用于\(conflict)，请修改全局快捷键"
         } else if !hotKeyManager.register(shortcut) {
             shortcutRegistrationError = "该快捷键可能已被系统或其他应用占用"
@@ -456,7 +505,7 @@ final class AppVisibilityController: NSObject, ObservableObject {
     @objc private func statusButtonPressed(_ button: NSStatusBarButton) {
         if Self.shouldShowStatusMenu(for: NSApp.currentEvent) {
             let bottom = button.isFlipped ? button.bounds.maxY : button.bounds.minY
-            statusMenu.popUp(positioning: nil, at: NSPoint(x: 0, y: bottom), in: button)
+            makeStatusMenu().popUp(positioning: nil, at: NSPoint(x: 0, y: bottom), in: button)
         } else {
             showLaunchpad()
         }
@@ -470,6 +519,10 @@ final class AppVisibilityController: NSObject, ObservableObject {
         menu.addItem(.separator())
         menu.addItem(withTitle: "启动台", action: #selector(statusOpenLaunchpad), keyEquivalent: "")
         menu.addItem(withTitle: "打开窗口", action: #selector(statusOpenWindow), keyEquivalent: "")
+        menu.addItem(withTitle: "搜索工具和资源…", action: #selector(statusSearch), keyEquivalent: "")
+        menu.addItem(withTitle: "密码库快速查询…", action: #selector(statusVault), keyEquivalent: "")
+        appendQuickActions(to: menu)
+        menu.addItem(.separator())
         menu.addItem(withTitle: "截图翻译…", action: #selector(statusTranslateScreen), keyEquivalent: "")
         menu.addItem(withTitle: "翻译选中的英文", action: #selector(statusTranslateSelection), keyEquivalent: "")
         menu.addItem(withTitle: "设置…", action: #selector(statusOpenSettings), keyEquivalent: ",")
@@ -484,6 +537,9 @@ final class AppVisibilityController: NSObject, ObservableObject {
     @objc private func statusOpenLaunchpad() {
         showLaunchpad()
     }
+
+    @objc private func statusSearch() { openSearch() }
+    @objc private func statusVault() { BitwardenQuickPanel.shared.toggle() }
 
     @objc private func statusOpenWindow() {
         showMainWindow()
@@ -701,9 +757,26 @@ enum AppInstancePolicy {
     }
 }
 
-final class InchspaceApplicationDelegate: NSObject, NSApplicationDelegate {
+@MainActor
+final class InchspaceApplicationDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     private var isDuplicateInstance = false
-    let aiChat = AIChatStore()
+    @Published private(set) var presentsWorkspace = false
+    private var checkingTermination = false
+    private var runnerStartup: Task<Void, Never>?
+    private var xenStartup: Task<Void, Never>?
+    // Closing the main window leaves the menu bar and running work alive. Reopening it
+    // must reuse the same processes, watchers and resource identities.
+    private(set) lazy var aiChat = AIChatStore()
+    private(set) lazy var repository = LaunchpadRepository()
+    private(set) lazy var serverManager = ServerManager()
+    private(set) lazy var environmentService = EnvironmentVariableService()
+    private(set) lazy var pageCounts = AIChatPageCounts()
+    private(set) lazy var runnerStore = RunnerStore()
+    private(set) lazy var fileSyncStore = FileSyncStore()
+    private(set) lazy var pythonStore = PythonEnvironmentStore()
+    private(set) lazy var projects = ProjectStore()
+    private(set) lazy var xenStore = XenStore()
+    private(set) lazy var terminalManager = TerminalManager()
     private(set) lazy var remoteFiles = RemoteFileWorkspace(
         recoveryDirectory: NSClassFromString("XCTestCase") == nil ? TransferRecoveryStore.applicationDirectory : nil
     )
@@ -745,15 +818,29 @@ final class InchspaceApplicationDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        guard !isDuplicateInstance else { return }
+        guard !isDuplicateInstance, NSClassFromString("XCTestCase") == nil, !presentsWorkspace else { return }
+        presentsWorkspace = true
+        runnerStore.pythonStore = pythonStore
+        _ = environmentService.reloadEnvironment()
+        fileSyncStore.start(manager: serverManager)
+        // App-level tasks outlive the window that presented the workspace at launch.
+        runnerStartup = Task { [runnerStore] in await runnerStore.bootstrap() }
+        xenStartup = Task { [xenStore] in await xenStore.restoreConnections() }
         AppVisibilityController.shared.start()
-        if NSClassFromString("XCTestCase") == nil {
-            ScreenTranslationController.shared.start()
-            DesktopPetController.shared.start()
-        }
+        ScreenTranslationController.shared.start()
+        ToolShortcuts.shared.start()
+        DesktopPetController.shared.start()
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        guard presentsWorkspace, !checkingTermination, xenStore.configurationError != nil else { return }
+        xenStore.retryConfiguration()
+        guard xenStore.configurationError == nil else { return }
+        xenStartup = Task { [xenStore] in await xenStore.restoreConnections() }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard presentsWorkspace else { return false }
         AppVisibilityController.shared.showMainWindow()
         return true
     }
@@ -763,23 +850,71 @@ final class InchspaceApplicationDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !isDuplicateInstance, aiChat.selected != nil || remoteFiles.hasPendingShutdownWork else { return .terminateNow }
+        guard presentsWorkspace else { return .terminateNow }
+        guard !checkingTermination else { return .terminateLater }
+        checkingTermination = true
+        fileSyncStore.beginTerminationCheck()
         Task {
-            if aiChat.selected != nil { await aiChat.prepareForTermination() }
-            if aiChat.selected != nil, let error = aiChat.writes.error {
+            var shouldQuit = false
+            defer {
+                if !shouldQuit { fileSyncStore.cancelTerminationCheck() }
+                checkingTermination = false
+                sender.reply(toApplicationShouldTerminate: shouldQuit)
+            }
+            var operations = await remoteFiles.pendingOperations()
+            if !fileSyncStore.running.isEmpty {
+                operations.append("\(fileSyncStore.running.count) 个文件同步任务正在运行，退出将中断本次同步。")
+            }
+            if runnerStore.temporaryRunCount > 0 {
+                operations.append("\(runnerStore.temporaryRunCount) 个临时命令任务将停止。")
+            }
+            let jobs = terminalManager.activeTaskCount
+            if terminalManager.preferences.confirmBeforeClosing, jobs > 0 {
+                operations.insert("\(jobs) 个终端前台任务或 SSH 连接仍在运行。", at: 0)
+            }
+            if !operations.isEmpty {
+                let alert = NSAlert()
+                alert.messageText = "要中断当前操作并退出寸空间吗？"
+                alert.informativeText = operations.joined(separator: "\n")
+                alert.addButton(withTitle: "取消退出")
+                alert.addButton(withTitle: "仍然退出")
+                guard alert.runModal() == .alertSecondButtonReturn else { return }
+            }
+            await aiChat.prepareForTermination()
+            if let error = aiChat.writes.error {
                 let alert = NSAlert()
                 alert.messageText = "本地对话记录无法保存"
                 alert.informativeText = error + "\n退出会丢失尚未写入的更改。"
                 alert.addButton(withTitle: "取消退出")
                 alert.addButton(withTitle: "仍然退出")
-                guard alert.runModal() == .alertSecondButtonReturn else {
-                    sender.reply(toApplicationShouldTerminate: false)
-                    return
-                }
+                guard alert.runModal() == .alertSecondButtonReturn else { return }
             }
+            runnerStartup?.cancel()
+            xenStartup?.cancel()
+            repository.saveImmediately()
+            async let synced = fileSyncStore.prepareForTermination()
+            async let stopped: Void = runnerStore.prepareForTermination()
             await remoteFiles.prepareForTermination()
-            sender.reply(toApplicationShouldTerminate: true)
+            let syncFinished = await synced
+            await stopped
+            if remoteFiles.hasPendingShutdownWork || !syncFinished {
+                let alert = NSAlert()
+                alert.messageText = "部分文件操作未能在 4 秒内完成收尾"
+                alert.informativeText = "部分文件的最终状态无法确认。下次打开时请核对同步目录和传输记录。"
+                alert.addButton(withTitle: "退出")
+                alert.runModal()
+            }
+            shouldQuit = true
         }
         return .terminateLater
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        guard presentsWorkspace else { return }
+        terminalManager.sessions.forEach { $0.terminate() }
+        ToolShortcuts.shared.suspend()
+        BitwardenQuickPanel.shared.close()
+        ScreenTranslationController.shared.suspendShortcuts()
+        DesktopPetController.shared.prepareForTermination()
     }
 }

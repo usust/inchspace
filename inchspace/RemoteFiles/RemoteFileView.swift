@@ -19,7 +19,7 @@ struct RemoteFileView: WorkspacePage {
     @State private var editsRemotePath = false
     @State private var localDropTargeted = false
     @State private var remoteDropTargeted = false
-    @State private var actionFeedback: String?
+    @State private var copiedPaths: UUID?
     @State private var previewURL: URL?
     @State private var fileToOpen: FileItem?
     @ObservedObject private var deletion: AppBatchOperation<String>
@@ -96,7 +96,8 @@ struct RemoteFileView: WorkspacePage {
             Button("保持连接", role: .cancel) { model.pendingConnectionChange = nil }
         } message: { request in
             let action = request.server.map { "切换到“\($0.name)”" } ?? "断开连接"
-            Text("\(action)后会保留可续传的任务。重连原服务器后，传输中和排队的文件会自动继续。其他任务将停止，正在替换的文件会继续收尾，编辑副本保留在本机。")
+            let edits = request.edits.count
+            Text((edits > 0 ? "有 \(edits) 份编辑尚未回传，本地副本会保留。\n" : "") + "\(action)后，可续传的文件将在重连原服务器后自动继续。其他任务会停止，正在替换的文件会继续收尾。")
         }
         .confirmationDialog("永久删除 \(model.pendingRemoteDeletion.count) 个远程项目？", isPresented: Binding(get: { !model.pendingRemoteDeletion.isEmpty }, set: { if !$0 { model.pendingRemoteDeletion = [] } }), titleVisibility: .visible, presenting: model.pendingRemoteDeletion) { targets in
             Button("永久删除", role: .destructive) { delete(targets, local: false) }
@@ -126,11 +127,12 @@ struct RemoteFileView: WorkspacePage {
                       visible: (localActive ? model.localItems : model.remoteItems).map(\.id), ready: localActive || !model.isRemoteLoading)
         .appWindowToolbar(.remoteFiles, subtitle: statusDescription) { toolbarActions }
         .overlay(alignment: .top) {
-            if let actionFeedback {
-                AppBanner(actionFeedback, severity: .success).padding(8)
+            if let copiedPaths {
+                AppBanner("已复制所选路径列表", severity: .success).id(copiedPaths).padding(8)
             }
         }
-        .animation(reduceMotion ? nil : AppMotion.feedback, value: actionFeedback)
+        .animation(reduceMotion ? nil : AppMotion.feedback, value: copiedPaths)
+        .onDisappear { copiedPaths = nil }
         .animation(reduceMotion ? nil : AppMotion.transition, value: model.showsTransfers)
     }
 
@@ -172,7 +174,8 @@ struct RemoteFileView: WorkspacePage {
             }
             if model.showsTransfers {
                 Divider()
-                RemoteTransferPanel(transfers: model.transfers, workspace: workspace, serverManager: serverManager, checkingUploads: model.checkingUploads)
+                RemoteTransferPanel(transfers: model.transfers, workspace: workspace, serverManager: serverManager,
+                                    requestedID: $model.requestedTransferID, checkingUploads: model.checkingUploads)
                     .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
             }
         }
@@ -254,7 +257,11 @@ struct RemoteFileView: WorkspacePage {
         .menuStyle(.button)
         .help("文件视图选项")
         .accessibilityLabel("文件视图选项")
-        serverMenu.appPrimaryToolbarAction().help("选择要连接的服务器")
+        if model.connectionState == .connected {
+            serverMenu.appPrimaryToolbarAction().help("切换服务器或断开连接")
+        } else {
+            serverMenu.labelStyle(.titleAndIcon).help("选择要连接的服务器")
+        }
     }
 
     private var statusDescription: String {
@@ -294,7 +301,7 @@ struct RemoteFileView: WorkspacePage {
             Button("管理服务器…", systemImage: "server.rack") { openDestination(.servers) }
             Button("断开连接", systemImage: "xmark.circle") { model.requestConnection(to: nil, credential: nil) }
                 .disabled(model.connectionState == .disconnected)
-        } label: { Label("连接服务器", systemImage: "cable.connector") }
+        } label: { Label(model.connectionState == .connected ? "切换服务器" : "连接服务器", systemImage: "cable.connector") }
         .menuStyle(.button)
     }
 
@@ -596,8 +603,12 @@ struct RemoteFileView: WorkspacePage {
     }
     private func copy(_ value: String) {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
-        showFeedback("已复制路径")
+        if NSPasteboard.general.setString(value, forType: .string) {
+            copiedPaths = UUID()
+        } else {
+            copiedPaths = nil
+            model.presentedError = ServerPresentedError("无法复制所选路径，请重试。")
+        }
     }
 
     private func interactiveCell<Content: View>(_ item: FileItem, isLocal: Bool, @ViewBuilder content: () -> Content) -> some View {
@@ -616,13 +627,6 @@ struct RemoteFileView: WorkspacePage {
         DispatchQueue.main.async(execute: action)
     }
 
-    private func showFeedback(_ message: String) {
-        actionFeedback = message
-        Task { @MainActor in
-            try? await Task.sleep(for: .seconds(1.6))
-            if actionFeedback == message { actionFeedback = nil }
-        }
-    }
 }
 
 private struct TransferConflictSheet: View {
@@ -683,8 +687,20 @@ private struct FileNameSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             AppFeatureTitle(prompt.kind == .createDirectory ? "新建文件夹" : "重命名", tool: .remoteFiles)
-            TextField("名称", text: $prompt.name).textFieldStyle(.roundedBorder).controlSize(.large).onSubmit { apply(prompt); dismiss() }
-            HStack { Spacer(); Button("取消") { dismiss() }; Button("完成") { apply(prompt); dismiss() }.buttonStyle(.borderedProminent).disabled(prompt.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) }
+            VStack(alignment: .leading, spacing: AppTokens.inlineGap) {
+                TextField("名称", text: $prompt.name).textFieldStyle(.roundedBorder).controlSize(.large)
+                if let error = prompt.validationError {
+                    Label(error, systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(.red)
+                } else if let notice = prompt.notice {
+                    Text(notice).font(.callout).foregroundStyle(.secondary)
+                }
+            }
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("完成") { apply(prompt) }.buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction).disabled(prompt.validationError != nil)
+            }
         }.padding(24).frame(width: 420)
     }
 }
@@ -693,7 +709,9 @@ private struct RemoteTransferPanel: View {
     @ObservedObject var transfers: TransferManager
     @ObservedObject var workspace: RemoteFileWorkspace
     @ObservedObject var serverManager: ServerManager
+    @Binding var requestedID: UUID?
     let checkingUploads: Int
+    @State private var highlightedID: UUID?
     @State private var confirmsClear = false
     @State private var discarding: FileTransfer?
     @State private var replacingDirectory: FileTransfer?
@@ -740,7 +758,30 @@ private struct RemoteTransferPanel: View {
             }
             if !transfers.transfers.isEmpty {
                 Divider()
-                ScrollView { LazyVStack(spacing: 0) { ForEach(transfers.transfers) { transfer in transferRow(transfer); Divider().padding(.leading, 40) } } }.frame(maxHeight: 150)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(transfers.transfers) { transfer in
+                                transferRow(transfer)
+                                    .background(transfer.id == highlightedID ? Color.accentColor.opacity(0.12) : Color.clear)
+                                    .id(transfer.id)
+                                Divider().padding(.leading, 40)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 150)
+                    .onChange(of: requestedID, initial: true) { _, id in
+                        guard let id else { return }
+                        requestedID = nil
+                        highlightedID = id
+                        proxy.scrollTo(id, anchor: .center)
+                    }
+                    .task(id: highlightedID) {
+                        guard highlightedID != nil else { return }
+                        do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                        highlightedID = nil
+                    }
+                }
             }
         }
         .background(.background)
@@ -790,7 +831,8 @@ private struct RemoteTransferPanel: View {
                     }
                     Text(name).lineLimit(1).truncationMode(.middle).help("\(direction)\n\(transfer.source) → \(transfer.destination)")
                     Spacer()
-                    AppStatusBadge(status(transfer), severity: transfer.state.severity)
+                    AppStatusBadge(status(transfer), severity: transfer.awaitingConnection || transfer.requiresDirectoryConfirmation ? .pending : transfer.state.severity,
+                                   symbol: transfer.canResume && !transfer.requiresDirectoryConfirmation ? "pause.circle.fill" : nil)
                 }
                 if transfer.state == .transferring && (!transfer.hasByteProgress || transfer.isPublishing) {
                     ProgressView().progressViewStyle(.linear)
@@ -876,7 +918,8 @@ private struct RemoteTransferPanel: View {
 private extension TransferState {
     var severity: AppSeverity {
         switch self {
-        case .waiting, .paused: .pending
+        case .waiting: .pending
+        case .paused: .neutral
         case .transferring: .inProgress
         case .completed: .success
         case .failed: .error

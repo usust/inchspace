@@ -40,6 +40,17 @@ final class DesktopPetControllerTests: XCTestCase {
         pet.setPageVisible(false)
     }
 
+    func testTerminationStopsMonitoringWithoutDisablingThePetOnNextLaunch() throws {
+        let defaults = try makeDefaults()
+        let monitor = FakePetMonitor()
+        let pet = DesktopPetController(defaults: defaults, monitor: monitor)
+        pet.setEnabled(true)
+        pet.prepareForTermination()
+        XCTAssertNil(pet.panel)
+        XCTAssertEqual(monitor.stops, 1)
+        XCTAssertTrue(DesktopPetController(defaults: defaults, monitor: monitor).isEnabled)
+    }
+
     func testOverridesFollowDeviceIdentityAndIgnoreMissingOutput() throws {
         let monitor = FakePetMonitor()
         let pet = DesktopPetController(defaults: try makeDefaults(), monitor: monitor)

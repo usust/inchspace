@@ -526,6 +526,26 @@ final class AutoArchiveTests: XCTestCase {
         XCTAssertEqual(undone.operations.first?.status, .undone)
     }
 
+    func testRecoveryReportsUnverifiableFileAndLeavesBothLinksUntouched() async throws {
+        let fixture = try Fixture(training: false)
+        defer { fixture.remove() }
+        let source = try fixture.write("invoice.txt", in: fixture.inbox, text: "original")
+        let state = try interruptedState(fixture: fixture, source: source)
+        let other = fixture.inbox.appendingPathComponent("another.txt")
+        try FileManager.default.linkItem(at: source, to: other)
+        try save(state, directory: fixture.stateDirectory)
+        let service = try ArchiveService(directory: fixture.stateDirectory)
+        try await service.recover()
+        let snapshot = await service.snapshot()
+        let operation = try XCTUnwrap(snapshot.operations.first)
+        XCTAssertEqual(operation.status, .needsReview)
+        XCTAssertTrue(operation.error?.contains(source.lastPathComponent) == true)
+        XCTAssertTrue(operation.error?.contains("单链接") == true)
+        XCTAssertEqual(try String(contentsOf: source, encoding: .utf8), "original")
+        XCTAssertEqual(try String(contentsOf: other, encoding: .utf8), "original")
+        XCTAssertFalse(ArchiveFileSystem.exists(operation.destination))
+    }
+
     func testSavedInterruptedPlansPreserveForwardAndUndoStagingDataForReview() async throws {
         for status in [ArchiveOperationStatus.planned, .undoPlanned] {
             let fixture = try Fixture(training: false)

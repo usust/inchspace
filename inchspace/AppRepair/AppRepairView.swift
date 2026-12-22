@@ -57,7 +57,7 @@ struct AppRepairView: WorkspacePage {
         .animation(reduceMotion ? nil : AppMotion.feedback, value: isDropTargeted)
         .appWindowToolbar(.appRepair, subtitle: "检查应用结构、签名、架构和隔离状态") {
             Button(model.report == nil ? "选择应用…" : "更换应用…", systemImage: "folder", action: selectApplication)
-                .appPrimaryToolbarAction()
+                .labelStyle(.titleAndIcon)
                 .disabled(busy).help(busy ? "正在处理当前应用" : "选择本机应用以检测")
                 .accessibilityLabel(model.report == nil ? "选择要检测的应用" : "更换检测应用")
         }
@@ -185,9 +185,15 @@ struct AppRepairView: WorkspacePage {
                     Button("打开应用", action: model.openApplication).buttonStyle(.bordered)
                 } else {
                     Text(report.summary).font(.headline)
-                    Text(report.needsRepair && report.structureIsValid ? "移除下载隔离属性，并刷新系统中的应用注册信息。" : "当前没有可由本工具安全自动修复的项目。")
+                    let issues = report.findings.filter { $0.id != "quarantine" && ($0.kind == .failure || $0.kind == .warning) }
+                    if !issues.isEmpty {
+                        Text(issues.map(\.title).joined(separator: "、")).font(.callout).fixedSize(horizontal: false, vertical: true)
+                        Text("移除隔离属性无法解决这些问题。建议先从开发者官方渠道获取已签名并公证的版本。")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                    Text(report.needsRepair && report.structureIsValid ? "此操作只移除下载隔离属性，并刷新系统中的应用注册信息。" : "当前没有可由本工具安全自动修复的项目。")
                         .font(.callout).foregroundStyle(.secondary)
-                    Button("移除隔离属性…") { showsRepairConfirmation = true }.buttonStyle(.borderedProminent)
+                    Button("移除隔离属性…") { showsRepairConfirmation = true }.buttonStyle(.bordered)
                         .disabled(!report.needsRepair || !report.structureIsValid)
                         .help(!report.structureIsValid ? "应用结构不完整" : (report.needsRepair ? "查看变更并确认" : "应用没有下载隔离属性"))
                 }

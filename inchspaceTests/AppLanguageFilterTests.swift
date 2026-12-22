@@ -4,6 +4,25 @@ import XCTest
 
 @MainActor
 final class AppLanguageFilterTests: XCTestCase {
+    func testLanguageDraftSurvivesFilteringAndReselectingUntilDiscarded() {
+        let model = AppLanguageViewModel()
+        let app = application("/Applications/Draft.app", "org.inchspace.fixture.\(UUID())")
+        model.applications = [app]
+        model.selection = app.id
+        model.loadPreference()
+        model.chooseDraft("fr")
+        model.search = "no-match"
+        model.loadPreference()
+        XCTAssertNil(model.selection)
+        XCTAssertEqual(model.drafts[app.id], "fr")
+        model.search = ""
+        model.selection = app.id
+        model.loadPreference()
+        XCTAssertEqual(model.selectedLanguage, "fr")
+        model.chooseDraft(model.savedLanguage)
+        XCTAssertTrue(model.drafts.isEmpty)
+    }
+
     private func application(_ path: String, _ identifier: String? = nil) -> LanguageApplication {
         LanguageApplication(url: URL(fileURLWithPath: path), name: URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent,
                             bundleIdentifier: identifier, languages: [])

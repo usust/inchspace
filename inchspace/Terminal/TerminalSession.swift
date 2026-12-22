@@ -23,6 +23,11 @@ final class TerminalPane: ObservableObject, Identifiable {
     }
 
     var isRunning: Bool { terminalView.process.running }
+    var hasForegroundJob: Bool {
+        guard let process = terminalView.process, process.childfd >= 0 else { return false }
+        let foreground = tcgetpgrp(process.childfd)
+        return foreground > 0 && foreground != process.shellPid
+    }
     func startIfNeeded() { owner?.startIfNeeded(self) }
     func reconnect() { owner?.reconnect(self) }
     func terminate() { owner?.terminate(self) }
@@ -88,6 +93,25 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     let createdAt: Date
 
     @Published var title: String
+    // Keep an optional display alias separate from the title reported by the active shell.
+    @Published private(set) var tabName: String?
+    @Published var tabColor: TerminalTabColor = .none
+    @Published var isTabPinned = false
+    var tabTitle: String { tabName ?? title }
+    var tabDetails: String {
+        var details = [tabTitle]
+        if tabName != nil && tabTitle != title { details.append(title) }
+        if case .ssh(_, let endpoint) = kind { details.append(endpoint) }
+        if isTabPinned { details.append("已固定") }
+        if tabColor != .none { details.append(tabColor.rawValue + "标记") }
+        return details.joined(separator: " · ")
+    }
+
+    func renameTab(_ value: String) {
+        let name = value.components(separatedBy: .controlCharacters).joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        tabName = name.isEmpty ? nil : name
+    }
     @Published private(set) var panes: [TerminalPane] = []
     @Published private(set) var paneLayout: TerminalPaneLayout
     @Published private(set) var activePaneID: UUID
@@ -566,6 +590,30 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     }
 }
 
+/// Preserve split UTF-8 scalars across PTY reads. Decode only when context is requested.
+struct TerminalOutputBuffer {
+    private static let capacity = 64 * 1024
+    private var bytes = Data()
+    private var truncated = false
+
+    mutating func append(_ slice: ArraySlice<UInt8>) {
+        let tail = slice.suffix(Self.capacity)
+        let excess = bytes.count + slice.count - Self.capacity
+        if excess > 0 {
+            truncated = true
+            bytes.removeFirst(min(excess, bytes.count))
+        }
+        bytes.append(contentsOf: tail)
+    }
+
+    var text: String {
+        if truncated, let newline = bytes.firstIndex(of: 10), newline + 1 < bytes.endIndex {
+            return String(decoding: bytes[(newline + 1)...], as: UTF8.self)
+        }
+        return String(decoding: bytes.drop(while: { $0 & 0xc0 == 0x80 }), as: UTF8.self)
+    }
+}
+
 private final class SessionTerminalView: LocalProcessTerminalView {
     var shouldRestoreFocus: (() -> Bool)?
     var onDataReceived: (() -> Void)?
@@ -575,8 +623,9 @@ private final class SessionTerminalView: LocalProcessTerminalView {
     var onReturn: (() -> Void)?
     var automaticallyCopiesSelection = true
     var isProgrammaticAIWrite = false
-    private(set) var recentOutput = ""
-    private var markerBuffer = ""
+    var recentOutput: String { output.text }
+    private var output = TerminalOutputBuffer()
+    private var markerBuffer = [UInt8]()
     private let searchButtonCursorOwner = SearchButtonCursorOwner()
     private let searchFieldCursorOwner = SearchFieldCursorOwner()
     private var searchButtonTrackingAreas: [ObjectIdentifier: (NSButton, NSTrackingArea)] = [:]
@@ -604,11 +653,8 @@ private final class SessionTerminalView: LocalProcessTerminalView {
 
     override func dataReceived(slice: ArraySlice<UInt8>) {
         super.dataReceived(slice: slice)
-        if let text = String(bytes: slice, encoding: .utf8) {
-            recentOutput += text
-            if recentOutput.count > 24_000 { recentOutput = String(recentOutput.suffix(20_000)) }
-            inspectCommandMarkers(text)
-        }
+        output.append(slice)
+        inspectCommandMarkers(slice)
         onDataReceived?()
     }
 
@@ -680,18 +726,27 @@ private final class SessionTerminalView: LocalProcessTerminalView {
         onAskAI?(text)
     }
 
-    private func inspectCommandMarkers(_ text: String) {
-        markerBuffer = String((markerBuffer + text).suffix(2_000))
-        let pattern = #"inchspaceAIExit=([0-9A-Fa-f-]{36}):(-?\d+)"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return }
-        let ns = markerBuffer as NSString
-        let matches = regex.matches(in: markerBuffer, range: NSRange(location: 0, length: ns.length))
-        for match in matches {
-            guard let id = UUID(uuidString: ns.substring(with: match.range(at: 1))),
-                  let code = Int(ns.substring(with: match.range(at: 2))) else { continue }
-            onCommandExit?(id, code)
+    private static let markerPrefix = Array("\u{1b}]1337;inchspaceAIExit=".utf8)
+
+    private func inspectCommandMarkers(_ slice: ArraySlice<UInt8>) {
+        // An OSC may straddle reads. Wait for BEL so a partial exit code cannot finish a command.
+        guard !markerBuffer.isEmpty || slice.contains(0x1b) else { return }
+        for byte in slice {
+            if byte == 0x1b { markerBuffer = [byte]; continue }
+            guard !markerBuffer.isEmpty else { continue }
+            if byte == 0x07 {
+                defer { markerBuffer.removeAll(keepingCapacity: true) }
+                guard markerBuffer.starts(with: Self.markerPrefix) else { continue }
+                let fields = markerBuffer.dropFirst(Self.markerPrefix.count).split(separator: 0x3a)
+                guard fields.count == 2, let id = UUID(uuidString: String(decoding: fields[0], as: UTF8.self)),
+                      let code = Int(String(decoding: fields[1], as: UTF8.self)) else { continue }
+                onCommandExit?(id, code)
+            } else if markerBuffer.count < 80 {
+                markerBuffer.append(byte)
+            } else {
+                markerBuffer.removeAll(keepingCapacity: true)
+            }
         }
-        if !matches.isEmpty { markerBuffer = "" }
     }
 
     private var inputBuffer = ""

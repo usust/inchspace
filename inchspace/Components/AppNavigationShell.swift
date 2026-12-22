@@ -5,7 +5,29 @@ import SwiftUI
 struct WorkspaceRoute {
     let destination: SidebarDestination
     var historyDirection: WorkspaceHistory.Direction?
+    var target: WorkspaceEntry.Target?
+    var isStillValid: (() -> Bool)?
     var perform: (@MainActor () -> Void)?
+
+    init(destination: SidebarDestination, historyDirection: WorkspaceHistory.Direction? = nil,
+         perform: (@MainActor () -> Void)? = nil) {
+        self.destination = destination
+        self.historyDirection = historyDirection
+        self.perform = perform
+    }
+
+    init(destination: SidebarDestination, historyDirection: WorkspaceHistory.Direction? = nil,
+         target: WorkspaceEntry.Target, isStillValid: @escaping () -> Bool, perform: @escaping @MainActor () -> Void) {
+        self.destination = destination
+        self.historyDirection = historyDirection
+        self.target = target
+        self.isStillValid = isStillValid
+        self.perform = perform
+    }
+
+    static func review(_ target: WorkspaceEntry.Target, center: NotificationCenter = .default) {
+        center.post(name: .inchspaceGoToTool, object: target)
+    }
 
     static func request(_ destination: SidebarDestination, center: NotificationCenter = .default,
                         perform: @escaping @MainActor () -> Void) {
@@ -36,19 +58,61 @@ enum WorkspaceChange {
 struct AppNavigationShell<Detail: View>: View {
     @Binding var selection: SidebarDestination
     var routeCenter: NotificationCenter = .default
+    var sources: WorkspaceSources? = nil
     @ViewBuilder var detail: (SidebarDestination) -> Detail
     @State private var visibility = NavigationSplitViewVisibility.all
     @State private var searchRequest = 0
     @State private var endSearchRequest = 0
     @State private var reselectRequest = 0
     @State private var hasInlineEdits = false
+    @State private var editorPresented = false
     @State private var pendingChange: WorkspaceChange?
     @State private var showsShortcuts = false
+    @State private var showsActivity = false
+    @State private var customizesOverview = false
+    @State private var expiredTarget = false
+    @State private var searchIndex = WorkspaceSearchIndex()
+    @AppStorage(WorkspaceRecentResources.storageKey) private var viewed = WorkspaceRecentResources()
+    @State private var issues: [WorkspaceEntry] = []
     @State private var toolLibrary = OverviewLibraryState()
     @State private var navigation = WorkspaceNavigation()
     @AppStorage(RecentTools.storageKey) private var recent = RecentTools()
     @AppStorage(PinnedTools.storageKey) private var pins = PinnedTools()
     @AppStorage("overview.showFavorites") private var showFavorites = false
+
+    private var searchResults: [WorkspaceEntry] {
+        let query = toolLibrary.searchTerm
+        guard !query.isEmpty else { return [] }
+        let catalog = OverviewToolLibrary.toolEntries + (sources?.resources ?? [])
+        return searchIndex.matches(query, entries: catalog, kind: toolLibrary.kind, from: selection, recent: viewed.targets)
+    }
+
+    private func valid(_ target: WorkspaceEntry.Target) -> Bool {
+        if case .tool = target { return true }
+        return sources?.isValid(target) == true
+    }
+
+    private func review(_ target: WorkspaceEntry.Target) {
+        guard valid(target) else { expiredTarget = true; return }
+        request(.open(sources?.route(to: target) ?? WorkspaceRoute(destination: target.page)))
+    }
+
+    private func reviewIssue(_ target: WorkspaceEntry.Target) {
+        guard let sources, sources.isPending(target) else { expiredTarget = true; return }
+        var route = sources.route(to: target)
+        route.isStillValid = { sources.isPending(target) }
+        request(.open(route))
+    }
+
+    private var activity: WorkspaceActivity {
+        WorkspaceActivity(items: issues, showAll: { showsActivity = true }, review: review,
+                          reviewIssue: reviewIssue, recent: { sources.map { viewed.entries(in: $0) } ?? [] },
+                          recordProjectSelection: { id in
+                              guard valid(.project(id)), navigation.recordProject(id, on: selection,
+                                      selectedID: sources?.extras?.selectedProjectID()) else { return }
+                              viewed.record(.project(id))
+                          })
+    }
 
     private var sidebarSelection: Binding<SidebarDestination?> {
         Binding(get: { selection }, set: { item in
@@ -58,7 +122,7 @@ struct AppNavigationShell<Detail: View>: View {
     }
 
     private func request(_ change: WorkspaceChange) {
-        guard pendingChange == nil else { return }
+        guard pendingChange == nil, !editorPresented else { return }
         if hasInlineEdits && change.leaves(selection) {
             pendingChange = change
         } else { apply(change) }
@@ -68,13 +132,28 @@ struct AppNavigationShell<Detail: View>: View {
         switch change {
         case .close(let page):
             let next = navigation.close(page, selection: selection)
-            if next != selection { selection = next }
-        case .open(let route):
-            if let direction = route.historyDirection {
-                guard navigation.history.destination(direction) == route.destination else { return }
-                _ = navigation.history.move(direction)
+            if next != selection {
+                ToolSettingsRequest.shared.action = nil
+                PetSettingsRequest.shared.query = nil
+                selection = next
             }
+        case .open(let route):
+            guard route.isStillValid?() != false else {
+                dismissLibrary()
+                expiredTarget = true
+                return
+            }
+            if let direction = route.historyDirection {
+                let expected = route.target ?? .tool(route.destination)
+                guard navigation.history.target(direction, valid: valid) == expected else { expiredTarget = true; return }
+                _ = navigation.history.moveTarget(direction, valid: valid)
+            } else if let target = route.target {
+                navigation.history.visit(from: selection, target: target, selectedProjectID: sources?.extras?.selectedProjectID())
+            }
+            if let target = route.target, target.canRemember { viewed.record(target) }
             dismissLibrary()
+            ToolSettingsRequest.shared.action = nil
+            PetSettingsRequest.shared.query = nil
             if selection == route.destination { reselectRequest += 1 }
             else { selection = route.destination }
             route.perform?()
@@ -92,18 +171,16 @@ struct AppNavigationShell<Detail: View>: View {
                 ZStack(alignment: .topLeading) {
                     detail(selection)
                         .environment(\.workspaceDestination, selection)
+                        .environment(\.compactToolHeader, geometry.size.height < 650)
+                        .environment(\.workspaceActivity, activity)
                         .environment(\.launchpadRequest, reselectRequest)
                         .id(selection)
                         .onPreferenceChange(UnsavedInlineEdits.self) { hasInlineEdits = $0 }
+                        .onPreferenceChange(WorkspaceEditorPresented.self) { editorPresented = $0 }
                         .disabled(toolLibrary.isVisible)
                         .allowsHitTesting(!toolLibrary.isVisible)
                         .accessibilityHidden(toolLibrary.isVisible)
-                    if toolLibrary.isVisible {
-                        OverviewToolLibrary(query: toolLibrary.searchTerm, source: selection,
-                                            onSelect: { sidebarSelection.wrappedValue = $0 }, close: dismissLibrary)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                            .background(Color(nsColor: .windowBackgroundColor))
-                    }
+                    if toolLibrary.isVisible { libraryOverlay }
                 }
                 .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
                 .clipped()
@@ -111,6 +188,12 @@ struct AppNavigationShell<Detail: View>: View {
             }
         }
         .navigationSplitViewStyle(.balanced)
+        .background {
+            if let sources {
+                WorkspaceActivityMonitor(runner: sources.runner, sync: sources.sync, remote: sources.remote, chat: sources.chat)
+                    .onPreferenceChange(WorkspaceActivityItems.self) { items in issues = WorkspaceActivity.distinct(items) }
+            }
+        }
         .onGeometryChange(for: Bool.self) { $0.size.width < AppTokens.sidebarBreakpoint } action: { isCompact in
             visibility = isCompact ? .detailOnly : .all
         }
@@ -118,26 +201,58 @@ struct AppNavigationShell<Detail: View>: View {
         .environment(\.overviewLibrary, $toolLibrary)
         .focusedSceneValue(\.toolSearchContext, ToolSearchContext(destination: selection, libraryVisible: toolLibrary.isVisible))
         .onChange(of: selection, initial: true) { previous, item in
-            navigation.visit(from: previous, to: item)
+            navigation.visit(from: previous, to: item, selectedProjectID: sources?.extras?.selectedProjectID())
             if previous != item { recent.record(item) }
         }
         .onChange(of: toolLibrary.browsing) { _, browsing in
             if browsing { searchRequest += 1 }
         }
         .onReceive(NotificationCenter.default.publisher(for: .inchspaceShowToolSearch)) { _ in
+            guard !editorPresented else { return }
             searchRequest += 1
         }
         .onReceive(routeCenter.publisher(for: .inchspaceGoToTool)) { event in
-            if let route = event.object as? WorkspaceRoute { request(.open(route)) }
+            if let target = event.object as? WorkspaceEntry.Target { review(target) }
+            else if let route = event.object as? WorkspaceRoute { request(.open(route)) }
             else if let item = event.object as? SidebarDestination { sidebarSelection.wrappedValue = item }
         }
         .onReceive(NotificationCenter.default.publisher(for: .inchspaceShowShortcuts)) { _ in showsShortcuts = true }
+        .onChange(of: ToolSettingsRequest.shared.action, initial: true) { _, action in
+            guard action == .overviewLayout, selection == .overview else { return }
+            ToolSettingsRequest.shared.action = nil
+            customizesOverview = true
+        }
         .sheet(isPresented: $showsShortcuts) { ShortcutReferenceView() }
+        .sheet(isPresented: $customizesOverview) { OverviewModuleEditor() }
+        .alert("此项目已移除或事项已处理", isPresented: $expiredTarget) {
+            Button("好") {}
+        } message: { Text("已保留当前页面，请重新选择。") }
         .confirmationDialog("\(selection.title)中有未保存的更改", isPresented: Binding(
             get: { pendingChange != nil }, set: { if !$0 { pendingChange = nil } }
         ), titleVisibility: .visible, presenting: pendingChange) { change in
             Button(change.confirmationTitle, role: .destructive) { apply(change) }
             Button("继续编辑", role: .cancel) { dismissLibrary() }
+        }
+    }
+
+    @ViewBuilder private var libraryOverlay: some View {
+        let results = searchResults
+        let library = OverviewToolLibrary(query: toolLibrary.searchTerm, source: selection, kind: $toolLibrary.kind,
+                                          browsing: toolLibrary.browsing, results: results,
+                                          selectedID: toolLibrary.selection(in: results)?.id,
+                                          onSelect: review, close: dismissLibrary, clear: { toolLibrary.query = "" })
+        if toolLibrary.browsing {
+            library.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .background(Color(nsColor: .windowBackgroundColor))
+        } else {
+            ZStack(alignment: .topTrailing) {
+                Color.black.opacity(0.08).onTapGesture(perform: dismissLibrary).accessibilityHidden(true)
+                library
+                    .frame(maxWidth: 510, maxHeight: results.isEmpty ? 225 : 67 + CGFloat(min(results.count, 7)) * 54)
+                    .appSurface(cornerRadius: AppTokens.radiusPanel)
+                    .shadow(color: .black.opacity(0.14), radius: 14, y: 5)
+                    .padding(.top, 8).padding(.horizontal, AppTokens.compactMargin).padding(.bottom, 12)
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
@@ -151,7 +266,7 @@ struct AppNavigationShell<Detail: View>: View {
             historyButton(.back)
             historyButton(.forward)
         }
-        AppToolbar(destination: selection, browsing: toolLibrary.isVisible)
+        AppToolbar(destination: selection, browsing: toolLibrary.browsing)
         ToolbarSpacer(.flexible, placement: .primaryAction)
         if visibility == .detailOnly && (selection != .workspace || toolLibrary.isVisible) {
             ToolbarItem(id: "workspace-launchpad", placement: .primaryAction) {
@@ -160,8 +275,13 @@ struct AppNavigationShell<Detail: View>: View {
                     .help("打开启动台（⇧⌘L）")
             }
         }
+        if sources != nil {
+            ToolbarItem(id: "workspace-activity", placement: .primaryAction) {
+                WorkspaceActivityMenu(items: issues, review: reviewIssue, showing: $showsActivity)
+            }
+        }
         ToolbarItem(id: "overview-search", placement: .primaryAction) {
-            toolSearch.frame(width: min(300, max(160, width * 0.40)))
+            toolSearch.frame(width: min(300, max(160, width * 0.36)))
         }.sharedBackgroundVisibility(.hidden)
         if toolLibrary.isVisible {
             ToolbarItem(id: "close-library", placement: .primaryAction) {
@@ -171,11 +291,13 @@ struct AppNavigationShell<Detail: View>: View {
             ToolbarItem(id: "overview-options", placement: .primaryAction) {
                 Menu("总览显示选项", systemImage: "slider.horizontal.3") {
                     Picker("工具区域", selection: $showFavorites) {
-                        Text("最近使用").tag(false)
+                        Text(OverviewShortcuts.recentTitle(recent)).tag(false)
                         Text("收藏").tag(true)
-                    }
-                    .pickerStyle(.inline)
-                }.menuIndicator(.hidden).help("选择展示最近使用或收藏的工具")
+                    }.pickerStyle(.inline)
+                    Divider()
+                    Button("自定义总览…", systemImage: "rectangle.3.group") { customizesOverview = true }
+                    Button("在全部工具中管理收藏…") { toolLibrary = OverviewLibraryState(browsing: true) }
+                }.menuIndicator(.hidden).help("选择总览显示的工具或管理收藏")
             }
         } else if selection.section != nil {
             ToolbarItem(id: "workspace-pin", placement: .primaryAction) {
@@ -195,11 +317,12 @@ struct AppNavigationShell<Detail: View>: View {
     }
 
     private var toolSearch: some View {
-        LocalToolSearchField(prompt: "搜索工具", text: $toolLibrary.query, focusRequest: searchRequest,
+        LocalToolSearchField(prompt: "搜索工具和资源", text: $toolLibrary.query, focusRequest: searchRequest,
                              endEditingRequest: endSearchRequest, onCancel: dismissLibrary, onSubmit: {
-            let query = toolLibrary.searchTerm
-            guard !query.isEmpty, let first = OverviewToolLibrary.matches(query).first else { return }
-            sidebarSelection.wrappedValue = first
+            if let entry = toolLibrary.selection(in: searchResults) { review(entry.id) }
+        }, onMove: { step in
+            let results = searchResults
+            return toolLibrary.move(step, in: results)
         })
         .background {
             RoundedRectangle(cornerRadius: 10)
@@ -218,18 +341,21 @@ struct AppNavigationShell<Detail: View>: View {
     }
 
     private func historyButton(_ direction: WorkspaceHistory.Direction) -> some View {
-        let target = toolLibrary.isVisible ? (direction == .back ? selection : nil) : navigation.history.destination(direction)
+        let target = toolLibrary.isVisible ? (direction == .back ? WorkspaceEntry.Target.tool(selection) : nil)
+            : navigation.history.target(direction, valid: valid)
         let title = direction == .back ? "后退" : "前进"
         return Button(title, systemImage: direction == .back ? "chevron.backward" : "chevron.forward") {
             if toolLibrary.isVisible {
                 dismissLibrary()
             } else if let target {
-                request(.open(WorkspaceRoute(destination: target, historyDirection: direction)))
+                var route = sources?.route(to: target) ?? WorkspaceRoute(destination: target.page)
+                route.historyDirection = direction
+                request(.open(route))
             }
         }
         .disabled(target == nil)
         .accessibilityIdentifier(direction == .back ? "workspace.history.back" : "workspace.history.forward")
-        .help(target.map { "\(title)到\($0.title)" } ?? title)
+        .help(target.map { "\(title)到\($0.page.title)" } ?? title)
     }
 }
 
@@ -246,6 +372,12 @@ enum LaunchpadNavigation {
             return history.move(direction)
         }
     }
+}
+
+/// Menu commands and notifications can still arrive while a sheet owns an unsaved draft.
+struct WorkspaceEditorPresented: PreferenceKey {
+    static var defaultValue: Bool { false }
+    static func reduce(value: inout Bool, nextValue: () -> Bool) { value = nextValue() || value }
 }
 
 /// Inline editors do not attach an NSWindow sheet, so the launch shortcut cannot detect them through AppKit.
@@ -265,8 +397,17 @@ struct WorkspaceNavigation {
     private(set) var openPages: [SidebarDestination] = []
     var history = WorkspaceHistory()
 
-    mutating func visit(from previous: SidebarDestination, to page: SidebarDestination) {
+    /// A save may finish after the user already selected another project or left this page.
+    /// It may update history for the current selection but must never navigate by itself.
+    mutating func recordProject(_ id: UUID, on page: SidebarDestination, selectedID: UUID?) -> Bool {
+        guard page == .projects, selectedID == id else { return false }
+        history.visit(from: .projects, target: .project(id), selectedProjectID: id)
+        return true
+    }
+
+    mutating func visit(from previous: SidebarDestination, to page: SidebarDestination, selectedProjectID: UUID? = nil) {
         history.visit(from: previous, to: page)
+        if page == .projects { history.captureSelectedProject(selectedProjectID) }
         if page != .overview && !openPages.contains(page) { openPages.append(page) }
     }
 
@@ -283,36 +424,67 @@ struct WorkspaceNavigation {
 /// Window navigation includes the overview and launchpad, unlike the persisted recent tools.
 struct WorkspaceHistory {
     enum Direction: Int { case back = -1, forward = 1 }
-    private var pages: [SidebarDestination] = []
+    private var pages: [WorkspaceEntry.Target] = []
     private var index = 0
 
     mutating func visit(from old: SidebarDestination, to new: SidebarDestination) {
-        if pages.isEmpty { pages = [old] }
-        guard pages[index] != new else { return }
+        if pages.isEmpty { pages = [.tool(old)] }
+        // A selection change echoes a resource visit already recorded by apply().
+        guard pages[index].page != new else { return }
+        visit(from: old, target: .tool(new))
+    }
+
+    /// A sidebar visit and a restored window select the default project without a resource route.
+    /// Capture it in place so Back from another project restores the actual selection.
+    mutating func captureSelectedProject(_ id: UUID?) {
+        guard let id, pages.indices.contains(index), pages[index] == .tool(.projects) else { return }
+        pages[index] = .project(id)
+    }
+
+    mutating func visit(from old: SidebarDestination, target: WorkspaceEntry.Target, selectedProjectID: UUID? = nil) {
+        if pages.isEmpty { pages = [.tool(old)] }
+        captureSelectedProject(selectedProjectID)
+        let destination = target == .tool(.projects) ? selectedProjectID.map(WorkspaceEntry.Target.project) ?? target : target
+        guard pages[index] != destination else { return }
         pages.removeSubrange((index + 1)...)
-        pages.append(new)
+        pages.append(destination)
         if pages.count > 64 { pages.removeFirst() }
         index = pages.count - 1
     }
 
+    private func position(_ direction: Direction, valid: (WorkspaceEntry.Target) -> Bool) -> Int? {
+        var next = index + direction.rawValue
+        while pages.indices.contains(next) {
+            if valid(pages[next]) && pages[next] != pages[index] { return next }
+            next += direction.rawValue
+        }
+        return nil
+    }
+
+    func target(_ direction: Direction, valid: (WorkspaceEntry.Target) -> Bool) -> WorkspaceEntry.Target? {
+        position(direction, valid: valid).map { pages[$0] }
+    }
+
     func destination(_ direction: Direction) -> SidebarDestination? {
-        let next = index + direction.rawValue
-        return pages.indices.contains(next) ? pages[next] : nil
+        target(direction, valid: { _ in true })?.page
+    }
+
+    mutating func moveTarget(_ direction: Direction, valid: (WorkspaceEntry.Target) -> Bool) -> WorkspaceEntry.Target? {
+        guard let next = position(direction, valid: valid) else { return nil }
+        index = next
+        return pages[index]
     }
 
     mutating func move(_ direction: Direction) -> SidebarDestination? {
-        guard let item = destination(direction) else { return nil }
-        index += direction.rawValue
-        return item
+        moveTarget(direction, valid: { _ in true })?.page
     }
 
-    /// Keep both history branches and collapse adjacent duplicates left by a closed page.
     mutating func remove(_ closed: SidebarDestination, selecting selection: SidebarDestination) {
-        var remaining: [SidebarDestination] = []
+        var remaining: [WorkspaceEntry.Target] = []
         var cursor = 0
         for (position, page) in pages.enumerated() {
-            let item = position == index ? selection : page
-            guard item != closed else { continue }
+            let item = position == index && page.page == closed ? .tool(selection) : page
+            guard item.page != closed else { continue }
             if remaining.last != item { remaining.append(item) }
             if position == index { cursor = remaining.count - 1 }
         }

@@ -5,43 +5,68 @@ struct RunnerDashboardView: View {
     let addTask: (UUID?) -> Void
     let editTask: (RunnerTask) -> Void
     let showLogs: (UUID) -> Void
+    @Binding var revealedID: UUID?
     @SceneStorage("runner.favoritesOnly") private var favoritesOnly = false
     @State private var groupDraft: RunnerGroupDraft?
     @State private var deletingGroup: RunnerTaskGroup?
     @State private var collapsedGroups: Set<UUID?> = []
+    @State private var showingHistory = false
 
     private let columns = [GridItem(.adaptive(minimum: 266, maximum: 410), spacing: 12, alignment: .top)]
 
     var body: some View {
-        let sections = store.taskSections(favoritesOnly: favoritesOnly)
-        ScrollView {
-            VStack(alignment: .leading, spacing: AppTokens.cardPadding) {
-                HStack(spacing: AppTokens.cardPadding) {
-                    machineOverview
-                    if store.tasks.contains(where: \.isFavorite) {
-                        Toggle("仅看收藏", isOn: $favoritesOnly).toggleStyle(.checkbox).fixedSize()
+        let sections = store.taskSections(favoritesOnly: favoritesOnly, including: revealedID)
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: AppTokens.cardPadding) {
+                    HStack(spacing: AppTokens.cardPadding) {
+                        machineOverview
+                        if store.tasks.contains(where: \.isFavorite) {
+                            Toggle("仅看收藏", isOn: $favoritesOnly).toggleStyle(.checkbox).fixedSize()
+                        }
+                        Button("运行历史", systemImage: "clock.arrow.circlepath") { showingHistory = true }
+                            .buttonStyle(WorkspaceOutlineButtonStyle()).fixedSize()
+                        Button("新建分组", systemImage: "folder.badge.plus") { groupDraft = RunnerGroupDraft() }
+                            .buttonStyle(WorkspaceOutlineButtonStyle()).fixedSize()
                     }
-                    Button("新建分组", systemImage: "folder.badge.plus") { groupDraft = RunnerGroupDraft() }
-                        .buttonStyle(WorkspaceOutlineButtonStyle()).fixedSize()
-                }
-                if !store.tasks.isEmpty && sections.lazy.flatMap(\.tasks).allSatisfy(hasNeverRun) {
-                    Text("首次运行后，可在任务日志中查看输出和退出码。").font(.caption).foregroundStyle(.secondary)
-                }
-                ForEach(sections) { section in
-                    VStack(alignment: .leading, spacing: AppTokens.inlineGap) {
-                        if !store.taskGroups.isEmpty { sectionHeader(section) }
-                        if !section.tasks.isEmpty && (store.taskGroups.isEmpty || !collapsedGroups.contains(section.id)) {
-                            taskGrid(section.tasks)
+                    if let error = store.historyError { AppBanner(error, severity: .error) }
+                    if !store.tasks.isEmpty && sections.lazy.flatMap(\.tasks).allSatisfy(hasNeverRun) {
+                        Text("首次运行后，可在任务日志中查看输出和退出码。").font(.caption).foregroundStyle(.secondary)
+                    }
+                    ForEach(sections) { section in
+                        VStack(alignment: .leading, spacing: AppTokens.inlineGap) {
+                            if !store.taskGroups.isEmpty { sectionHeader(section) }
+                            if !section.tasks.isEmpty && (store.taskGroups.isEmpty || !collapsed(section)) {
+                                taskGrid(section.tasks)
+                            }
                         }
                     }
+                    if store.tasks.isEmpty { emptyTasks }
                 }
-                if store.tasks.isEmpty { emptyTasks }
+                .padding(.horizontal, AppTokens.compactMargin)
+                .padding(.vertical, AppTokens.cardPadding)
+                .frame(maxWidth: AppTokens.browserWidth, alignment: .leading)
+                .frame(maxWidth: .infinity)
             }
-            .padding(.horizontal, AppTokens.compactMargin)
-            .padding(.vertical, AppTokens.cardPadding)
-            .frame(maxWidth: AppTokens.browserWidth, alignment: .leading)
-            .frame(maxWidth: .infinity)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if let task = store.tasks.first(where: { $0.id == revealedID }) {
+                    HStack {
+                        Label("临时定位到“\(task.name)”", systemImage: "scope").lineLimit(1)
+                        Spacer()
+                        Button("恢复筛选") { revealedID = nil }.buttonStyle(.link)
+                    }
+                    .padding(.horizontal, AppTokens.compactMargin).frame(height: 36).background(.bar)
+                }
+            }
+            .task(id: revealedID) {
+                guard let revealedID else { return }
+                await Task.yield()
+                if !Task.isCancelled { proxy.scrollTo(revealedID, anchor: .center) }
+            }
+            .onChange(of: favoritesOnly) { _, _ in revealedID = nil }
         }
+        .sheet(isPresented: $showingHistory) { RunnerHistoryView(store: store) }
+        .preference(key: WorkspaceEditorPresented.self, value: groupDraft != nil)
         .sheet(item: $groupDraft) { draft in
             RunnerGroupEditor(draft: draft, tasks: store.tasks, groups: store.taskGroups) { edited in
                 try store.saveGroup(edited)
@@ -68,12 +93,15 @@ struct RunnerDashboardView: View {
 
     private func hasNeverRun(_ task: RunnerTask) -> Bool {
         let snapshot = store.snapshots[task.id]
-        return snapshot?.startedAt == nil && snapshot?.lastExitCode == nil
+        return snapshot?.startedAt == nil && snapshot?.lastExitCode == nil && store.history.runs(task.id).isEmpty
+    }
+
+    private func collapsed(_ section: RunnerTaskSection) -> Bool {
+        collapsedGroups.contains(section.id) && !section.tasks.contains { $0.id == revealedID }
     }
 
     private func sectionHeader(_ section: RunnerTaskSection) -> some View {
-        let collapsed = collapsedGroups.contains(section.id)
-        let running = section.tasks.filter { store.snapshots[$0.id]?.state.isActive == true }.count
+        let collapsed = collapsed(section)
         return HStack(spacing: AppTokens.inlineGap) {
             Button {
                 if section.tasks.isEmpty, let group = section.group {
@@ -81,6 +109,7 @@ struct RunnerDashboardView: View {
                 } else if collapsed {
                     collapsedGroups.remove(section.id)
                 } else {
+                    if section.tasks.contains(where: { $0.id == revealedID }) { revealedID = nil }
                     collapsedGroups.insert(section.id)
                 }
             } label: {
@@ -91,8 +120,8 @@ struct RunnerDashboardView: View {
                     Image(systemName: section.group == nil ? "tray" : "folder")
                         .foregroundStyle(section.group == nil ? Color.secondary : Color.accentColor)
                     Text(section.title).font(AppTokens.sectionTitle).lineLimit(1).help(section.title)
-                    Text(running == 0 ? "\(section.tasks.count) 项任务" : "\(section.tasks.count) 项任务 · \(running) 项运行中")
-                        .font(.callout).foregroundStyle(.secondary).monospacedDigit().fixedSize()
+                    Text(store.statusSummary(for: section.tasks))
+                        .font(.callout).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
                     Spacer(minLength: 0)
                 }.contentShape(Rectangle())
             }
@@ -148,6 +177,12 @@ struct RunnerDashboardView: View {
                     favorite: { store.toggleFavorite(task.id) },
                     delete: { store.delete(task.id) }
                 )
+                .overlay {
+                    if task.id == revealedID {
+                        RoundedRectangle(cornerRadius: AppTokens.radiusCard).strokeBorder(Color.accentColor, lineWidth: 2)
+                    }
+                }
+                .id(task.id)
             }
         }
     }
@@ -197,7 +232,14 @@ private struct RunnerTaskCard: View {
             header
             if showsDetails {
                 Grid(alignment: .leading, horizontalSpacing: 20, verticalSpacing: 8) {
-                    GridRow { info("PID", snapshot.pid.map(String.init) ?? "—"); info("运行时间", RunnerFormat.duration(snapshot.uptime)) }
+                    GridRow {
+                        info("PID", snapshot.pid.map(String.init) ?? "—")
+                        if snapshot.startedAt != nil, snapshot.finishedAt == nil {
+                            TimelineView(.periodic(from: .now, by: 1)) { _ in info("运行时间", RunnerFormat.duration(snapshot.uptime)) }
+                        } else {
+                            info("运行时间", snapshot.startedAt == nil ? "—" : RunnerFormat.duration(snapshot.uptime))
+                        }
+                    }
                     GridRow { info("启动时间", snapshot.startedAt?.formatted(date: .omitted, time: .shortened) ?? "—"); info("最近退出码", snapshot.lastExitCode.map(String.init) ?? "—") }
                 }
             }
@@ -337,15 +379,14 @@ extension RunnerTaskState {
         case .running: .success
         case .starting: .inProgress
         case .failed: .error
-        case .paused: .pending
-        case .stopped: .neutral
+        case .paused, .stopped: .neutral
         }
     }
 }
 
 enum RunnerFormat {
     static func duration(_ interval: TimeInterval) -> String {
-        guard interval >= 1 else { return "—" }
+        guard interval >= 1 else { return "不到 1 秒" }
         let seconds = Int(interval)
         if seconds < 60 { return "\(seconds)秒" }
         if seconds < 3600 { return "\(seconds / 60)分钟" }

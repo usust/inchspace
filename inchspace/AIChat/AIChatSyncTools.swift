@@ -20,7 +20,7 @@ struct AIChatSyncTools {
     }
 
     private func requireLoadedTasks() throws {
-        guard !(store.tasks.isEmpty && store.errorMessage != nil),
+        guard !store.loadFailed, !(store.tasks.isEmpty && store.errorMessage != nil),
               Set(store.tasks.map(\.id)).count == store.tasks.count else { throw AIChatToolError.unavailable }
     }
 

@@ -18,12 +18,14 @@ struct RunnerView: WorkspacePage {
     @SceneStorage("runner.page") private var page: Page = .dashboard
     @State private var taskEditor: RunnerTaskEditorRequest?
     @State private var logTaskID: UUID?
+    @State private var revealedID: UUID?
     @State private var showsAddService = false
+    @State private var showsHistory = false
 
     private var subtitle: String {
         switch page {
         case .dashboard:
-            return "\(store.tasks.count) 项任务 · \(store.runningCount) 项运行中"
+            return store.statusSummary(for: store.tasks)
         case .localServices:
             let running = store.localServices.lazy.filter { $0.state == .running }.count
             return "\(store.localServices.count) 项服务 · \(running) 项运行中"
@@ -38,19 +40,31 @@ struct RunnerView: WorkspacePage {
                     store: store,
                     addTask: presentNewTaskEditor,
                     editTask: edit,
-                    showLogs: { logTaskID = $0 }
+                    showLogs: { logTaskID = $0 },
+                    revealedID: $revealedID
                 )
             case .localServices:
                 RunnerLocalServicesView(store: store, showsAddService: $showsAddService)
             }
         }
         .appWindowToolbar(.runner, subtitle: subtitle) { toolbarActions }
+        .background { Color.clear.preference(key: WorkspaceEditorPresented.self, value: taskEditor != nil || showsAddService) }
         .onChange(of: store.requestedLogTaskID, initial: true) { _, id in
             guard let id else { return }
             store.requestedLogTaskID = nil
+            guard store.tasks.contains(where: { $0.id == id }) else { return }
             page = .dashboard
+            revealedID = id
             logTaskID = id
         }
+        .onChange(of: page) { _, page in if page != .dashboard { revealedID = nil } }
+        .onChange(of: ToolSettingsRequest.shared.action, initial: true) { _, action in
+            guard action == .runnerHistory || action == .runnerDashboard else { return }
+            ToolSettingsRequest.shared.action = nil
+            page = .dashboard
+            showsHistory = action == .runnerHistory
+        }
+        .sheet(isPresented: $showsHistory) { RunnerHistoryView(store: store) }
         .onChange(of: store.requestedLocalServiceID, initial: true) { _, id in
             if id != nil { page = .localServices }
         }

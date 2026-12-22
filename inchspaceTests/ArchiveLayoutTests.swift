@@ -5,6 +5,17 @@ import XCTest
 
 @MainActor
 final class ArchiveLayoutTests: XCTestCase {
+    func testOneTimeOnboardingPersistsPausedMonitoring() throws {
+        let suite = "ArchiveLayoutTests.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = ArchiveViewModel(defaults: defaults)
+        model.finishOnboarding(watching: false)
+        XCTAssertEqual(defaults.object(forKey: "archive.autopilot.watching") as? Bool, false)
+        XCTAssertFalse(model.isWatching)
+        XCTAssertFalse(model.isRunning)
+    }
+
     func testDefaultWindowCanShowBrowserAndInspector() {
         XCTAssertEqual(ArchiveWorkbenchLayout.wideMinimumWidth, 980)
         XCTAssertFalse(ArchiveWorkbenchLayout.isWide(width: 979))
@@ -18,6 +29,19 @@ final class ArchiveLayoutTests: XCTestCase {
         XCTAssertGreaterThan(size.height, 0)
         XCTAssertLessThan(size.width, 320)
         XCTAssertLessThan(size.height, 300)
+    }
+
+    func testExclusionEditorFitsInCompactWindow() throws {
+        let suite = "ArchiveLayoutTests.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = ArchiveViewModel(defaults: defaults)
+        let host = NSHostingView(rootView: ArchiveExclusionSheet(model: model))
+        let size = host.fittingSize
+        XCTAssertGreaterThan(size.height, 350)
+        XCTAssertLessThanOrEqual(size.width, 540)
+        XCTAssertLessThanOrEqual(size.height, 530)
+        XCTAssertFalse(model.isReady)
     }
 
     func testLongSubtitleDoesNotIncreaseHeaderHeight() throws {

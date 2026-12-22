@@ -27,11 +27,11 @@ final class ArchiveCleanerTests: XCTestCase {
         return archive
     }
 
-    func testDefaultReplacesOriginalAndReportsDeletedPathsWithoutCreatingCopy() throws {
+    func testExplicitInPlaceReplacesOriginalAndReportsDeletedPathsWithoutCreatingCopy() throws {
         let kept = ["中文目录/笔记 1.txt", "README.md"]
         let removed = ["中文目录/.DS_Store", "__MACOSX/中文目录/._笔记 1.txt", "._README.md"]
         let source = try makeArchive(kept + removed)
-        let result = try XCTUnwrap(ArchiveCleaner.clean(source))
+        let result = try XCTUnwrap(ArchiveCleaner.clean(source, mode: .inPlace))
 
         XCTAssertEqual(result.output, source)
         XCTAssertEqual(result.removedPaths, removed)
@@ -43,7 +43,7 @@ final class ArchiveCleanerTests: XCTestCase {
         XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: source.deletingLastPathComponent().path)),
                        ["contents", source.lastPathComponent])
         let cleaned = try Data(contentsOf: source)
-        XCTAssertNil(try ArchiveCleaner.clean(source))
+        XCTAssertNil(try ArchiveCleaner.clean(source, mode: .inPlace))
         XCTAssertEqual(try Data(contentsOf: source), cleaned)
     }
 
@@ -55,7 +55,7 @@ final class ArchiveCleanerTests: XCTestCase {
         let existing = source.deletingLastPathComponent().appendingPathComponent("项目 1-cleaned.zip")
         try Data("existing".utf8).write(to: existing)
 
-        let result = try XCTUnwrap(ArchiveCleaner.clean(source, mode: .copy))
+        let result = try XCTUnwrap(ArchiveCleaner.clean(source))
         XCTAssertEqual(result.removedPaths, removed)
         let copy = result.output
         XCTAssertEqual(copy.lastPathComponent, "项目 1-cleaned-2.zip")
@@ -76,7 +76,7 @@ final class ArchiveCleanerTests: XCTestCase {
         let folders = ["__MACOSX/", "__MACOSX/资料/", "__MACOSX/资料/图片/"]
         let files = ["__MACOSX/资料/图片/._封面.png", "资料/.DS_Store"]
         let source = try makeArchive(["资料/图片/封面.png"] + folders + files)
-        let result = try XCTUnwrap(ArchiveCleaner.clean(source))
+        let result = try XCTUnwrap(ArchiveCleaner.clean(source, mode: .inPlace))
         XCTAssertEqual(result.removedPaths, files + folders)
         let (status, contents) = try SystemToolCommand.run("/usr/bin/tar", ["-xOf", source.path])
         XCTAssertEqual(status, 0)
@@ -85,7 +85,7 @@ final class ArchiveCleanerTests: XCTestCase {
 
     func testMetadataOnlyArchiveProducesAnEmptyZip() throws {
         let source = try makeArchive([".DS_Store"])
-        let result = try XCTUnwrap(ArchiveCleaner.clean(source))
+        let result = try XCTUnwrap(ArchiveCleaner.clean(source, mode: .inPlace))
         XCTAssertEqual(result.removedPaths, [".DS_Store"])
         let (status, entries) = try SystemToolCommand.run("/usr/bin/tar", ["-tf", source.path])
         XCTAssertEqual(status, 0)
@@ -107,7 +107,7 @@ final class ArchiveCleanerTests: XCTestCase {
         let validBytes = try Data(contentsOf: invalid)
         try Data("invalid".utf8).write(to: invalid)
         let queue = ArchiveCleaningQueue()
-        XCTAssertEqual(queue.saveMode, .inPlace)
+        XCTAssertEqual(queue.saveMode, .copy)
 
         queue.start([dirty, clean, invalid, dirty])
         try await waitForQueue(queue)
@@ -115,8 +115,9 @@ final class ArchiveCleanerTests: XCTestCase {
         XCTAssertEqual(queue.batch.finished, 3)
         XCTAssertTrue(queue.batch.canRetry)
         XCTAssertEqual(queue.batch.details.count, 2)
-        XCTAssertEqual(queue.outputs, [dirty])
-        guard case .saved(let first) = queue.outcomes[dirty] else { return XCTFail("应已清理原包") }
+        let output = dirty.deletingLastPathComponent().appendingPathComponent("项目 1-cleaned.zip")
+        XCTAssertEqual(queue.outputs, [output])
+        guard case .saved(let first) = queue.outcomes[dirty] else { return XCTFail("应已创建副本") }
         XCTAssertEqual(first.removedPaths, [".DS_Store"])
         if case .unchanged = queue.outcomes[clean] {} else { XCTFail("干净的 ZIP 应跳过") }
 
@@ -127,17 +128,79 @@ final class ArchiveCleanerTests: XCTestCase {
         XCTAssertFalse(queue.batch.canRetry)
         XCTAssertEqual(queue.batch.finished, 1)
         XCTAssertEqual(queue.outputs.count, 2)
-        XCTAssertEqual(queue.outputs.first, dirty)
+        XCTAssertEqual(queue.outputs.first, output)
         XCTAssertEqual(queue.outputs.last?.lastPathComponent, "项目 1-cleaned.zip")
         XCTAssertEqual(try Data(contentsOf: invalid), validBytes)
         guard case .saved(let retried) = queue.outcomes[invalid] else { return XCTFail("重试应生成副本") }
         XCTAssertEqual(retried.removedPaths, ["._notes"])
     }
 
+    @MainActor
+    func testInPlaceRetryIncludesPreviewFailuresAndRequiresNewApproval() async throws {
+        let source = try makeArchive([".DS_Store", "first.txt"])
+        let invalid = try makeArchive(["._second", "second.txt"])
+        let replacement = try Data(contentsOf: invalid)
+        try Data("invalid".utf8).write(to: invalid)
+        let queue = ArchiveCleaningQueue()
+        queue.saveMode = .inPlace
+        queue.start([source, invalid])
+        try await waitForQueue(queue)
+        XCTAssertEqual(queue.pending.map(\.source), [source])
+        XCTAssertTrue(queue.confirmation.contains("1 个预览失败"))
+        queue.confirmPreview()
+        try await waitForQueue(queue)
+        XCTAssertEqual(queue.outputs, [source])
+        XCTAssertTrue(queue.batch.canRetry)
+        XCTAssertEqual(queue.resultText, "成功 1，失败 1")
+        try replacement.write(to: invalid)
+        queue.batch.retry()
+        try await waitForQueue(queue)
+        XCTAssertEqual(queue.pending.map(\.source), [invalid])
+        XCTAssertEqual(try Data(contentsOf: invalid), replacement)
+        queue.confirmPreview()
+        try await waitForQueue(queue)
+        XCTAssertFalse(queue.batch.canRetry)
+        XCTAssertEqual(queue.resultText, "成功 2")
+    }
+
+    @MainActor
+    func testInPlacePreviewRequiresOneApprovalAndRejectsStaleSelection() async throws {
+        let source = try makeArchive([".DS_Store", "keep.txt"])
+        let other = try makeArchive(["._a", "._b", "a", "b"])
+        let clean = try makeArchive(["plain.txt"])
+        let original = try Data(contentsOf: source)
+        let modified = try source.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        let queue = ArchiveCleaningQueue()
+        queue.saveMode = .inPlace
+        queue.start([source, source, other, clean])
+        try await waitForQueue(queue)
+        XCTAssertEqual(queue.pending.map(\.matches), [1, 2])
+        XCTAssertTrue(queue.confirmation.contains("3 个元数据"))
+        XCTAssertTrue(queue.outputs.isEmpty)
+        queue.cancelPreview()
+        XCTAssertFalse(queue.awaitingConfirmation)
+        XCTAssertEqual(try source.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate, modified)
+        XCTAssertEqual(try Data(contentsOf: source), original)
+        queue.start([source, other])
+        try await waitForQueue(queue)
+        let replacement = try Data(contentsOf: other)
+        try replacement.write(to: source, options: .atomic)
+        queue.confirmPreview()
+        try await waitForQueue(queue)
+        XCTAssertEqual(try Data(contentsOf: source), replacement)
+        XCTAssertEqual(queue.outputs, [other])
+        XCTAssertTrue(queue.batch.canRetry)
+        queue.batch.retry()
+        try await waitForQueue(queue)
+        XCTAssertEqual(queue.pending.map(\.source), [source])
+        XCTAssertEqual(queue.pending.first?.matches, 2)
+        XCTAssertEqual(try Data(contentsOf: source), replacement)
+    }
+
     func testInvalidArchiveLeavesNoOutput() throws {
         let source = try makeArchive([".env"])
         try Data("invalid".utf8).write(to: source)
-        XCTAssertThrowsError(try ArchiveCleaner.clean(source))
+        XCTAssertThrowsError(try ArchiveCleaner.clean(source, mode: .inPlace))
         XCTAssertEqual(try Data(contentsOf: source), Data("invalid".utf8))
         XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: source.deletingLastPathComponent().path)),
                        ["contents", source.lastPathComponent])
@@ -160,9 +223,12 @@ final class ArchiveCleanerTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         let picker = try XCTUnwrap(findPicker(host))
         XCTAssertEqual(picker.selectedSegment, 0)
-        XCTAssertEqual(picker.label(forSegment: 0), "直接修改原包")
-        XCTAssertEqual(picker.label(forSegment: 1), "创建新副本")
+        XCTAssertEqual(picker.label(forSegment: 0), "创建新副本")
+        XCTAssertEqual(picker.label(forSegment: 1), "修改原包")
         picker.selectedSegment = 1
+        XCTAssertTrue(picker.sendAction(picker.action, to: picker.target))
+        XCTAssertEqual(queue.saveMode, .inPlace)
+        picker.selectedSegment = 0
         XCTAssertTrue(picker.sendAction(picker.action, to: picker.target))
         XCTAssertEqual(queue.saveMode, .copy)
         let source = try makeArchive(["作品集/说明.txt", "作品集/.DS_Store"])

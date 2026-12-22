@@ -23,6 +23,7 @@ struct PythonEnvironmentView: WorkspacePage {
     @State private var opening = false
     @State private var notice: String?
     @State private var errorMessage: String?
+    @State private var summary: PythonSelectionSummary?
 
     private var filtered: [PythonEnvironment] {
         store.environments.filter {
@@ -167,7 +168,31 @@ struct PythonEnvironmentView: WorkspacePage {
             .id("\(selected.id)-\(selected.path)-\(selected.workingDirectory)")
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if selection.count > 1 {
-            Text("已选择 \(selection.count) 个环境").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+            let rows = selectedRows
+            Form {
+                Section("已选择 \(rows.count) 个环境") {
+                    Button("在内置终端打开", systemImage: "terminal") { launch(rows, target: .builtIn) }.disabled(batch.running || opening)
+                    Button("复制激活命令", systemImage: "doc.on.doc") { copyActivations(rows) }
+                }
+                Section("环境配置中的 Python 版本") {
+                    if let summary {
+                        ForEach(summary.versions.keys.sorted(), id: \.self) { version in
+                            LabeledContent("Python \(version)", value: "\(summary.versions[version, default: 0]) 个")
+                        }
+                        if summary.missingVersion > 0 { LabeledContent("未标明版本", value: "\(summary.missingVersion) 个") }
+                        if !summary.issues.isEmpty {
+                            AppStatusBadge("\(summary.issues.count) 个环境需要检查", severity: .warning)
+                            Text(summary.issues.joined(separator: "、")).font(.callout).foregroundStyle(.secondary)
+                        }
+                    } else { ProgressView("正在读取环境配置…").controlSize(.small) }
+                }
+            }.formStyle(.grouped)
+            .task(id: rows) {
+                summary = nil
+                let worker = Task.detached(priority: .utility) { try PythonSelectionSummary(rows) }
+                let result = try? await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+                if !Task.isCancelled { summary = result }
+            }
         } else {
             AppEmptyState("请选择环境", symbol: "terminal", description: "查看环境信息，或打开已激活的终端。")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)

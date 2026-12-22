@@ -14,6 +14,7 @@ struct LaunchpadGridView: View {
     @ObservedObject var dragCoordinator: LaunchpadDragCoordinator
     @Binding var openedGroupID: UUID?
     let onOpenItem: (LaunchItem) -> Void
+    var onRepair: ((LaunchItem) -> Void)? = nil
     let onRenameItem: (LaunchItem) -> Void
     let onRenameGroup: (LaunchGroup) -> Void
     let onAddItem: () -> Void
@@ -351,6 +352,7 @@ struct LaunchpadGridView: View {
             isGroupCandidate: isCandidate,
             isEditing: dragCoordinator.state.isEditing,
             onOpen: { open(entry) },
+            onRepair: onRepair,
             onRename: { rename(entry) },
             onMoveToGroup: { groupID in
                 repository.moveItem(entry.id, toGroup: groupID, category: category, capacity: metrics.capacity)
@@ -385,7 +387,8 @@ struct LaunchpadGridView: View {
             }
             return .handled
         }
-        .onKeyPress(.return) {
+        .onKeyPress(keys: [.return]) { key in
+            if key.modifiers.contains(.option), case .item(let item) = entry, !item.isAvailable { return .ignored }
             Task { @MainActor in
                 if let pickedUpID {
                     let canGroup = category == .application && repository.item(withID: pickedUpID) != nil
@@ -425,6 +428,8 @@ struct LaunchpadGridView: View {
                 }
         )
         .allowsWindowActivationEvents(!dragCoordinator.state.isEditing)
+        .modifier(LaunchpadRepairOverlay(item: repository.item(withID: entry.id), editing: dragCoordinator.state.isEditing,
+                                         focused: focusedEntry == entry.id, repair: onRepair))
     }
 
     private func moveFocus(from id: UUID, by delta: Int, capacity: Int) {

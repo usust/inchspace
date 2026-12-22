@@ -43,7 +43,7 @@ struct CodexChatsView: WorkspacePage {
                     Picker("归档状态", selection: $scope) {
                         ForEach(Scope.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }.pickerStyle(.menu)
-                }.padding(AppTokens.rowGap)
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(AppTokens.rowGap)
                 Divider()
                 chatTable
                 Divider()
@@ -107,13 +107,10 @@ struct CodexChatsView: WorkspacePage {
         let rows = filtered.sorted(using: sortOrder)
         return Table(rows, selection: $selection, sortOrder: $sortOrder, columnCustomization: $columns) {
             TableColumn("对话", value: \.title) { chat in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 4) {
-                        if chat.isArchived { Image(systemName: "archivebox").foregroundStyle(.secondary).accessibilityLabel("已归档") }
-                        Text(chat.title).lineLimit(1).help(chat.title)
-                    }
-                    Text(chat.id.uuidString.lowercased()).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).help(chat.id.uuidString.lowercased())
-                }
+                HStack(spacing: 4) {
+                    if chat.isArchived { Image(systemName: "archivebox").foregroundStyle(.secondary).accessibilityLabel("已归档") }
+                    Text(chat.title).lineLimit(1)
+                }.help("\(chat.title)\n\(chat.id.uuidString.lowercased())")
             }.width(min: 145, ideal: 260).customizationID("title")
             TableColumn("工作目录", value: \.cwd) { chat in
                 Text((chat.cwd as NSString).abbreviatingWithTildeInPath).lineLimit(1).truncationMode(.middle).help(chat.cwd)
@@ -136,9 +133,12 @@ struct CodexChatsView: WorkspacePage {
         .overlay {
             if rows.isEmpty {
                 if busy { ProgressView("正在读取对话…") }
-                else {
-                    AppEmptyState(query.isEmpty ? "没有对话" : "没有匹配的对话", symbol: "bubble.left.and.bubble.right", description: "更改搜索条件，或重新扫描本机的 Codex 对话。", actionTitle: "重新扫描", action: rescan)
-                }
+                else if !query.isEmpty || scope != .all {
+                    AppEmptyState("没有匹配的对话", symbol: "magnifyingglass", description: "更改关键词或归档状态。", actionTitle: "清除筛选") {
+                        query = ""
+                        scope = .all
+                    }
+                } else { AppEmptyState("没有对话", symbol: "bubble.left.and.bubble.right", description: "尚未找到本机的 Codex 对话。", actionTitle: "重新扫描", action: rescan) }
             }
         }
     }

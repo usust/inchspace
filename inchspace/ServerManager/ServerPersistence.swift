@@ -14,10 +14,12 @@ struct ServerPersistence {
     }
 
     func loadOrMigrate() throws -> ServerLibrary {
-        if FileManager.default.fileExists(atPath: fileURL.path) {
+        do {
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
             return try decoder.decode(ServerLibrary.self, from: Data(contentsOf: fileURL))
+        } catch CocoaError.fileReadNoSuchFile {
+            // Only a missing library permits migration from Runner.
         }
 
         let legacy = try legacyPersistence.load()
@@ -32,7 +34,7 @@ struct ServerPersistence {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(library).write(to: fileURL, options: .atomic)
+        try PrivateFile.writeAtomically(encoder.encode(library), to: fileURL)
     }
 
     private func migrate(_ legacyServers: [RunnerServer]) -> ServerLibrary {
@@ -60,7 +62,7 @@ struct ServerPersistence {
 }
 
 struct SSHCredentialStore {
-    var storedPassword: @MainActor (UUID) -> String? = { try? RunnerServerCredentialStore.password(for: $0) }
+    var storedPassword: @MainActor (UUID) throws -> String? = { try RunnerServerCredentialStore.storedPassword(for: $0) }
     var savePassword: @MainActor (String, UUID) throws -> Void = { try RunnerServerCredentialStore.savePassword($0, for: $1) }
-    var deletePassword: @MainActor (UUID) -> Void = { RunnerServerCredentialStore.deletePassword(for: $0) }
+    var deletePassword: @MainActor (UUID) throws -> Void = { try RunnerServerCredentialStore.removePassword(for: $0) }
 }

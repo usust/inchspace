@@ -140,20 +140,25 @@ struct ArchiveAutopilot {
     var report: @MainActor ([ArchiveFileActivity]) -> Void = { _ in }
     /// The convention in effect; `run` reads it from the saved preference before the first stage.
     private(set) var convention = ArchiveConvention.standard
+    private(set) var configuration = ArchiveConfiguration()
 
     private var depthLimit: Int { min(maxDepth, convention.maxDepth) }
     private var unsortedFolder: String { convention.canonicalPath(ArchiveCategory.unsorted) }
 
     func run(progress: Progress = { _ in }) async throws -> ArchiveRunSummary {
         var configured = self
-        configured.convention = await service.snapshot().convention
+        let snapshot = await service.snapshot()
+        configured.convention = snapshot.convention
+        configured.configuration = snapshot.configuration
         return try await configured.runStages(progress: progress)
     }
 
     /// Retry just the file the user selected. Folder audits and grouping concern the whole workspace.
     func retryFile(_ path: String) async throws {
         var configured = self
-        configured.convention = await service.snapshot().convention
+        let snapshot = await service.snapshot()
+        configured.convention = snapshot.convention
+        configured.configuration = snapshot.configuration
         var summary = ArchiveRunSummary(), status = ArchiveRunProgress()
         try await configured.reviewFiles(since: Date(), &summary, &status, { _ in }, onlyPath: path)
     }
@@ -213,7 +218,7 @@ struct ArchiveAutopilot {
         status.directory = root.url.lastPathComponent
         status.receivedCharacters = 0
         progress(status)
-        let survey = ArchiveFolderSurvey.build(root: root.url, folders: folders, records: snapshot.files ?? [:], convention: convention)
+        let survey = ArchiveFolderSurvey.build(root: root.url, folders: folders, records: snapshot.files ?? [:], convention: convention, configuration: configuration)
         var answer: ArchiveAuditResponse?
         var failure: String?
         if ArchiveStructureAudit.needsModel(survey) {
@@ -370,7 +375,7 @@ struct ArchiveAutopilot {
         }
 
         // Files lying directly in the folder.
-        let paths = ArchiveStructureAudit.directFiles(sourceURL).map { sourceURL.appendingPathComponent($0).path }
+        let paths = ArchiveStructureAudit.directFiles(sourceURL, configuration: configuration).map { sourceURL.appendingPathComponent($0).path }
         try await moveFiles(paths, into: target, root: root, reason: reason, title: "把「\(source)」并入「\(target)」",
                             &summary, &status, progress)
 
@@ -470,7 +475,7 @@ struct ArchiveAutopilot {
         let url = Self.url(folder, in: root)
         let records = await service.snapshot().folders ?? [:]
         if let pattern = records[url.path]?.pattern { return pattern }
-        let names = ArchiveStructureAudit.directFiles(url).filter { $0 != name }
+        let names = ArchiveStructureAudit.directFiles(url, configuration: configuration).filter { $0 != name }
         let fallback = ArchiveStructureAudit.defaultPattern(for: folder, record: records[url.path], convention: convention)
         let pattern = convention.naming.derivePattern(from: names, fallback: fallback)
         // A folder about to be created gets its record at the end of the run, from the files it then holds.
@@ -499,7 +504,7 @@ struct ArchiveAutopilot {
                 record.category = convention.category(forFolderName: url.lastPathComponent)?.id
             }
             if record.pattern == nil {
-                let names = ArchiveStructureAudit.directFiles(url)
+                let names = ArchiveStructureAudit.directFiles(url, configuration: configuration)
                 if !names.isEmpty {
                     record.pattern = convention.naming.derivePattern(
                         from: names, fallback: ArchiveStructureAudit.defaultPattern(for: path, record: record, convention: convention))
@@ -516,7 +521,7 @@ struct ArchiveAutopilot {
         let entries = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey],
                                                                      options: [.skipsHiddenFiles])) ?? []
         return entries.first { entry in
-            (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true && ArchiveFileSystem.nameKey(entry.lastPathComponent) == key
+            !configuration.excludesLocation(entry) && (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true && ArchiveFileSystem.nameKey(entry.lastPathComponent) == key
         }?.lastPathComponent
     }
 
@@ -539,7 +544,7 @@ struct ArchiveAutopilot {
         let folders = Self.folders(in: context, root: root)
         try await syncFolderRecords(root: root, folders: folders)
         let report = ArchiveStructureAudit.check(root: root.url, folders: folders, records: await service.snapshot().folders ?? [:],
-                                                 convention: convention)
+                                                 convention: convention, configuration: configuration)
         try await service.saveConsistency(report)
         let previous = await service.snapshot().audit
         // Open items keep the audit coming back, but only for a few runs: what no run could settle is left to the user.
@@ -607,7 +612,7 @@ struct ArchiveAutopilot {
                 let fresh = try await service.prepareContext(paths: [])
                 folders = Self.folders(in: fresh, root: root)
                 let snapshot = await service.snapshot()
-                catalog = ArchiveFolderCatalog.build(root: root.url, folders: folders, records: snapshot.files ?? [:])
+                catalog = ArchiveFolderCatalog.build(root: root.url, folders: folders, records: snapshot.files ?? [:], configuration: configuration)
                 for folder in folders {
                     if let pattern = snapshot.folders?[Self.url(folder, in: root).path]?.pattern { patterns[folder] = pattern.label }
                 }
@@ -618,7 +623,7 @@ struct ArchiveAutopilot {
                 // each against a fresh snapshot, so a move never relies on stale folder knowledge.
                 let reviews = chunk.map { file in
                     ArchiveFileReview(file: file, folder: (file.relativePath as NSString).deletingLastPathComponent, folders: folders,
-                                      siblings: Self.siblings(of: file.source, limit: siblingLimit),
+                                      siblings: siblings(of: file.source, limit: siblingLimit),
                                       candidates: catalog.candidates(for: file, limit: candidateLimit))
                 }
                 report(chunk.map { ArchiveFileActivity(path: $0.source.path, status: .processing, detail: "正在判断位置、名称和内容") })
@@ -987,7 +992,9 @@ struct ArchiveAutopilot {
         let workspace = await service.snapshot().configuration.folders.first { $0.role == .workspace }?.url.path ?? ""
         while true {
             try Task.checkCancellation()
-            let waiting = (await service.snapshot().files ?? [:]).values.filter { $0.stage == .named }
+            let waiting = (await service.snapshot().files ?? [:]).values.filter {
+                $0.stage == .named && $0.path.hasPrefix(workspace + "/") && !configuration.excludesFile(URL(fileURLWithPath: $0.path), size: $0.size)
+            }
             // A file that does not fit its folder is grouped with the workspace's loose files, so it can move to
             // a category anywhere instead of into a subfolder of the folder it does not belong to.
             let byFolder = Dictionary(grouping: waiting) { record in
@@ -1220,7 +1227,7 @@ struct ArchiveAutopilot {
         status.receivedCharacters = 0
         progress(status)
         let request = ArchiveNestingRequest(directory: relative, folders: names.prefix(80).map { name in
-            let contents = Self.summarize(URL(fileURLWithPath: folder).appendingPathComponent(name, isDirectory: true))
+            let contents = summarize(URL(fileURLWithPath: folder).appendingPathComponent(name, isDirectory: true))
             return .init(name: name, fileCount: contents.count, samples: contents.samples,
                          subfolders: Self.children(of: path(name), rootID: rootID, in: context))
         }, convention: convention)
@@ -1307,7 +1314,7 @@ struct ArchiveAutopilot {
     }
 
     /// How many files a folder holds and a few of their names, for the folder questions.
-    private static func summarize(_ url: URL, recursive: Bool = true) -> (count: Int, samples: [String]) {
+    private func summarize(_ url: URL, recursive: Bool = true) -> (count: Int, samples: [String]) {
         var options: FileManager.DirectoryEnumerationOptions = [.skipsHiddenFiles, .skipsPackageDescendants]
         if !recursive { options.insert(.skipsSubdirectoryDescendants) }
         guard let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey],
@@ -1315,7 +1322,8 @@ struct ArchiveAutopilot {
         var count = 0
         var samples: [String] = []
         for case let item as URL in enumerator {
-            guard (try? item.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+            if configuration.excludesLocation(item) { enumerator.skipDescendants(); continue }
+            guard configuration.permitsSample(item) else { continue }
             count += 1
             if samples.count < 6 { samples.append(item.lastPathComponent) }
             if count >= 2_000 { break }
@@ -1324,9 +1332,9 @@ struct ArchiveAutopilot {
     }
 
     /// A few other visible files in the same folder, so the model can judge whether this one fits with them.
-    private static func siblings(of file: URL, limit: Int) -> [String] {
-        let entries = (try? FileManager.default.contentsOfDirectory(atPath: file.deletingLastPathComponent().path)) ?? []
-        return Array(entries.filter { !$0.hasPrefix(".") && $0 != file.lastPathComponent }.sorted().prefix(max(0, limit)))
+    private func siblings(of file: URL, limit: Int) -> [String] {
+        let entries = ArchiveStructureAudit.directFiles(file.deletingLastPathComponent(), configuration: configuration)
+        return Array(entries.filter { $0 != file.lastPathComponent }.prefix(max(0, limit)))
     }
 
     private static func isTaken(_ name: String, in folder: URL, by source: URL) -> Bool {

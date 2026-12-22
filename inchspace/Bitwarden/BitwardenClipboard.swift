@@ -5,9 +5,12 @@ import LocalAuthentication
 final class BitwardenLifecycleObserver: NSObject {
     private let onSuspend: @MainActor () -> Void
     private let onTerminate: @MainActor () -> Void
+    private let onResume: (@MainActor () -> Void)?
 
-    init(onSuspend: @escaping @MainActor () -> Void, onTerminate: (@MainActor () -> Void)? = nil) {
+    init(onSuspend: @escaping @MainActor () -> Void, onResume: (@MainActor () -> Void)? = nil,
+         onTerminate: (@MainActor () -> Void)? = nil) {
         self.onSuspend = onSuspend
+        self.onResume = onResume
         self.onTerminate = onTerminate ?? onSuspend
         super.init()
         let clear = #selector(clearOnSuspendOrExit(_:))
@@ -17,6 +20,17 @@ final class BitwardenLifecycleObserver: NSObject {
         }
         DistributedNotificationCenter.default().addObserver(self, selector: clear, name: .init("com.apple.screenIsLocked"),
                                                             object: nil, suspensionBehavior: .deliverImmediately)
+        if onResume != nil {
+            let resume = #selector(resumeIfVisible)
+            for name in [NSApplication.didBecomeActiveNotification, NSWindow.didBecomeKeyNotification] {
+                NotificationCenter.default.addObserver(self, selector: resume, name: name, object: nil)
+            }
+            for name in [NSWorkspace.sessionDidBecomeActiveNotification, NSWorkspace.screensDidWakeNotification] {
+                NSWorkspace.shared.notificationCenter.addObserver(self, selector: resume, name: name, object: nil)
+            }
+            DistributedNotificationCenter.default().addObserver(self, selector: resume, name: .init("com.apple.screenIsUnlocked"),
+                                                                object: nil, suspensionBehavior: .deliverImmediately)
+        }
     }
 
     isolated deinit {
@@ -29,6 +43,8 @@ final class BitwardenLifecycleObserver: NSObject {
         if notification.name == NSApplication.willTerminateNotification { onTerminate() }
         else { onSuspend() }
     }
+
+    @objc private func resumeIfVisible(_ notification: Notification) { onResume?() }
 }
 
 @MainActor

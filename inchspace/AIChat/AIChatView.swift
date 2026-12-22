@@ -12,12 +12,13 @@ struct AIChatView: WorkspacePage {
     @State private var compact = false
     @State private var overlay = false
     @State private var query = ""
+    @State private var searchPreview: AIChatSearchMatch?
     @State private var searchRequest = 0
     @State private var focusRequest = 0
     @State private var renaming: AIChatSession?
     @State private var newTitle = ""
     @State private var deleting: AIChatSession?
-    @State private var copySuccess = false
+    @State private var copySuccess: UUID?
 
     private var showingHistory: Bool { compact ? overlay : historyVisible }
 
@@ -44,7 +45,16 @@ struct AIChatView: WorkspacePage {
         .onChange(of: showingHistory) { _, visible in
             if !visible {
                 searchRequest = 0
-                focusRequest += 1
+                if searchPreview == nil { focusRequest += 1 }
+            }
+        }
+        .onChange(of: query) { _, value in
+            if value.trimmingCharacters(in: .whitespacesAndNewlines) != searchPreview?.query { searchPreview = nil }
+        }
+        .onChange(of: store.selected?.id) { searchPreview = nil }
+        .onChange(of: store.historyRevision) {
+            if let searchPreview, !store.sessions.contains(where: { $0.id == searchPreview.id }) {
+                self.searchPreview = nil
             }
         }
         .navigationTitle("AI 对话")
@@ -60,6 +70,7 @@ struct AIChatView: WorkspacePage {
         .onExitCommand {
             guard enabled else { return }
             if overlay { overlay = false }
+            else if searchPreview != nil || !query.isEmpty { closeSearch() }
             else if let chat = store.selected { store.stop(chat) }
         }
         .task { await store.start(settings: settings) }
@@ -104,6 +115,17 @@ struct AIChatView: WorkspacePage {
                     .id(chat.id)
                     .environment(bitwarden)
             }
+            .disabled(searchPreview != nil).accessibilityHidden(searchPreview != nil)
+            .overlay {
+                if let searchPreview, let result = store.sessions.first(where: { $0.id == searchPreview.id }) {
+                    AIChatSearchReader(database: store.database, match: searchPreview, title: result.info.title,
+                                       showingHistory: showingHistory, toggleHistory: toggleHistory, close: closeSearch) { sequence in
+                        store.openSearchHit(result, sequence: sequence)
+                        closeSearch()
+                    }
+                    .id(searchPreview.id)
+                }
+            }
             .disabled(overlay || !enabled).accessibilityHidden(overlay)
         }
         .overlay(alignment: .leading) {
@@ -117,10 +139,14 @@ struct AIChatView: WorkspacePage {
     }
 
     private var history: some View {
-        AIChatSidebar(store: store, query: $query, searchRequest: searchRequest, newChat: newChat) { chat in
-            store.select(chat)
+        AIChatSidebar(store: store, query: $query, searchRequest: searchRequest,
+                      previewID: searchPreview?.id, newChat: newChat) { chat, match in
+            searchPreview = match
             overlay = false
-            focusRequest += 1
+            if match == nil {
+                store.select(chat)
+                focusRequest += 1
+            }
         } actions: { chat in
             actions(chat)
         }
@@ -139,9 +165,11 @@ struct AIChatView: WorkspacePage {
             Text(chat.info.title).font(.system(size: 15, weight: .semibold)).lineLimit(1)
                 .help(chat.info.title).accessibilityAddTraits(.isHeader)
             Spacer(minLength: 0)
-            AIChatModelPicker(store: store, chat: chat, settings: settings)
-                .id(chat.id).layoutPriority(1)
-            Button("查询 Bitwarden 密码", systemImage: "key.horizontal") {
+            if bitwarden.phase == .ready {
+                Text(bitwarden.automaticUnlock ? "密码库 · 自动解锁" : "密码库已解锁")
+                    .font(.callout).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Button("查询 Bitwarden 密码", systemImage: bitwarden.phase == .ready ? "key.horizontal.fill" : "key.horizontal") {
                 chat.bitwardenLookup = chat.bitwardenLookup == nil ? BitwardenChatLookup() : nil
             }
             .foregroundStyle(chat.bitwardenLookup == nil ? Color.primary : Color.accentColor)
@@ -158,14 +186,14 @@ struct AIChatView: WorkspacePage {
         .buttonStyle(.plain).labelStyle(.iconOnly).font(.system(size: 16))
         .padding(.horizontal, AppTokens.compactMargin).frame(height: 56)
         .overlay {
-            if copySuccess {
+            if copySuccess != nil {
                 Label("已复制对话", systemImage: "checkmark").font(.callout).foregroundStyle(.secondary)
                     .padding(8).background(.regularMaterial, in: Capsule())
             }
         }
         .task(id: copySuccess) {
-            guard copySuccess else { return }
-            do { try await Task.sleep(for: .seconds(2)); copySuccess = false } catch {}
+            guard copySuccess != nil else { return }
+            do { try await Task.sleep(for: .seconds(2)); copySuccess = nil } catch {}
         }
     }
 
@@ -189,9 +217,14 @@ struct AIChatView: WorkspacePage {
     }
 
     private func newChat() {
+        closeSearch()
+        store.newChat()
+    }
+
+    private func closeSearch() {
+        searchPreview = nil
         query = ""
         overlay = false
-        store.newChat()
         focusRequest += 1
     }
 
@@ -205,7 +238,12 @@ struct AIChatView: WorkspacePage {
                 let text = try await store.transcript(chat)
                 if copy {
                     NSPasteboard.general.clearContents()
-                    copySuccess = NSPasteboard.general.setString(text, forType: .string)
+                    if NSPasteboard.general.setString(text, forType: .string) {
+                        copySuccess = UUID()
+                    } else {
+                        copySuccess = nil
+                        store.notice = "无法复制对话，请重试。"
+                    }
                     return
                 }
                 let panel = NSSavePanel()

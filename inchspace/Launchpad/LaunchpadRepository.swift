@@ -12,12 +12,22 @@ import Foundation
 final class LaunchpadRepository: ObservableObject {
     enum RepositoryError: LocalizedError {
         case duplicateItem
+        case duplicateWebsite(String)
+        case websiteChanged
+        case invalidWebsiteIcon
+        case unreadableLibrary
+        case editInProgress
         case itemNotFound
         case invalidGroupOperation
 
         var errorDescription: String? {
             switch self {
             case .duplicateItem: "这个快捷方式已经收藏。"
+            case let .duplicateWebsite(name): "这个网址已收藏为“\(name)”，请修改网址或编辑已有入口。"
+            case .websiteChanged: "原网站入口已更改，请重新打开编辑窗口后再试。"
+            case .invalidWebsiteIcon: "图标网址无效，请输入 HTTP 或 HTTPS 地址，或留空使用网站图标。"
+            case .unreadableLibrary: "无法读取启动台收藏，原文件已保留。请检查应用版本或恢复本机收藏文件后重试。"
+            case .editInProgress: "请先完成启动台的拖动操作，再保存收藏。"
             case .itemNotFound: "快捷方式已不存在。"
             case .invalidGroupOperation: "当前项目无法完成分组操作。"
             }
@@ -26,6 +36,8 @@ final class LaunchpadRepository: ObservableObject {
 
     @Published private(set) var library: LaunchpadLibrary
     @Published private(set) var persistenceError: String?
+    @Published var removedDuplicateCount = 0
+    @Published var requestedReview: UUID?
 
     private let persistence: LaunchpadPersistenceService
     private var hasReadableLocalData = true
@@ -37,12 +49,16 @@ final class LaunchpadRepository: ObservableObject {
         self.persistence = persistence
         do {
             let loaded = try persistence.load()
+            if let loaded, !(0...LaunchpadLibrary.currentVersion).contains(loaded.version) {
+                throw RepositoryError.unreadableLibrary
+            }
             let source = loaded.map(Self.removingLegacyDefaultContent) ?? LaunchpadLibrary()
             let repaired = Self.validated(source)
             library = repaired
             if let loaded, loaded != repaired {
                 do {
                     try persistence.save(repaired)
+                    removedDuplicateCount = source.items.count - repaired.items.count
                 } catch {
                     persistenceError = "布局迁移成功，但暂时无法保存：\(error.localizedDescription)"
                 }
@@ -50,7 +66,7 @@ final class LaunchpadRepository: ObservableObject {
         } catch {
             library = LaunchpadLibrary()
             hasReadableLocalData = false
-            persistenceError = "无法读取启动台收藏：\(error.localizedDescription)"
+            persistenceError = RepositoryError.unreadableLibrary.localizedDescription
         }
     }
 
@@ -74,6 +90,7 @@ final class LaunchpadRepository: ObservableObject {
         library = replacement
         hasReadableLocalData = true
         persistenceError = nil
+        removedDuplicateCount = 0
     }
 
     func item(withID id: UUID) -> LaunchItem? {
@@ -144,27 +161,86 @@ final class LaunchpadRepository: ObservableObject {
     }
 
     func addPetWebsite(host: String, url: URL) throws {
-        guard interactiveSnapshot == nil, hasReadableLocalData else {
-            throw SystemToolError(message: "请先完成启动台编辑，或检查收藏库是否可用。")
-        }
         try add(LaunchItem(name: host, category: .website, target: .website(url: url.absoluteString)),
                 capacity: library.layout.capacity)
     }
 
     func add(_ item: LaunchItem, capacity: Int) throws {
-        guard !library.items.contains(where: {
-            $0.id == item.id || $0.target.deduplicationKey == item.target.deduplicationKey
-        }) else {
+        if try !addBatch([item], capacity: capacity, revealFirst: false).isEmpty {
             throw RepositoryError.duplicateItem
         }
+    }
 
-        var order = rootEntries(in: item.category).map(\.id)
+    /// Publish one complete layout for the whole selection. Return duplicates for a single summary.
+    func addBatch(_ items: [LaunchItem], capacity: Int, revealFirst: Bool = true) throws -> [LaunchItem] {
+        guard hasReadableLocalData else { throw RepositoryError.unreadableLibrary }
+        guard interactiveSnapshot == nil else { throw RepositoryError.editInProgress }
+        var ids = Set(library.items.map(\.id) + library.groups.map(\.id))
+        var keys = Set(library.items.map(\.target.deduplicationKey))
+        var duplicates = [LaunchItem]()
+        var added = [LaunchItem]()
+        for item in items {
+            guard !ids.contains(item.id), keys.insert(item.target.deduplicationKey).inserted else {
+                duplicates.append(item)
+                continue
+            }
+            ids.insert(item.id)
+            added.append(item)
+        }
+        guard !added.isEmpty else { return duplicates }
         var copy = library
-        copy.items.append(item)
+        copy.items.append(contentsOf: added)
+        for (category, entries) in Dictionary(grouping: added, by: \.category) {
+            let existing = rootEntries(in: category).map(\.id)
+            Self.applyRootOrder(existing + entries.map(\.id), to: &copy, category: category, capacity: capacity)
+            if revealFirst { copy.selectedPages[category] = existing.count / max(capacity, 1) }
+        }
         library = copy
-        order.append(item.id)
-        applyRootOrder(order, category: item.category, capacity: capacity)
         scheduleSave()
+        return duplicates
+    }
+
+    func saveWebsite(
+        replacing item: LaunchItem?, name: String, address: String, iconAddress: String,
+        metadata: (URL) async -> WebsiteMetadata? = WebsiteMetadataService.metadata
+    ) async throws {
+        try Task.checkCancellation()
+        try validateWebsiteEdit(item)
+        guard let url = LaunchpadOpenService.normalizedWebsiteURL(from: address) else {
+            throw LaunchpadOpenService.OpenError.invalidWebsite
+        }
+        let key = LaunchTarget.website(url: url.absoluteString).deduplicationKey
+        if let existing = library.items.first(where: { $0.id != item?.id && $0.target.deduplicationKey == key }) {
+            throw RepositoryError.duplicateWebsite(existing.name)
+        }
+        let icon = Self.normalizedName(iconAddress)
+        let iconURL = icon.flatMap(LaunchpadOpenService.normalizedWebsiteURL)
+        guard icon == nil || iconURL != nil else { throw RepositoryError.invalidWebsiteIcon }
+        let title = Self.normalizedName(name)
+        let page = title == nil || iconURL == nil ? await metadata(url) : nil
+        // A cancelled URLSession operation also returns nil. Only a genuine lookup failure may fall back to the host.
+        try Task.checkCancellation()
+        try validateWebsiteEdit(item)
+        let resolvedTitle = title ?? page?.title ?? url.host(percentEncoded: false) ?? url.absoluteString
+        let resolvedIcon = (iconURL ?? page?.iconURLs.first)?.absoluteString
+        let target = LaunchTarget.website(url: url.absoluteString)
+        if let item {
+            try updateItem(id: item.id, name: resolvedTitle, target: target, iconReference: .some(resolvedIcon))
+        } else {
+            try add(LaunchItem(name: resolvedTitle, category: .website, target: target, iconReference: resolvedIcon),
+                    capacity: library.layout.capacity)
+        }
+    }
+
+    private func validateWebsiteEdit(_ original: LaunchItem?) throws {
+        guard hasReadableLocalData else { throw RepositoryError.unreadableLibrary }
+        guard interactiveSnapshot == nil else { throw RepositoryError.editInProgress }
+        guard let original else { return }
+        guard let current = item(withID: original.id) else { throw RepositoryError.itemNotFound }
+        // A settings import can reuse the ID while a lookup is pending. Layout and availability are independent.
+        guard current.category == .website, case .website = current.target,
+              current.target == original.target, current.name == original.name,
+              current.iconReference == original.iconReference else { throw RepositoryError.websiteChanged }
     }
 
     func updateItem(
@@ -193,9 +269,13 @@ final class LaunchpadRepository: ObservableObject {
         scheduleSave()
     }
 
-    func renameItem(id: UUID, to name: String) {
+    static func normalizedName(_ name: String) -> String? {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    func renameItem(id: UUID, to name: String) {
+        guard let trimmed = Self.normalizedName(name),
               let index = library.items.firstIndex(where: { $0.id == id }),
               library.items[index].name != trimmed else { return }
         var copy = library
@@ -205,8 +285,7 @@ final class LaunchpadRepository: ObservableObject {
     }
 
     func renameGroup(id: UUID, to name: String) {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
+        guard let trimmed = Self.normalizedName(name),
               let index = library.groups.firstIndex(where: { $0.id == id }),
               library.groups[index].name != trimmed else { return }
         var copy = library
@@ -216,6 +295,18 @@ final class LaunchpadRepository: ObservableObject {
     }
 
     func markOpened(itemID: UUID) {
+        markAvailable(itemID: itemID)
+    }
+
+    /// The user can rebind or reauthorize a shortcut while a slow application is opening.
+    /// Results of the old operation must never change the new target's availability.
+    func stillTargets(_ item: LaunchItem) -> Bool {
+        guard let current = self.item(withID: item.id) else { return false }
+        return current.category == item.category && current.target == item.target && current.bookmarkData == item.bookmarkData
+    }
+
+    /// Only successful opens or a newly authorized, accessible selection verify a shortcut.
+    func markAvailable(itemID: UUID) {
         guard let index = library.items.firstIndex(where: { $0.id == itemID }),
               !library.items[index].isAvailable else { return }
         var copy = library

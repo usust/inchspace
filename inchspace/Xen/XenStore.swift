@@ -29,6 +29,7 @@ final class XenStore: ObservableObject {
     @Published private(set) var activities: [XenActivity] = []
     @Published var error: String?
     private let persistence: XenPersistence
+    @Published private(set) var configurationError: String?
     private let credentials: any XenCredentialStorage
     private let observesEvents: Bool
     private var eventTasks: [UUID: Task<Void, Never>] = [:]
@@ -59,12 +60,27 @@ final class XenStore: ObservableObject {
         self.credentials = credentials
         self.transportFactory = transportFactory
         self.observesEvents = observesEvents
-        do { clusters = try persistence.load() }
-        catch { self.error = "无法读取 Xen 集群配置：\(error.localizedDescription)" }
+        loadConfiguration()
         alertSubscription = self.alerts.$rules.dropFirst().sink { [weak self] _ in
             Task { @MainActor in self?.configureMonitoring() }
         }
     }
+    private func loadConfiguration() {
+        do {
+            clusters = try persistence.load()
+            configurationError = nil
+        } catch CocoaError.fileReadNoPermission {
+            configurationError = "暂时无法访问 Xen 集群配置。请解锁 Mac 或检查文件权限后重试。"
+        } catch {
+            configurationError = "无法读取 Xen 集群配置。请备份并检查原文件后重试。"
+        }
+    }
+
+    func retryConfiguration() {
+        guard configurationError != nil else { return }
+        loadConfiguration()
+    }
+
     private func observeEvents(_ id: UUID) {
         guard observesEvents, let client = clients[id], let identity = identities[id] else { return }
         eventTasks.removeValue(forKey: id)?.cancel()
@@ -153,9 +169,12 @@ final class XenStore: ObservableObject {
         } catch { self.error = error.localizedDescription }
     }
     func restoreConnections() async {
-        guard !restored else { return }
+        guard !restored, configurationError == nil else { return }
         restored = true
-        for cluster in clusters where cluster.connectsOnLaunch { await connect(cluster) }
+        for cluster in clusters where cluster.connectsOnLaunch {
+            guard !Task.isCancelled else { return }
+            await connect(cluster)
+        }
     }
     private func scheduleRecovery(_ id: UUID) {
         guard let cluster = clusters.first(where: { $0.id == id }), cluster.reconnectsAutomatically,
@@ -172,6 +191,7 @@ final class XenStore: ObservableObject {
     }
     func state(_ id: UUID) -> XenConnectionState { states[id] ?? XenConnectionState() }
     func save(_ cluster: XenCluster, password: String?) throws {
+        if let configurationError { throw XenError.invalid(configurationError) }
         _ = try cluster.endpoint()
         guard !cluster.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !cluster.username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw XenError.invalid("请填写集群名称和用户名。") }
@@ -189,23 +209,42 @@ final class XenStore: ObservableObject {
         do { try persistence.save(updated) }
         catch {
             if password != nil {
-                if let previousPassword { try? credentials.save(previousPassword, for: cluster.id) }
-                else { try? credentials.delete(for: cluster.id) }
+                do {
+                    if let previousPassword { try credentials.save(previousPassword, for: cluster.id) }
+                    else { try credentials.delete(for: cluster.id) }
+                } catch {
+                    throw XenError.invalid("集群配置未保存，且无法恢复原凭据。请检查目录权限和钥匙串，重新保存密码后再连接。")
+                }
             }
-            throw error
+            throw XenError.invalid("集群配置未保存，请检查目录权限和可用空间后重试。")
         }
         clusters = updated
     }
     func remove(_ id: UUID) async {
+        guard clusters.contains(where: { $0.id == id }) else { return }
         guard !hasActiveOperation(id), !state(id).connecting else { error = "请等待当前连接或任务结束。"; return }
         let remaining = clusters.filter { $0.id != id }
         do {
-            try persistence.save(remaining)
-            do { try credentials.delete(for: id) }
-            catch { try? persistence.save(clusters); throw error }
-            await disconnect(id)
+            // Read the existing credential before mutating either store. A keychain
+            // error other than “missing” is deliberately conservative and aborts.
+            var previousPassword: String?
+            do { previousPassword = try credentials.password(for: id) }
+            catch XenError.missingCredential { }
+            catch { throw XenError.invalid("无法读取集群凭据，未删除配置。请检查钥匙串访问权限后重试。") }
+            if previousPassword != nil { try credentials.delete(for: id) }
+            do {
+                try persistence.save(remaining)
+            } catch {
+                do {
+                    if let previousPassword { try credentials.save(previousPassword, for: id) }
+                } catch {
+                    throw XenError.invalid("集群配置删除失败，且无法恢复原凭据。请检查目录权限和钥匙串，重新保存密码后再连接。")
+                }
+                throw XenError.invalid("集群配置删除失败，请检查目录权限和可用空间后重试。")
+            }
             clusters = remaining
             states[id] = nil
+            await disconnect(id)
         } catch { self.error = error.localizedDescription }
     }
     func connect(_ requestedCluster: XenCluster, password: String? = nil) async {
@@ -245,6 +284,10 @@ final class XenStore: ObservableObject {
     }
     func disconnect(_ id: UUID) async {
         guard !hasActiveOperation(id) else { error = "请先等待当前任务结束。"; return }
+        let transfer = fileTransfers.removeValue(forKey: id)
+        let taskRef = transferTaskRefs.removeValue(forKey: id)
+        transfer?.cancel()
+        transferProgress[id] = nil
         recoveryTasks.removeValue(forKey: id)?.cancel()
         recoveryAttempts[id] = 0
         monitoringTasks.removeValue(forKey: id)?.cancel()
@@ -256,7 +299,13 @@ final class XenStore: ObservableObject {
         states[id]?.connected = false
         states[id]?.connecting = false
         states[id]?.loading = []
-        if let client = clients.removeValue(forKey: id) { await client.disconnect() }
+        if let client = clients.removeValue(forKey: id) {
+            if transfer != nil, let taskRef {
+                do { _ = try await client.submit("task.cancel", [.string(taskRef)]) }
+                catch { self.error = "本地传输已停止，无法确认服务器任务是否取消。请重新连接后核对任务。" }
+            }
+            await client.disconnect()
+        }
     }
     func refresh(_ id: UUID, kind: XenResourceKind) async {
         guard let client = clients[id], let identity = identities[id] else { return }
@@ -279,6 +328,7 @@ final class XenStore: ObservableObject {
             if case XenError.api(let code, _) = error { sessionInvalid = code == "SESSION_INVALID" }
             else { sessionInvalid = (error as? XenError).map { if case .transport = $0 { true } else { false } } ?? false }
             if sessionInvalid {
+                fileTransfers[id]?.cancel()
                 states[id]?.connected = false
                 states[id]?.connectionError = "连接已中断，请重新连接。"
                 identities[id] = nil

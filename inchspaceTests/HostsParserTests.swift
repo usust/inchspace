@@ -5,6 +5,52 @@ import Testing
 struct HostsParserTests {
     private let parser = HostsParser()
 
+    @Test func restoreRequiresEveryMappingAndRetainsTheReviewedText() throws {
+        let valid = "# original\r\n\r\n127.0.0.1 LOCALHOST\r\n192.0.2.1 api.test\r\n"
+        let document = try parser.validatedBackup(valid)
+        #expect(document.rendered.utf8.elementsEqual(valid.utf8))
+        #expect(document.entries.first?.isSystem == true)
+        for value in ["", "# only comments\n", valid + "not a mapping", valid + "# inchspace:disabled invalid", valid + "1.2.3.4 name..test"] {
+            #expect(throws: HostsError.self) { try parser.validatedBackup(value) }
+        }
+        let tooLarge = "#" + String(repeating: "-", count: 2 * 1_024 * 1_024 - valid.utf8.count) + valid
+        #expect(throws: HostsError.self) { try parser.importedEntries(tooLarge) }
+    }
+
+    @Test func restoreComparesEveryAliasAndProtectsBothPreviewInputs() throws {
+        let old = "127.0.0.1 localhost\n192.0.2.1 a.test b.test c.test\n"
+        let new = "# inchspace:disabled 192.0.2.1 b.test\n192.0.2.3 a.test new.test\n"
+        let backup = URL(fileURLWithPath: "/example.backup")
+        let comparison = HostsRestorePreview(backup: backup, current: parser.parse(old), replacement: parser.parse(new))
+        #expect(comparison.rows.map(\.change) == [.changed, .toggled, .removed, .removed, .added])
+        #expect(comparison.altersSystem)
+        try comparison.verify(current: old, backup: new)
+        #expect(throws: HostsError.self) { try comparison.verify(current: old + "# external", backup: new) }
+        #expect(throws: HostsError.self) { try comparison.verify(current: old, backup: new + "# external") }
+        let textOnly = HostsRestorePreview(backup: backup, current: parser.parse(old), replacement: parser.parse(old + "# note"))
+        #expect(textOnly.rows.isEmpty && textOnly.hasChanges)
+        #expect(!HostsRestorePreview(backup: backup, current: parser.parse(old), replacement: parser.parse(old)).hasChanges)
+    }
+
+    @Test func importPreviewSeparatesSystemAndConflictingRowsFromSafeAdditions() {
+        let document = parser.parse("192.0.2.1 alpha.test\n")
+        let incoming = parser.parse("""
+            127.0.0.1 localhost
+            192.0.2.1 ALPHA.test
+            192.0.2.2 alpha.test
+            192.0.2.2 alpha.test
+            192.0.2.3 new.test
+            192.0.2.3 new.test
+            # inchspace:disabled 192.0.2.3 new.test
+            """).entries
+        let preview = HostsImportPreview(incoming, document: document)
+        #expect(preview.rows.map(\.category) == [.system, .duplicate, .conflict, .conflict, .added, .duplicate, .conflict])
+        #expect(preview.selected(includingConflicts: false, includingDuplicates: false).map(\.id) == [incoming[4].id])
+        #expect(preview.selected(includingConflicts: false, includingDuplicates: true).count == 3)
+        #expect(preview.selected(includingConflicts: true, includingDuplicates: true).allSatisfy { !$0.isSystem })
+        #expect(document.rendered == "192.0.2.1 alpha.test\n")
+    }
+
     @Test func preservesRawDocumentExactly() {
         let source = "# macOS hosts\n\n127.0.0.1 localhost # loopback\n::1 localhost\n192.168.1.20 app.local api.local # staging api\n"
         let document = parser.parse(source)
@@ -59,6 +105,7 @@ struct HostsParserTests {
         let service = HostsService()
         var document = parser.parse("127.0.0.1 localhost\n")
         let entry = try #require(document.entries.first)
+        #expect(throws: HostsError.self) { try service.update(entry, address: "192.0.2.1", hostnames: ["test"], comment: "", in: &document) }
         #expect(throws: HostsError.self) { try service.setEnabled(false, for: entry, in: &document) }
         #expect(throws: HostsError.self) { try service.delete(entry, from: &document) }
     }

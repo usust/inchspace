@@ -6,6 +6,237 @@ import XCTest
 final class BitwardenCLITests: XCTestCase {
     private let id = "00000000-0000-4000-8000-0000000000ab"
     private let token = Data(repeating: 42, count: 32).base64EncodedString()
+    private actor SessionFixture: BitwardenSessionStorage {
+        private var items: [UUID: BitwardenSavedSession] = [:]
+        private var unavailable = false
+        private var pending: CheckedContinuation<Void, Never>?
+        private var pauseNextLoad = false
+        var waiting: Bool { pending != nil }
+        func pause() { pauseNextLoad = true }
+        func finish() { pending?.resume(); pending = nil }
+        func fail(_ value: Bool) { unavailable = value }
+        var count: Int { items.count }
+        func load(_ id: UUID) async throws -> BitwardenSavedSession? {
+            guard !unavailable else { throw BitwardenError.keychain }
+            let value = items[id]
+            if pauseNextLoad {
+                pauseNextLoad = false
+                await withCheckedContinuation { pending = $0 }
+            }
+            return value
+        }
+        func save(_ value: BitwardenSavedSession, id: UUID) throws {
+            guard !unavailable else { throw BitwardenError.keychain }
+            items[id] = value
+        }
+        func remove(_ id: UUID) throws {
+            guard !unavailable else { throw BitwardenError.keychain }
+            items.removeValue(forKey: id)
+        }
+    }
+
+    private func automaticUnlockFixture() throws -> (BitwardenLoginConfiguration, SessionFixture, UserDefaults) {
+        let config = try fixture("""
+        case "$1" in
+            status)
+                state=locked
+                if [ "${BW_SESSION:-}" = '\(token)' ] && [ ! -f expired ]; then state=unlocked; fi
+                if [ -f signed-out ]; then echo '{"status":"unauthenticated"}'; exit 0; fi
+                server=example.test
+                [ ! -f moved ] || server=other.test
+                uid=123
+                [ ! -f changed ] || uid=456
+                printf '{"status":"%s","userEmail":"local@example.test","serverUrl":"https://%s","userId":"%s"}' "$state" "$server" "$uid" ;;
+            unlock) IFS= read -r input
+                [ "$input" = 'fixture-master' ]
+                [ ! -f no-repeat ] || exit 1
+                echo '\(token)' ;;
+            sync) [ "$BW_SESSION" = '\(token)' ] ;;
+            lock) : > locked ;;
+            logout) : > signed-out ;;
+            *) exit 1 ;;
+        esac
+        """)
+        let suite = "VaultTests.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        return (config, SessionFixture(), defaults)
+    }
+
+    private func waitUntilIdle(_ store: BitwardenStore, file: StaticString = #filePath, line: UInt = #line) async throws {
+        let deadline = ContinuousClock.now + .seconds(4)
+        while store.activity != nil && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(store.activity, file: file, line: line)
+    }
+
+    func testAuthorizedRelaunchAndScreenWakeAvoidASecondMasterPassword() async throws {
+        let (config, storage, defaults) = try automaticUnlockFixture()
+        let profile = config.executable.deletingLastPathComponent()
+        func freshStore() -> BitwardenStore {
+            let memory = BitwardenSessionMemory(storage: storage, defaults: defaults)
+            let cli = BitwardenCLI(memory: memory) { config }
+            return BitwardenStore(vault: cli, isActive: { true }, defaults: defaults)
+        }
+        let first = freshStore()
+        first.checkAccount()
+        try await waitUntilIdle(first)
+        XCTAssertEqual(first.phase, .locked)
+        XCTAssertFalse(first.rememberOnUnlock)
+        first.rememberOnUnlock = true
+        first.masterPassword = "fixture-master"
+        first.unlock()
+        try await waitUntilIdle(first)
+        XCTAssertTrue(first.automaticUnlock)
+        XCTAssertTrue(first.masterPassword.isEmpty)
+        XCTAssertEqual(first.phase, .ready)
+        let preferences = String(describing: defaults.dictionaryRepresentation())
+        for value in [token, "fixture-master", "local@example.test"] { XCTAssertFalse(preferences.contains(value)) }
+        let originalID = try XCTUnwrap(first.unlockID)
+        first.endApplicationSession()
+        XCTAssertNil(first.unlockID)
+        try Data().write(to: profile.appending(path: "no-repeat"))
+
+        let next = freshStore()
+        next.checkAccount()
+        try await waitUntilIdle(next)
+        XCTAssertEqual(next.phase, .ready)
+        XCTAssertTrue(next.automaticUnlock)
+        XCTAssertNotEqual(next.unlockID, originalID)
+        next.sync()
+        try await waitUntilIdle(next)
+        XCTAssertNil(next.error)
+        next.idleMinutes = 5
+        next.query = "local"
+        next.idleTimeoutReached()
+        XCTAssertNil(next.unlockID)
+        XCTAssertTrue(next.query.isEmpty)
+        XCTAssertEqual(next.phase, .paused)
+        next.checkAccount()
+        try await waitUntilIdle(next)
+        XCTAssertEqual(next.phase, .ready)
+        XCTAssertTrue(next.automaticUnlock)
+        next.lockOnSuspend = true
+        next.suspend()
+        next.resumeIfNeeded()
+        XCTAssertNil(next.activity, "No background restore when there is no visible password UI")
+        XCTAssertNil(next.unlockID)
+        next.hostID = UUID()
+        next.resumeIfNeeded()
+        try await waitUntilIdle(next)
+        XCTAssertTrue(next.automaticUnlock)
+        XCTAssertEqual(next.phase, .ready)
+        next.lock()
+        XCTAssertFalse(next.automaticUnlock)
+        next.checkAccount()
+        try await waitUntilIdle(next)
+        XCTAssertEqual(next.phase, .locked)
+        let count = await storage.count
+        XCTAssertEqual(count, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: profile.appending(path: "locked").path))
+    }
+
+    func testFailedKeychainRemovalDisablesRestoreImmediatelyAndRetriesCleanup() async throws {
+        let (_, storage, defaults) = try automaticUnlockFixture()
+        let memory = BitwardenSessionMemory(storage: storage, defaults: defaults)
+        let account = BitwardenAccount(email: "local@example.test", server: "https://example.test")
+        try await memory.remember(token, for: account)
+        await storage.fail(true)
+        let removed = try XCTUnwrap(memory.forget())
+        XCTAssertFalse(memory.enabled)
+        await expect(.keychain) { try await removed.value }
+        await storage.fail(false)
+        let next = BitwardenSessionMemory(storage: storage, defaults: defaults)
+        let loaded = try await next.load(for: account)
+        XCTAssertNil(loaded)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while await storage.count > 0 && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        let count = await storage.count
+        XCTAssertEqual(count, 0)
+    }
+
+    func testSessionAuthorizationIsOptionalAndCanBeRevokedWithoutLosingCurrentAccess() async throws {
+        let (config, storage, defaults) = try automaticUnlockFixture()
+        let memory = BitwardenSessionMemory(storage: storage, defaults: defaults)
+        let cli = BitwardenCLI(memory: memory) { config }
+        let store = BitwardenStore(vault: cli, defaults: defaults)
+        store.checkAccount()
+        try await waitUntilIdle(store)
+        store.masterPassword = "fixture-master"
+        store.unlock()
+        try await waitUntilIdle(store)
+        XCTAssertEqual(store.phase, .ready)
+        XCTAssertFalse(memory.enabled)
+        await storage.fail(true)
+        store.setAutomaticUnlock(true)
+        try await waitUntilIdle(store)
+        XCTAssertFalse(memory.enabled)
+        XCTAssertEqual(store.error, .keychain)
+        XCTAssertEqual(store.phase, .ready)
+        await storage.fail(false)
+        store.setAutomaticUnlock(true)
+        try await waitUntilIdle(store)
+        XCTAssertTrue(memory.enabled)
+        store.setAutomaticUnlock(false)
+        try await waitUntilIdle(store)
+        XCTAssertFalse(memory.enabled)
+        XCTAssertEqual(store.phase, .ready)
+        try await cli.sync()
+        store.idleMinutes = 15
+        store.idleTimeoutReached()
+        XCTAssertEqual(store.phase, .locked)
+        XCTAssertEqual(BitwardenStore(vault: cli, defaults: defaults).idleMinutes, 15)
+        store.checkAccount()
+        try await waitUntilIdle(store)
+        XCTAssertEqual(store.phase, .locked)
+    }
+
+    func testDeviceGrantExpiresOnAccountOrServerChangeAndSignOut() async throws {
+        for marker in ["moved", "changed", "expired", "signed-out"] {
+            let (config, storage, defaults) = try automaticUnlockFixture()
+            let memory = BitwardenSessionMemory(storage: storage, defaults: defaults)
+            let cli = BitwardenCLI(memory: memory) { config }
+            let user = try await cli.account()
+            try await cli.unlock("fixture-master")
+            try await cli.rememberSession(true, for: XCTUnwrap(user))
+            cli.endApplicationSession()
+            try Data().write(to: config.executable.deletingLastPathComponent().appending(path: marker))
+            if let current = try await cli.account() {
+                let restored = try await cli.restoreSession(for: current)
+                XCTAssertFalse(restored, marker)
+            } else { XCTAssertEqual(marker, "signed-out") }
+            XCTAssertFalse(memory.enabled, marker)
+            await expect(.locked) { try await cli.sync() }
+        }
+    }
+
+    func testManualLockCancelsDelayedKeychainRestoreAndLogoutRevokesAuthorization() async throws {
+        let (config, storage, defaults) = try automaticUnlockFixture()
+        let memory = BitwardenSessionMemory(storage: storage, defaults: defaults)
+        let cli = BitwardenCLI(memory: memory) { config }
+        let user = try await cli.account()
+        let account = try XCTUnwrap(user)
+        try await cli.unlock("fixture-master")
+        try await cli.rememberSession(true, for: account)
+        cli.endApplicationSession()
+        await storage.pause()
+        let store = BitwardenStore(vault: cli, defaults: defaults)
+        store.checkAccount()
+        let deadline = ContinuousClock.now + .seconds(4)
+        while await !storage.waiting && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        let waiting = await storage.waiting
+        XCTAssertTrue(waiting)
+        store.lock()
+        await storage.finish()
+        XCTAssertEqual(store.phase, .locked)
+        XCTAssertFalse(memory.enabled)
+        await expect(.locked) { try await cli.sync() }
+        try await cli.unlock("fixture-master")
+        try await cli.rememberSession(true, for: account)
+        try await cli.logout()
+        XCTAssertFalse(memory.enabled)
+        let after = try await cli.account()
+        XCTAssertNil(after)
+    }
     private var item: String {
         #"{"type":1,"id":"\#(id)","name":"Demo","revisionDate":"rev1","reprompt":0,"viewPassword":true,"login":{"username":"user","password":" fixture-only ","uris":[{"uri":"https://example.test/path?q=private"}]}}"#
     }

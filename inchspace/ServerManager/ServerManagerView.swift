@@ -3,10 +3,11 @@ import SwiftUI
 struct ServerManagerView: View {
     @ObservedObject var manager: ServerManager
     @ObservedObject var xenStore: XenStore
+    var dependencies = ServerDependencies()
     let openSFTP: (Server) -> Void
 
     var body: some View {
-        ServerDashboardView(manager: manager, xenStore: xenStore, openSFTP: openSFTP)
+        ServerDashboardView(manager: manager, xenStore: xenStore, dependencies: dependencies, openSFTP: openSFTP)
     }
 }
 
@@ -32,6 +33,7 @@ struct ServerDetailPanel: View {
     let refresh: () -> Void
     let edit: () -> Void
     let copyConfiguration: () -> Void
+    let inspect: () -> Void
     let delete: () -> Void
     var body: some View {
         Form {
@@ -60,6 +62,7 @@ struct ServerDetailPanel: View {
             Section {
                 Button("打开终端", systemImage: "terminal", action: connect)
                 ServerFilesButton(server: server, openSFTP: openSFTP)
+                Button("查看关联项…", systemImage: "point.3.connected.trianglepath.dotted", action: inspect)
                 Button("编辑服务器…", systemImage: "pencil", action: edit)
                 Button("复制 SSH 配置", systemImage: "doc.on.doc", action: copyConfiguration)
                 Menu("更多操作") { Button("删除服务器…", role: .destructive, action: delete) }

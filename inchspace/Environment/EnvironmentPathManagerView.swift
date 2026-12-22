@@ -4,6 +4,8 @@ import SwiftUI
 struct EnvironmentPathManagerView: View {
     let service: EnvironmentVariableService
     let source: EnvironmentVariableSource
+    let isPrivate: Bool
+    var preview: EnvironmentWritePreview?
     let onSaved: () -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -11,8 +13,29 @@ struct EnvironmentPathManagerView: View {
     @State private var newPath = ""
     @State private var selectedID: UUID?
     @State private var errorMessage: String?
+    @State private var revealed = false
+    @State private var confirmsMerge = false
 
     var body: some View {
+        ZStack {
+            if isPrivate && !revealed {
+                VStack(spacing: AppTokens.rowGap) {
+                    AppEmptyState("PATH 中含敏感值", symbol: "eye.slash", description: "临时显示路径后可继续调整目录顺序。",
+                                  actionTitle: "显示 15 秒") { revealed = true }
+                    Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                }.padding(AppTokens.pageMargin)
+            } else { editor }
+        }
+        .frame(minWidth: 510, idealWidth: 640, minHeight: 360, idealHeight: 470)
+        .onAppear { entries = service.pathEntries(from: source.value) }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in revealed = false }
+        .task(id: revealed) {
+            guard revealed else { return }
+            do { try await Task.sleep(for: .seconds(15)); revealed = false } catch { }
+        }
+    }
+
+    private var editor: some View {
         VStack(spacing: 0) {
             AppFeatureTitle("PATH 查找顺序", subtitle: source.displayName, subtitleLineLimit: 1)
                 .appFeatureHeaderBackground()
@@ -35,7 +58,7 @@ struct EnvironmentPathManagerView: View {
                     .padding(.vertical, 4)
                     .contextMenu {
                         Button("复制", systemImage: "doc.on.doc") { copy(entry.path) }
-                        Button("在 Finder 中显示", systemImage: "folder") { reveal(entry) }
+                        Button("在访达中显示", systemImage: "folder") { reveal(entry) }
                             .disabled(!entry.exists)
                         Divider()
                         Button("删除", role: .destructive) { entries.removeAll { $0.id == entry.id } }
@@ -48,6 +71,10 @@ struct EnvironmentPathManagerView: View {
 
             Divider()
             VStack(spacing: 12) {
+                if let preview {
+                    Text(preview.consequence).font(.callout).foregroundStyle(preview.willBeOverridden ? Color.orange : Color.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
                 if let errorMessage {
                     Label(errorMessage, systemImage: "exclamationmark.circle")
                         .font(.caption).foregroundStyle(.red).frame(maxWidth: .infinity, alignment: .leading)
@@ -72,14 +99,18 @@ struct EnvironmentPathManagerView: View {
                     .disabled(selectedID == nil)
                     Spacer()
                     Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                    Button("保存 PATH") { save() }
+                    Button("保存 PATH") {
+                        if (preview?.replacedCount ?? 0) > 1 { confirmsMerge = true } else { save() }
+                    }
                         .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                        .confirmationDialog("合并当前文件中的多条 PATH 定义？", isPresented: $confirmsMerge, titleVisibility: .visible) {
+                            Button("合并并保存", action: save)
+                            Button("取消", role: .cancel) {}
+                        } message: { Text(preview?.consequence ?? "") }
                 }
             }
             .padding(AppTokens.pageMargin)
         }
-        .frame(minWidth: 510, idealWidth: 640, minHeight: 360, idealHeight: 470)
-        .onAppear { entries = service.pathEntries(from: source.value) }
     }
 
     private func addPath() {
@@ -92,7 +123,7 @@ struct EnvironmentPathManagerView: View {
 
     private func save() {
         do {
-            try service.savePathEntries(entries, destination: source.fileURL)
+            try service.savePathEntries(entries, destination: source.fileURL, expected: preview)
             onSaved()
             dismiss()
         } catch { errorMessage = error.localizedDescription }

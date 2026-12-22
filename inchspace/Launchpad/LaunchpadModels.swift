@@ -58,7 +58,15 @@ enum LaunchTarget: Codable, Hashable {
         case let .directory(path):
             return "directory:\(Self.standardizedPath(path))"
         case let .website(url):
-            return "website:\(url.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/")))"
+            // Paths, query values and fragments can be case-sensitive. Never merge them during library repair.
+            guard var components = URLComponents(string: url), let host = components.host else { return "website:\(url)" }
+            components.scheme = components.scheme?.lowercased()
+            components.host = host.lowercased()
+            let normalized = components.string ?? url
+            if components.query == nil, components.fragment == nil {
+                return "website:\(normalized.trimmingCharacters(in: CharacterSet(charactersIn: "/")))"
+            }
+            return "website:\(normalized)"
         }
     }
 
@@ -236,6 +244,14 @@ struct LaunchpadLibrary: Codable, Equatable {
         case layout
     }
 
+    // CodingKeys omits unknown fields, so its allKeys cannot distinguish a foreign object from legacy {}.
+    private struct LibraryField: CodingKey {
+        let stringValue: String
+        let intValue: Int? = nil
+        init(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { return nil }
+    }
+
     init(
         version: Int = Self.currentVersion,
         items: [LaunchItem] = [],
@@ -253,7 +269,11 @@ struct LaunchpadLibrary: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         version = try container.decodeIfPresent(Int.self, forKey: .version) ?? 0
-        items = try container.decodeIfPresent([LaunchItem].self, forKey: .items) ?? []
+        if !container.contains(.items), try decoder.container(keyedBy: LibraryField.self).allKeys.isEmpty {
+            items = []
+        } else {
+            items = try container.decode([LaunchItem].self, forKey: .items)
+        }
         groups = try container.decodeIfPresent([LaunchGroup].self, forKey: .groups) ?? []
         layout = try container.decodeIfPresent(LaunchpadLayoutPreferences.self, forKey: .layout) ?? LaunchpadLayoutPreferences()
         selectedPages = try container.decodeIfPresent(

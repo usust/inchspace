@@ -3,6 +3,26 @@ import XCTest
 
 @MainActor
 final class AppBatchTests: XCTestCase {
+    func testLargeFailureListBoundsDetailsButRetriesEveryFailedItem() async {
+        let batch = AppBatchOperation<Int>()
+        var calls = [[Int]]()
+        let ids = Array(0..<550)
+        batch.run(groups: [ids], title: "保存") { group in
+            calls.append(group)
+            if calls.count > 1 { return [:] }
+            return Dictionary(uniqueKeysWithValues: group.map { ($0, $0 == 0 ? .skipped("跳过") : .failed("失败")) })
+        }
+        await finish(batch)
+        XCTAssertEqual(batch.details.count, 500)
+        XCTAssertEqual(batch.omittedDetails, 50)
+        XCTAssertEqual(batch.finished, ids.count)
+        batch.retry()
+        await finish(batch)
+        XCTAssertEqual(calls.last, Array(ids.dropFirst()))
+        XCTAssertEqual(batch.omittedDetails, 0)
+        XCTAssertTrue(batch.details.isEmpty)
+    }
+
     func testRetryKeepsAtomicGroupBoundariesAndDeduplicates() async {
         let batch = AppBatchOperation<Int>()
         var calls: [[Int]] = []

@@ -100,7 +100,8 @@ extension ArchiveService {
                 try Task.checkCancellation()
                 let url = URL(fileURLWithPath: path)
                 guard let root = config.folders.first(where: { $0.role != .excluded && ArchiveFileSystem.contains(url, in: $0.url) }),
-                      let quick = try? ArchiveFileSystem.quickFingerprint(url) else { continue }
+                      !config.excludesLocation(url), let quick = try? ArchiveFileSystem.quickFingerprint(url),
+                      !config.excludesFile(url, size: quick.size) else { continue }
                 let fingerprint: ArchiveFingerprint
                 if let known = state.files?[path]?.fingerprint, known.sameMetadata(quick), !known.sha256.isEmpty {
                     fingerprint = known
@@ -111,7 +112,7 @@ extension ArchiveService {
                                            relativePath: ArchiveDirectoryFileSystem.relativePath(url, root: root.url),
                                            source: url, fingerprint: fingerprint, keywords: []))
             }
-            let context = ArchiveAIContext(version: state.version, createdAt: now, folders: config.folders,
+            let context = ArchiveAIContext(version: state.version, createdAt: now, folders: config.authorizedFolders,
                                            directories: directories, files: files, warnings: warnings,
                                            structure: ArchiveDirectoryFileSystem.signature(directories))
             aiContext = context
@@ -133,7 +134,7 @@ extension ArchiveService {
                 guard let record = next.files?[path] else { continue }
                 let url = URL(fileURLWithPath: path)
                 guard let root = config.folders.first(where: { $0.role != .excluded && ArchiveFileSystem.contains(url, in: $0.url) }),
-                      let quick = try? ArchiveFileSystem.quickFingerprint(url), record.fingerprint.sameMetadata(quick) else {
+                      !config.excludesFile(url, size: record.size), let quick = try? ArchiveFileSystem.quickFingerprint(url), record.fingerprint.sameMetadata(quick) else {
                     next.files?.removeValue(forKey: path)
                     continue
                 }
@@ -142,7 +143,7 @@ extension ArchiveService {
                                            source: url, fingerprint: record.fingerprint, keywords: []))
             }
             try commit(next)
-            let context = ArchiveAIContext(version: state.version, createdAt: now, folders: config.folders,
+            let context = ArchiveAIContext(version: state.version, createdAt: now, folders: config.authorizedFolders,
                                            directories: directories, files: files, warnings: warnings,
                                            structure: ArchiveDirectoryFileSystem.signature(directories))
             aiContext = context
@@ -163,12 +164,12 @@ extension ArchiveService {
             var files: [ArchiveAIFile] = []
             // Metadata is enough here; the hash taken during the scan is checked again right before any move.
             if let root = config.folders.first(where: { $0.role != .excluded && ArchiveFileSystem.contains(url, in: $0.url) }),
-               let quick = try? ArchiveFileSystem.quickFingerprint(url), expected.sameMetadata(quick) {
+               !config.excludesFile(url, size: expected.size), let quick = try? ArchiveFileSystem.quickFingerprint(url), expected.sameMetadata(quick) {
                 files.append(ArchiveAIFile(id: UUID().uuidString, rootID: root.id.uuidString,
                                            relativePath: ArchiveDirectoryFileSystem.relativePath(url, root: root.url),
                                            source: url, fingerprint: expected, keywords: keywords))
             }
-            let context = ArchiveAIContext(version: state.version, createdAt: now, folders: config.folders,
+            let context = ArchiveAIContext(version: state.version, createdAt: now, folders: config.authorizedFolders,
                                            directories: directories, files: files, warnings: warnings,
                                            structure: ArchiveDirectoryFileSystem.signature(directories))
             aiContext = context

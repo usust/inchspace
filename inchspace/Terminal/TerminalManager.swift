@@ -2,6 +2,30 @@ import Combine
 import Foundation
 import SwiftTerm
 
+/// Keep the original target even if focus moves while the alert is open.
+@MainActor
+struct TerminalCloseRequest {
+    let session: TerminalSession
+    let paneID: UUID?
+
+    init(_ session: TerminalSession, activePaneOnly: Bool = false) {
+        self.session = session
+        paneID = activePaneOnly && session.panes.count > 1 ? session.activePaneID : nil
+    }
+
+    func needsConfirmation(in manager: TerminalManager) -> Bool {
+        guard manager.preferences.confirmBeforeClosing else { return false }
+        if let paneID { return session.pane(id: paneID)?.isRunning == true }
+        return session.isRunning
+    }
+
+    func perform(in manager: TerminalManager, order: TerminalTabOrder? = nil) {
+        guard manager.session(id: session.id) === session else { return }
+        if let paneID { session.closePane(paneID) }
+        else { manager.close(session, preferring: order?.neighbor(afterClosing: session.id)) }
+    }
+}
+
 @MainActor
 final class TerminalManager: ObservableObject {
     @Published private(set) var sessions: [TerminalSession] = []
@@ -123,6 +147,10 @@ final class TerminalManager: ObservableObject {
     }
 
     func close(_ session: TerminalSession) {
+        close(session, preferring: nil)
+    }
+
+    fileprivate func close(_ session: TerminalSession, preferring neighbor: UUID?) {
         guard let index = sessions.firstIndex(where: { $0.id == session.id }) else { return }
         session.terminate()
         sessions.remove(at: index)
@@ -130,9 +158,8 @@ final class TerminalManager: ObservableObject {
         sessionObservers[session.id] = nil
         launchConfigurations[session.id] = nil
         if selectedSessionID == session.id {
-            selectedSessionID = sessions.indices.contains(index)
-                ? sessions[index].id
-                : sessions.last?.id
+            if let neighbor, sessions.contains(where: { $0.id == neighbor }) { selectedSessionID = neighbor }
+            else { selectedSessionID = sessions.indices.contains(index) ? sessions[index].id : sessions.last?.id }
         }
     }
 
@@ -144,10 +171,9 @@ final class TerminalManager: ObservableObject {
         session.split(orientation)
     }
 
-    func closeActivePane() {
-        guard let session = selectedSession else { return }
-        if !session.closePane(session.activePaneID) {
-            close(session)
+    var activeTaskCount: Int {
+        sessions.reduce(0) { count, session in
+            count + session.panes.count { $0.isRunning && (session.kind.isRemote || $0.hasForegroundJob) }
         }
     }
 
@@ -166,7 +192,7 @@ final class TerminalManager: ObservableObject {
         guard let session = selectedSession,
               case .local = session.kind,
               session.activePane.isRunning else { return false }
-        let quotedPath = "'" + url.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let quotedPath = FileSyncTask.shellQuote(url.path)
         let command = "source \(quotedPath)\r"
         let bytes = Array(command.utf8)
         session.activePane.terminalView.send(source: session.activePane.terminalView, data: bytes[...])
@@ -338,13 +364,15 @@ final class TerminalManager: ObservableObject {
         }
         let rawOutput = includeAutomaticContext && settings.recentOutputEnabled ? session.recentOutput : nil
         let rawSelection = selection.map { String($0.prefix(20_000)) }
+        let rawCommand = includeAutomaticContext ? session.lastAICommand : nil
         if !includeAutomaticContext && rawSelection == nil { return nil }
         let redact = settings.secretRedactionEnabled
         let processed = await Task.detached(priority: .utility) {
             let output = rawOutput.map(Self.cleanTerminalOutput)
             return (
                 rawSelection.map { redact ? TerminalAISecretRedactor.redact($0) : $0 },
-                output.map { redact ? TerminalAISecretRedactor.redact($0) : $0 }
+                output.map { redact ? TerminalAISecretRedactor.redact($0) : $0 },
+                rawCommand.map { redact ? TerminalAISecretRedactor.redact($0) : $0 }
             )
         }.value
         return TerminalAIContext(
@@ -357,7 +385,7 @@ final class TerminalManager: ObservableObject {
             hostname: includeAutomaticContext ? hostname : nil,
             remoteHost: includeAutomaticContext ? remoteHost : nil,
             selectedText: processed.0,
-            lastCommand: includeAutomaticContext ? session.lastAICommand : nil,
+            lastCommand: processed.2,
             lastExitCode: includeAutomaticContext ? session.lastAIExitCode : nil,
             recentOutput: includeAutomaticContext ? processed.1 : nil
         )
@@ -365,7 +393,7 @@ final class TerminalManager: ObservableObject {
 
     nonisolated private static func cleanTerminalOutput(_ value: String) -> String {
         var output = value
-        let patterns = [#"\u{001B}\[[0-?]*[ -/]*[@-~]"#, #"\u{001B}\][^\u{0007}]*(?:\u{0007}|\u{001B}\\)"#]
+        let patterns = [#"\x1B\[[0-?]*[ -/]*[@-~]"#, #"\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)"#]
         for pattern in patterns {
             output = output.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
         }

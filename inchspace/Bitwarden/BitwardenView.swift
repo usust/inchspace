@@ -5,38 +5,48 @@ import SwiftUI
 /// The workspace and chat share the app's local vault session.
 struct BitwardenView: WorkspacePage {
     let inSheet: Bool
+    var closePanel: (() -> Void)?
     @Bindable var store: BitwardenStore
     @Environment(\.dismiss) private var dismiss
     @State private var hostID = UUID()
     @State private var confirmLogout = false
     @State private var focusSearch = 0
 
-    init(inSheet: Bool = false, store: BitwardenStore) {
+    init(inSheet: Bool = false, store: BitwardenStore, closePanel: (() -> Void)? = nil) {
         self.inSheet = inSheet
         self.store = store
+        self.closePanel = closePanel
     }
 
     var pageContent: some View {
         content
             .appWindowToolbar(.bitwarden, subtitle: subtitle) {
-                if store.phase == .ready {
-                    Button("同步密码库", systemImage: "arrow.triangle.2.circlepath", action: store.sync)
-                        .help("从 Bitwarden 同步，然后重新搜索").disabled(store.activity != nil)
+                if ownsHost && store.phase == .ready {
+                    BitwardenUnlockOptions(store: store, showsTitle: true)
+                    Button(syncTitle, systemImage: "arrow.triangle.2.circlepath", action: store.sync)
+                        .help(syncTitle).disabled(store.activity != nil)
                     Button("锁定", systemImage: "lock", action: store.lock)
-                        .labelStyle(.titleAndIcon).help("清除当前查询并锁定密码库")
-                } else if store.phase == .locked {
+                        .labelStyle(.titleAndIcon).help(store.lockHelp)
+                } else if ownsHost && store.phase == .locked {
                     Button("退出登录", systemImage: "rectangle.portrait.and.arrow.right") { confirmLogout = true }
                         .help("退出寸空间中的 Bitwarden 账号").disabled(store.activity != nil)
                 }
                 if inSheet {
-                    Button("关闭", systemImage: "xmark") { store.clearTransientState(); dismiss() }
-                        .keyboardShortcut(.cancelAction).help("关闭密码查询（Esc）")
+                    Button("关闭", systemImage: "xmark") {
+                        if ownsHost { store.clearTransientState() }
+                        if let closePanel { closePanel() } else { dismiss() }
+                    }
+                        .keyboardShortcut(.cancelAction).help("关闭查询并保留当前解锁状态（Esc）")
                 }
             }
             .frame(width: inSheet ? 720 : nil, height: inSheet ? 480 : nil)
             .bitwardenHost(store, id: hostID)
+            .onAppear { if store.phase == .ready { focusSearch += 1 } }
+            .onChange(of: store.hostID) { _, owner in
+                if owner == hostID, store.phase == .ready { focusSearch += 1 }
+            }
             .onChange(of: store.phase) { _, phase in
-                if phase == .ready { focusSearch += 1 }
+                if phase == .ready && ownsHost { focusSearch += 1 }
             }
             .alert("退出 Bitwarden？", isPresented: $confirmLogout) {
                 Button("取消", role: .cancel) {}
@@ -44,17 +54,23 @@ struct BitwardenView: WorkspacePage {
             } message: { Text("下次在寸空间中查询时需要重新登录。Bitwarden 桌面应用和其他终端的登录保持不变。") }
     }
 
+    private var ownsHost: Bool { store.hostID == nil || store.hostID == hostID }
+
     private var subtitle: String {
         switch store.phase {
-        case .ready: "已解锁 · 离开后保持解锁"
-        case .locked: "密码库已锁定"
+        case .ready: store.automaticUnlock ? "已解锁 · 此 Mac 可自动解锁" : "已解锁 · 仅本次运行"
+        case .locked, .paused: "密码库已锁定"
         case .signingIn: "登录密码库"
         default: "在本机查询和复制登录密码"
         }
     }
 
+    private var syncTitle: String { store.results == nil ? "同步密码库" : "同步并刷新结果" }
+
     @ViewBuilder private var content: some View {
-        if store.phase == .ready {
+        if !ownsHost {
+            AppEmptyState("正在另一窗口查询", symbol: "lock.shield", description: "切回此窗口即可继续。")
+        } else if store.phase == .ready {
             AppPage(.browser) {
                 VStack(spacing: AppTokens.rowGap) {
                     searchBar
@@ -67,6 +83,43 @@ struct BitwardenView: WorkspacePage {
                 BitwardenAccountView(store: store, autoFocus: true)
                     .frame(maxWidth: 540, alignment: .leading).frame(maxWidth: .infinity).padding(.top, 8)
             }
+        }
+    }
+}
+
+extension BitwardenStore {
+    var lockHelp: String {
+        automaticUnlock ? "锁定并关闭此 Mac 的自动解锁，下次需要主密码" : "锁定密码库并清除当前查询"
+    }
+}
+
+struct BitwardenUnlockOptions: View {
+    @Bindable var store: BitwardenStore
+    var showsTitle = false
+
+    var body: some View {
+        if store.canRemember {
+            Menu {
+                Toggle("在此 Mac 自动解锁", isOn: Binding(get: { store.automaticUnlock }, set: store.setAutomaticUnlock))
+                Text("仅在本机钥匙串保存当前会话，手动锁定会撤销授权。")
+                Divider()
+                Toggle("锁屏或睡眠时锁定", isOn: $store.lockOnSuspend)
+                Picker("密码库闲置后锁定", selection: $store.idleMinutes) {
+                    Text("从不").tag(0)
+                    ForEach([5, 15, 60], id: \.self) { minutes in Text("\(minutes) 分钟").tag(minutes) }
+                }
+                if (store.lockOnSuspend || store.idleMinutes > 0) && store.automaticUnlock {
+                    Text("返回密码库时将自动恢复有效会话。")
+                }
+            } label: {
+                if showsTitle { Label("解锁设置", systemImage: "lock.open").labelStyle(.titleAndIcon) }
+                else { Label("解锁设置", systemImage: "lock.open").labelStyle(.iconOnly) }
+            }
+            .menuStyle(.borderlessButton).menuIndicator(showsTitle ? .visible : .hidden).fixedSize()
+            .frame(minWidth: 32, minHeight: 32).disabled(store.activity != nil)
+            .help(store.automaticUnlock ? "解锁设置 · 此 Mac 已开启自动解锁" : "解锁设置 · 可开启此 Mac 自动解锁")
+            .accessibilityValue(store.automaticUnlock ? "自动解锁已开启" : "自动解锁已关闭")
+            .accessibilityIdentifier("bitwarden.unlockOptions")
         }
     }
 }
@@ -104,6 +157,10 @@ struct BitwardenAccountView: View {
             switch store.phase {
             case .missing: installation
             case .checking: EmptyView()
+            case .paused:
+                Label("密码库已因闲置锁定", systemImage: "lock").font(.headline)
+                Button("继续使用密码库", systemImage: "lock.open") { store.checkAccount() }
+                    .buttonStyle(WorkspacePrimaryButtonStyle())
             case .unavailable:
                 Button("重新检查", systemImage: "arrow.clockwise") { store.checkAccount() }
             case .signedOut: login
@@ -172,8 +229,20 @@ struct BitwardenAccountView: View {
                     .textFieldStyle(.roundedBorder).controlSize(.large).focused($passwordFocused)
                     .onAppear { if autoFocus { passwordFocused = true } }
                     .onSubmit(store.unlock).accessibilityIdentifier("bitwarden.masterPassword")
-                Text("主密码仅用于本次解锁，不会保存。离开页面后仍保持解锁，可随时手动锁定。")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 5) {
+                    if store.canRemember {
+                        Toggle("在此 Mac 自动解锁", isOn: Binding(get: { store.rememberOnUnlock }, set: { enabled in
+                            store.rememberOnUnlock = enabled
+                            if !enabled { store.setAutomaticUnlock(false) }
+                        }))
+                        .toggleStyle(.checkbox).font(.body.weight(.medium)).foregroundStyle(.primary)
+                        .accessibilityIdentifier("bitwarden.rememberOnUnlock")
+                        Text("会话保存在本机钥匙串，主密码不会保存。手动锁定会关闭自动解锁。")
+                    } else {
+                        Text("主密码仅用于本次解锁，不会保存。")
+                    }
+                }
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Button("重新检查账号") { store.checkAccount() }.buttonStyle(.link)
                     Spacer()
@@ -189,7 +258,7 @@ extension BitwardenView {
     private var searchBar: some View {
         HStack(spacing: AppTokens.rowGap) {
             LocalToolSearchField(prompt: "搜索名称、用户名或网站", text: $store.query, focusRequest: focusSearch,
-                                 findTitle: "查找登录项", onSubmit: store.search)
+                                 findTitle: "查找登录项", onSubmit: store.search, literalInput: true)
             Button("搜索", systemImage: "magnifyingglass", action: store.search)
                 .buttonStyle(WorkspacePrimaryButtonStyle()).disabled(!store.canSearch)
             Spacer(minLength: 0)
@@ -217,7 +286,8 @@ extension BitwardenView {
                 else { AppEmptyState("选择登录项", symbol: "key", description: "请核对账号后再查看或复制密码。") }
             }.appSurface()
         } else if store.results != nil {
-            AppEmptyState("没有匹配的登录项", symbol: "magnifyingglass", description: "试试其他关键词，或同步密码库后再搜索。")
+            AppEmptyState("没有匹配的登录项", symbol: "magnifyingglass", description: "试试其他关键词，或同步后重新查询。",
+                          actionTitle: "同步后重查", action: store.sync)
         } else {
             AppEmptyState("查询登录密码", symbol: "key.horizontal", description: "输入关键词并按回车搜索。查询和密码只在本机处理。")
         }
@@ -276,7 +346,13 @@ private struct BitwardenHost: ViewModifier {
         content
             .privacySensitive()
             .background(BitwardenHostWindow(store: store, id: id).allowsHitTesting(false))
-            .onAppear { if store.phase == .checking { store.checkAccount() } }
+            .onAppear {
+                guard store.hostID == nil || store.hostID == id else { return }
+                if store.phase == .checking || store.phase == .paused { store.checkAccount() }
+            }
+            .onChange(of: store.hostID) { _, owner in
+                if owner == id && (store.phase == .checking || store.phase == .paused) { store.checkAccount() }
+            }
             .onDisappear { store.leaveHost(id) }
             .onChange(of: enabled) { _, enabled in
                 if !enabled, store.hostID == id { store.concealForBackground() }
@@ -328,6 +404,7 @@ private final class BitwardenWindowRegistrationView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard let window else { store?.leaveHost(id); return }
+        if let owner = store?.window, owner !== window, owner.isKeyWindow, !window.isKeyWindow { return }
         register(window)
     }
 

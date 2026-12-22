@@ -6,13 +6,20 @@ import Foundation
 struct SFTPTransport {
     let knownHostsURL: URL
     let password: @MainActor (UUID) throws -> String
+    var writeHelper: @MainActor (Data, URL, Data.WritingOptions) throws -> Void = { try $0.write(to: $1, options: $2) }
     let run: @MainActor (String, [String], Data?, [String: String]?, CancellableProcess?) async throws -> ProcessResult
 
     static let system = SFTPTransport(
         knownHostsURL: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appending(path: "inchspace/RemoteFiles/known_hosts"),
         password: RunnerServerCredentialStore.password(for:),
-        run: OpenSSHProcess.run
+        run: { executable, arguments, input, environment, cancellation in
+            // Bound connection setup and control commands without imposing a
+            // wall-clock limit on file transfers.
+            try await OpenSSHProcess.run(executable: executable, arguments: arguments, input: input,
+                                         environment: environment, cancellation: cancellation,
+                                         timeout: executable == "/usr/bin/sftp" ? nil : .seconds(120))
+        }
     )
 
     var knownHosts: [String] {
@@ -39,6 +46,8 @@ final class SFTPConnection {
     private var scopedKey: URL?
     private var identityArguments: [String] = []
     private var masterTask: Task<Void, Error>?
+    private var askpassURL: URL?
+    private var cleanupTask: Task<Void, Never>?
     private var verifiedKey: String?
     private var started = false
     private var closed = false
@@ -79,21 +88,38 @@ final class SFTPConnection {
         return "[\(server.host)]:\(server.port)-via-[\(jump.server.host)]:\(jump.server.port)".lowercased()
     }
 
-    func close() {
-        closed = true
+    private func removeAskpass() {
+        guard let askpassURL else { return }
+        try? FileManager.default.removeItem(at: askpassURL)
+        self.askpassURL = nil
+    }
+
+    func cancelAuthentication() {
         masterTask?.cancel()
-        jump?.close()
+        removeAskpass()
+        jump?.cancelAuthentication()
+    }
+
+    @discardableResult
+    func close() -> Task<Void, Never> {
+        if let cleanupTask { return cleanupTask }
+        closed = true
+        cancelAuthentication()
+        let exitArguments = controlArguments("exit")
+        // Stop authentication on both hops now, but release the target before its gateway.
+        let cleanup = Task { @MainActor [masterTask, transport, directory, started, jump] in
+            _ = try? await masterTask?.value
+            if started { _ = try? await transport.run("/usr/bin/ssh", exitArguments, nil, nil, nil) }
+            try? FileManager.default.removeItem(at: directory)
+            if let jump { await jump.close().value }
+        }
+        cleanupTask = cleanup
+        return cleanup
     }
 
     isolated deinit {
         scopedKey?.stopAccessingSecurityScopedResource()
-        let exit = controlArguments("exit")
-        // Let active operations release their login first, then close the target before its gateway.
-        Task { @MainActor [transport, directory, started, jump] in
-            if started { _ = try? await transport.run("/usr/bin/ssh", exit, nil, nil, nil) }
-            try? FileManager.default.removeItem(at: directory)
-            withExtendedLifetime(jump) {}
-        }
+        _ = close()
     }
 
     private func checkActive() throws {
@@ -224,14 +250,18 @@ final class SFTPConnection {
         }
         var args = ["-M", "-N", "-f", "-S", controlPath, "-o", "ControlPersist=60"] + options
         var environment = RemoteFileService.sftpEnvironment
-        var helper: URL?
-        defer { if let helper { try? FileManager.default.removeItem(at: helper) } }
+        defer { removeAskpass() }
         if credential?.authentication == .password {
             let password = try transport.password(server.id)
             let url = directory.appending(path: "askpass-\(UUID().uuidString)")
-            helper = url
-            try Data("#!/bin/sh\nprintf '%s\\n' \(FileSyncTask.shellQuote(password))\n".utf8).write(to: url, options: [.atomic, .completeFileProtection])
-            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+            askpassURL = url
+            let contents = Data("#!/bin/sh\nprintf '%s\\n' \(FileSyncTask.shellQuote(password))\n".utf8)
+            do {
+                try transport.writeHelper(contents, url, [.atomic, .completeFileProtection])
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+            } catch CocoaError.fileWriteNoPermission {
+                throw RemoteFileError.processFailed("无法创建受保护的 SFTP 登录文件。请解锁 Mac 或检查临时目录权限后重试。")
+            }
             environment["SSH_ASKPASS"] = url.path
             environment["SSH_ASKPASS_REQUIRE"] = "force"
             environment["DISPLAY"] = "inchspace:0"

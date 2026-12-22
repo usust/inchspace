@@ -24,13 +24,16 @@ final class BitwardenStore {
     static let shared = BitwardenStore()
 
     enum Phase: Equatable {
-        case checking, missing, unavailable, signedOut, signingIn(BitwardenLoginConfiguration), locked, ready
+        case checking, missing, unavailable, signedOut, signingIn(BitwardenLoginConfiguration), locked, paused, ready
     }
     enum Access { case reveal, copy }
     private enum OperationScope { case session, presentation, access }
 
     private(set) var phase = Phase.checking {
-        didSet { unlockID = phase == .ready ? UUID() : nil }
+        didSet {
+            unlockID = phase == .ready ? UUID() : nil
+            resetIdleTimer()
+        }
     }
     // Local identity for this unlock only. It is unrelated to the CLI session key.
     private(set) var unlockID: UUID?
@@ -41,11 +44,27 @@ final class BitwardenStore {
     private(set) var results: [BitwardenLogin]?
     private(set) var selected: BitwardenLogin?
     private(set) var revealed: String?
+    private(set) var automaticUnlock = false
+    var rememberOnUnlock = false
+    private var restorable: (any BitwardenRestorableVault)? { vault as? any BitwardenRestorableVault }
+    var canRemember: Bool { restorable != nil }
+    private let defaults: UserDefaults
+    var lockOnSuspend: Bool {
+        didSet { defaults.set(lockOnSuspend, forKey: "bitwarden.lockOnSuspend") }
+    }
+    var idleMinutes: Int {
+        didSet {
+            defaults.set(idleMinutes, forKey: "bitwarden.idleMinutes")
+            resetIdleTimer()
+        }
+    }
     var masterPassword = ""
     var query = "" {
         didSet {
             guard query != oldValue else { return }
+            if operationScope == .presentation { cancelOperation() }
             clearResults()
+            resetIdleTimer()
         }
     }
 
@@ -60,19 +79,25 @@ final class BitwardenStore {
     @ObservationIgnored private var operation: Task<Void, Never>?
     @ObservationIgnored private var operationScope: OperationScope?
     @ObservationIgnored private var hideTimer: Task<Void, Never>?
+    @ObservationIgnored private var idleTimer: Task<Void, Never>?
     @ObservationIgnored private var focusRevision = 0
 
     init(vault: (any BitwardenVault)? = nil, auth: BitwardenDeviceAuth? = nil,
          clipboard: BitwardenClipboard? = nil, revealLimit: Duration = .seconds(15),
-         isActive: (@MainActor () -> Bool)? = nil) {
+         isActive: (@MainActor () -> Bool)? = nil, defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        self.lockOnSuspend = defaults.bool(forKey: "bitwarden.lockOnSuspend")
+        let interval = defaults.integer(forKey: "bitwarden.idleMinutes")
+        self.idleMinutes = [5, 15, 60].contains(interval) ? interval : 0
         self.vault = vault ?? BitwardenCLI.shared
         self.auth = auth ?? BitwardenDeviceAuth()
         self.clipboard = clipboard ?? .shared
         self.revealLimit = revealLimit
         self.activeCheck = isActive
         self.lifecycleObserver = BitwardenLifecycleObserver(
-            onSuspend: { [weak self] in self?.clearTransientState() },
-            onTerminate: { [weak self] in self?.lock() })
+            onSuspend: { [weak self] in self?.suspend() },
+            onResume: { [weak self] in self?.resumeIfNeeded() },
+            onTerminate: { [weak self] in self?.endApplicationSession() })
     }
 
     var canSearch: Bool {
@@ -89,13 +114,36 @@ final class BitwardenStore {
         guard activity == nil, phase != .ready else { return }
         phase = .checking
         account = nil
+        automaticUnlock = false
+        rememberOnUnlock = false
         masterPassword = ""
         perform("正在检查 Bitwarden CLI…") {
             let current = try await self.vault.account()
             try Task.checkCancellation()
             self.account = current
-            self.phase = current == nil ? .signedOut : .locked
-            if afterLogin, current == nil { self.error = .login }
+            guard let current else {
+                self.phase = .signedOut
+                if afterLogin { self.error = .login }
+                return
+            }
+            if let restorable = self.restorable, restorable.hasRememberedSession {
+                self.activity = "正在本机恢复解锁…"
+                do {
+                    let restored = try await restorable.restoreSession(for: current)
+                    try Task.checkCancellation()
+                    if restored {
+                        self.automaticUnlock = true
+                        self.phase = .ready
+                        return
+                    }
+                    self.error = .locked
+                } catch {
+                    try Task.checkCancellation()
+                    self.error = error as? BitwardenError ?? .keychain
+                }
+                self.rememberOnUnlock = restorable.hasRememberedSession
+            }
+            self.phase = .locked
         }
     }
 
@@ -119,14 +167,38 @@ final class BitwardenStore {
     }
 
     func unlock() {
-        guard phase == .locked, activity == nil, !masterPassword.isEmpty else { return }
+        guard phase == .locked, activity == nil, let account, !masterPassword.isEmpty else { return }
+        let remember = rememberOnUnlock
         let password = masterPassword
         masterPassword = ""
         perform("正在解锁…") {
             try await self.vault.unlock(password)
             try Task.checkCancellation()
+            if let restorable = self.restorable, remember || restorable.hasRememberedSession {
+                try await self.updateAutomaticUnlock(remember, for: account, in: restorable)
+            }
             self.phase = .ready
         }
+    }
+
+    func setAutomaticUnlock(_ enabled: Bool) {
+        guard phase == .ready || (phase == .locked && !enabled), activity == nil, let account, let restorable,
+              restorable.hasRememberedSession != enabled else { return }
+        perform(enabled ? "正在开启自动解锁…" : "正在关闭自动解锁…") {
+            try await self.updateAutomaticUnlock(enabled, for: account, in: restorable)
+        }
+    }
+
+    private func updateAutomaticUnlock(_ enabled: Bool, for account: BitwardenAccount,
+                                       in vault: any BitwardenRestorableVault) async throws {
+        do { try await vault.rememberSession(enabled, for: account) }
+        catch {
+            try Task.checkCancellation()
+            self.error = .keychain
+        }
+        try Task.checkCancellation()
+        rememberOnUnlock = vault.hasRememberedSession
+        automaticUnlock = rememberOnUnlock && enabled
     }
 
     func search() { search(for: query) }
@@ -147,12 +219,14 @@ final class BitwardenStore {
             guard self.query == text else { return }
             self.results = items
             if items.count == 1 { self.select(items.first?.id) }
+            if syncFirst { self.notice = "密码库已同步，结果已刷新。" }
         }
     }
 
     func select(_ id: UUID?) {
         let item = results?.first { $0.id == id }
         guard selected != item else { return }
+        resetIdleTimer()
         hide()
         selected = item
         notice = nil
@@ -162,6 +236,7 @@ final class BitwardenStore {
     func copyUsername(for item: BitwardenLogin) {
         guard phase == .ready, activity == nil, isActive(), !item.username.isEmpty,
               results?.contains(item) == true else { return }
+        resetIdleTimer()
         hide()
         error = nil
         notice = nil
@@ -221,6 +296,7 @@ final class BitwardenStore {
 
     func sync() {
         guard phase == .ready, activity == nil else { return }
+        if results != nil && canSearch { search(for: query, syncFirst: true); return }
         clearResults()
         perform("正在同步密码库…") {
             try await self.vault.sync()
@@ -236,6 +312,8 @@ final class BitwardenStore {
             try await self.vault.logout()
             try Task.checkCancellation()
             self.account = nil
+            self.automaticUnlock = false
+            self.rememberOnUnlock = false
             self.phase = .signedOut
         }
     }
@@ -257,13 +335,61 @@ final class BitwardenStore {
         clearResults()
     }
 
-    /// Only manual locking, an expired vault session or application exit revoke access.
-    func lock() {
+    private func endAccess() {
         cancelOperation()
         clearTransientState()
         clipboard.clearIfOwned()
         if phase == .checking { phase = .unavailable }
         if account != nil { phase = .locked }
+        automaticUnlock = false
+        rememberOnUnlock = false
+    }
+
+    private func resetIdleTimer() {
+        idleTimer?.cancel()
+        idleTimer = nil
+        guard phase == .ready, idleMinutes > 0 else { return }
+        let delay = Duration.seconds(idleMinutes * 60)
+        idleTimer = Task { [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            self?.idleTimeoutReached()
+        }
+    }
+
+    func idleTimeoutReached() {
+        guard idleMinutes > 0, phase == .ready else { return }
+        // Automatic access is an explicit opt-in. Clear the visible results and the in-process
+        // session, and leave the saved grant for next time the user opens or resumes the vault.
+        if automaticUnlock {
+            endApplicationSession()
+            phase = .paused
+        } else { lock() }
+    }
+
+    func suspend() {
+        clipboard.clearIfOwned()
+        guard lockOnSuspend else { clearTransientState(); return }
+        guard phase == .ready || phase == .checking || phase == .locked else { clearTransientState(); return }
+        if phase == .checking || restorable?.hasRememberedSession == true {
+            endApplicationSession()
+            phase = .checking
+        } else { lock() }
+    }
+
+    func resumeIfNeeded() {
+        guard phase == .checking, activity == nil, hostID != nil, isActive() else { return }
+        checkAccount()
+    }
+
+    func endApplicationSession() {
+        endAccess()
+        if let restorable { restorable.endApplicationSession() }
+        else { vault.lock() }
+    }
+
+    /// A manual lock always revokes automatic access, including after a relaunch.
+    func lock() {
+        endAccess()
         vault.lock()
     }
 
@@ -278,6 +404,7 @@ final class BitwardenStore {
     private func perform(_ message: String, scope: OperationScope = .session,
                          action: @escaping @MainActor () async throws -> Void) {
         guard activity == nil else { return }
+        resetIdleTimer()
         operationScope = scope
         activity = message
         error = nil

@@ -61,6 +61,23 @@ final class PetInteractionTests: XCTestCase {
         XCTAssertEqual(sink.notice?.title, "First")
     }
 
+    func testExpiredQueuedAlertsMakeRoomBeforeDroppingAValidFailure() throws {
+        let sink = try sink(.calendar, .servers, .runner)
+        defer { sink.setPetVisible(false) }
+        let meeting = PetAlert(kind: .calendar, title: "Meeting")
+        sink.post(meeting)
+        final class ServerState { var offline = true }
+        let server = ServerState()
+        for index in 0..<16 {
+            sink.post(PetAlert(kind: .servers, title: "Server \(index)", isValid: { server.offline }))
+        }
+        server.offline = false
+        let failure = PetAlert(kind: .runner, title: "Failed", mood: .failure)
+        sink.post(failure)
+        sink.respond(to: meeting.id)
+        XCTAssertEqual(sink.notice?.id, failure.id)
+    }
+
     func testInteractiveInterruptRetainsVisibleNoticeWhenQueueIsFull() throws {
         for prioritize in [false, true] {
             let sink = try sink(.runner, .drop)
@@ -129,6 +146,23 @@ final class PetInteractionTests: XCTestCase {
         sink.setAllowed(.organize, true)
         XCTAssertTrue(sink.acceptsDrops)
         XCTAssertEqual(sink.stateText(for: .clipboard), "待选择识别内容")
+    }
+
+    func testQuickActionCopiesRetainTheCommandButDecodingCannotRestoreIt() throws {
+        let sink = try sink()
+        defer { sink.setPetVisible(false) }
+        sink.defaults.set(true, forKey: "desktopPet.enabled")
+        sink.options.menu = [.privacy]
+        let pet = DesktopPetController(defaults: sink.defaults, alerts: sink)
+        let original = try XCTUnwrap(pet.makeMenu()?.items.first)
+        let copy = try XCTUnwrap(original.copy() as? NSMenuItem)
+        XCTAssertTrue(copy.target === copy)
+        XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(copy.action), to: copy.target, from: copy))
+        XCTAssertTrue(sink.options.privateMode)
+
+        let restored = type(of: original).init(coder: NSCoder())
+        XCTAssertFalse(restored.isEnabled)
+        XCTAssertNil(restored.action)
     }
 
     func testHistoryLimitPrivacyValidityDisablingAndExpiry() throws {

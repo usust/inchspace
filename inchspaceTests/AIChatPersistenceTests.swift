@@ -100,6 +100,79 @@ final class AIChatPersistenceTests: XCTestCase {
         XCTAssertNil(unselected.selectedID)
     }
 
+    func testSearchTargetsOldPagesAndKeepsOriginalUnicodeAndLiteralMatches() async throws {
+        let database = AIChatPersistence(fileURL: temporaryDatabase())
+        let chat = AIChatConversation(title: "历史记录", messageCount: 140)
+        let titleOnly = AIChatConversation(title: "项目 Ответ%_", isRenamed: true)
+        let term = "ответ%_"
+        var rows = (1...140).map { sequence in
+            AIChatMessage(sequence: sequence, role: sequence.isMultiple(of: 2) ? .assistant : .user, content: "消息 \(sequence)")
+        }
+        rows[2].content = "👩🏻‍💻 Ответ%_\0空字符"
+        rows[23].content = String(repeating: "行内标记 `x`\n", count: 4_000) + "Ответ%_ 最后一行 ОТВЕТ%_"
+        try await database.save(chat, messages: rows)
+        try await database.save(titleOnly)
+        try await database.select(titleOnly.id)
+
+        let results = try await database.searchHistory("  \(term)  ")
+        XCTAssertEqual(results[titleOnly.id]?.sequences, [])
+        let hit = try XCTUnwrap(results[chat.id])
+        XCTAssertEqual(hit.sequences, [24, 3])
+        let snippet = try await database.searchExcerpt(for: hit)
+        XCTAssertEqual(snippet?.match, "Ответ%_")
+        XCTAssertTrue(snippet?.before.hasPrefix("…") == true)
+        XCTAssertFalse(snippet?.before.contains("\n") == true)
+        var page = try await database.searchPage(for: hit, index: 0)
+        XCTAssertEqual(page.lines.map(\.sequence), [22, 23, 24, 25, 26])
+        let first = try XCTUnwrap(page.highlight)
+        XCTAssertEqual((rows[23].content as NSString).substring(with: first), "Ответ%_")
+        XCTAssertFalse(page.move(backwards: true))
+        XCTAssertTrue(page.move(backwards: false))
+        let last = try XCTUnwrap(page.highlight)
+        XCTAssertEqual((rows[23].content as NSString).substring(with: last), "ОТВЕТ%_")
+        XCTAssertFalse(page.move(backwards: false))
+        XCTAssertTrue(page.move(backwards: true))
+        XCTAssertEqual(page.highlight, first)
+        let back = try await database.searchPage(for: hit, index: 0, backwards: true)
+        XCTAssertEqual(back.highlight, last)
+        let older = try await database.searchPage(for: hit, index: 1)
+        XCTAssertEqual(older.sequence, 3)
+        XCTAssertEqual(older.lines.map(\.sequence), [1, 2, 3, 4, 5])
+        let unicode = try await database.searchHistory("\0空字符")
+        XCTAssertEqual(unicode[chat.id]?.sequences, [3])
+        let restored = try await database.restore()
+        XCTAssertEqual(restored.selectedID, titleOnly.id)
+        let latest = try await database.messages(in: chat.id)
+        XCTAssertEqual(latest, Array(rows.suffix(50)))
+    }
+
+    func testSearchNeverIncludesDraftsLocalResultsOrToolDetailsAndRejectsObsoleteHits() async throws {
+        let database = AIChatPersistence(fileURL: temporaryDatabase())
+        let chat = AIChatConversation(title: "资料", draft: "private-draft", messageCount: 4)
+        try await database.save(chat, messages: [
+            AIChatMessage(sequence: 1, role: .user, content: "网站密码"),
+            AIChatMessage(sequence: 2, role: .assistant, content: "private-local-placeholder",
+                          toolRecords: [AIChatToolRecord(tool: .openBitwarden, state: .completed)]),
+            AIChatMessage(sequence: 3, role: .user, content: "公开问题"),
+            AIChatMessage(sequence: 4, role: .assistant, content: "旧回答", error: "private-error")
+        ])
+        let hidden = try await database.searchHistory("private")
+        let legacy = try await database.search("private")
+        let tools = try await database.searchHistory("open_bitwarden")
+        XCTAssertTrue(hidden.isEmpty)
+        XCTAssertTrue(legacy.isEmpty)
+        XCTAssertTrue(tools.isEmpty)
+        let results = try await database.searchHistory("旧回答")
+        let hit = try XCTUnwrap(results[chat.id])
+        let page = try await database.searchPage(for: hit, index: 0)
+        XCTAssertEqual(page.lines.map(\.text), ["网站密码", "公开问题", "旧回答"])
+        try await database.save(chat, messages: [AIChatMessage(sequence: 4, role: .assistant, content: "新的回答")])
+        do {
+            _ = try await database.searchPage(for: hit, index: 0)
+            XCTFail("已被重新生成替代的消息不应定位到其他文本")
+        } catch AIChatError.historyUnavailable { }
+    }
+
     func testFailedBatchRollsBackConversationAndMessageRowsTogether() async throws {
         let store = AIChatPersistence(fileURL: temporaryDatabase())
         let chat = AIChatConversation(title: "保留旧标题")

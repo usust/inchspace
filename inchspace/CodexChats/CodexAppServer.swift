@@ -46,8 +46,8 @@ nonisolated final class CodexAppServer {
     }
 
     private struct ServerError: Decodable {
+        // A server message can include conversation text or private local paths.
         let code: Int
-        let message: String
     }
 
     func request<T: Decodable>(_ method: String, params: [String: Any]) throws -> T {
@@ -55,15 +55,19 @@ nonisolated final class CodexAppServer {
         requestID += 1
         try send(["id": requestID, "method": method, "params": params])
         let deadline = ContinuousClock.now + .seconds(60)
+        // A list page contains up to 100 previews, unlike the small initialize/delete replies.
+        let lineLimit = (method == "thread/list" ? 16 : 4) * 1024 * 1024
         while true {
-            let line = try readLine(until: deadline)
-            let reply = try JSONDecoder().decode(Reply<T>.self, from: line)
+            let line = try readLine(until: deadline, limit: lineLimit)
+            guard let reply = try? JSONDecoder().decode(Reply<T>.self, from: line) else {
+                throw CodexChatError.message("无法识别 Codex 的响应格式，请更新 Codex 后刷新列表。")
+            }
             guard reply.method == nil, reply.id == requestID else { continue }
             if let error = reply.error {
                 if error.code == -32601 {
                     throw CodexChatError.message("当前 Codex 版本不支持此操作，请更新 Codex 后重试。")
                 }
-                throw CodexChatError.message(error.message)
+                throw CodexChatError.message("本机 Codex 未能完成操作（错误码 \(error.code)），请刷新列表核对对话状态。")
             }
             guard let result = reply.result else {
                 throw CodexChatError.message("无法识别 Codex 返回的结果。")
@@ -78,25 +82,31 @@ nonisolated final class CodexAppServer {
         try input.fileHandleForWriting.write(contentsOf: data)
     }
 
-    private func readLine(until deadline: ContinuousClock.Instant) throws -> Data {
+    private func readLine(until deadline: ContinuousClock.Instant, limit: Int) throws -> Data {
         var scanFrom = buffered.startIndex
         var descriptor = pollfd(fd: output.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0)
+        var chunk = [UInt8](repeating: 0, count: 32 * 1024)
         while ContinuousClock.now < deadline {
             try Task.checkCancellation()
             if let end = buffered[scanFrom...].firstIndex(of: 0x0A) {
                 let line = buffered[..<end]
-                buffered.removeSubrange(...end)
+                buffered = Data(buffered[(end + 1)...])
                 return line
+            }
+            guard buffered.count <= limit else {
+                throw CodexChatError.message("本机 Codex 返回的单条响应过大，已停止读取。请在 Codex 中核对对话状态。")
             }
             scanFrom = buffered.endIndex
             let ready = poll(&descriptor, 1, 250)
             if ready == 0 || (ready < 0 && errno == EINTR) { continue }
             guard ready > 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-            let chunk = output.fileHandleForReading.availableData
-            guard !chunk.isEmpty else {
+            // Allow exactly one extra byte for the newline, even if the pipe never closes.
+            let count = Darwin.read(descriptor.fd, &chunk, min(chunk.count, limit + 1 - buffered.count))
+            if count < 0, errno == EINTR { continue }
+            guard count > 0 else {
                 throw CodexChatError.message("本机 Codex 服务已退出。请检查 Codex 是否能正常启动，再刷新列表。")
             }
-            buffered.append(chunk)
+            buffered.append(contentsOf: chunk.prefix(count))
         }
         throw CodexChatError.message("等待 Codex 响应超时，请刷新列表以核对对话状态。")
     }

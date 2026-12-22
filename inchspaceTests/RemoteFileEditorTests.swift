@@ -104,6 +104,109 @@ final class RemoteFileEditorTests {
         #expect(document.message != nil && editor.hasPendingChanges)
         #expect(try Data(contentsOf: remote) == Data("conflict".utf8))
         #expect(try Data(contentsOf: document.url) == Data("local edit".utf8))
+        #expect(editor.review?.remote == Data("conflict".utf8))
+    }
+
+    @Test(arguments: [false, true]) func anotherEditorPublishingIdenticalBytesResolvesWithoutRenaming(duringUpload: Bool) async throws {
+        let document = try await open()
+        let bytes = Data("already merged".utf8)
+        try await save("already merged", to: document)
+        if duringUpload {
+            beforeBatch = { [remote] commands in
+                if commands.hasPrefix("put ") { try bytes.write(to: remote) }
+                #expect(!commands.hasPrefix("rename "))
+            }
+        } else { try bytes.write(to: remote) }
+        editor.upload(document)
+        await document.task?.value
+        #expect(document.matchedServer && !document.pending && !document.uploaded)
+        #expect(uploads == 0 && !editor.hasPendingChanges && editor.review == nil)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: remote.deletingLastPathComponent().path) == [remote.lastPathComponent])
+        beforeBatch = nil
+        try await save("next", to: document)
+        editor.upload(document)
+        await document.task?.value
+        #expect(uploads == 1 && !document.pending && !document.matchedServer)
+        #expect(try Data(contentsOf: remote) == Data("next".utf8))
+    }
+
+    @Test func localSaveDuringAReviewedReplacementStopsTheFinalRename() async throws {
+        let document = try await open()
+        try await save("local", to: document)
+        try Data("changed remotely".utf8).write(to: remote)
+        editor.upload(document)
+        await document.task?.value
+        let comparison = try #require(editor.review)
+        beforeBatch = { commands in
+            if commands.hasPrefix("put ") { try Data("newer local".utf8).write(to: document.url, options: .atomic) }
+        }
+        editor.replaceAfterReview(comparison)
+        await document.task?.value
+        #expect(uploads == 0 && editor.hasPendingChanges && document.canUpload)
+        #expect(!editor.canReplace(comparison) && editor.review == nil)
+        #expect(try Data(contentsOf: remote) == Data("changed remotely".utf8))
+        #expect(try Data(contentsOf: document.url) == Data("newer local".utf8))
+    }
+
+    @Test func reviewCanKeepBothAndSaveACopyWithoutPublishingOrOverwriting() async throws {
+        let document = try await open()
+        try await save("local version", to: document)
+        try Data("remote edit".utf8).write(to: remote)
+        editor.upload(document)
+        await document.task?.value
+        let comparison = try #require(editor.review)
+        #expect(editor.canReplace(comparison))
+        let preserved = try editor.keepBoth(comparison)
+        #expect(try Data(contentsOf: preserved) == Data("remote edit".utf8))
+        #expect(try mode(preserved) == 0o600)
+        #expect(throws: (any Error).self) { try editor.saveCopy(comparison, remote: false, to: preserved) }
+        let saved = root.appending(path: "saved.txt")
+        try editor.saveCopy(comparison, remote: false, to: saved)
+        #expect(try Data(contentsOf: saved) == Data("local version".utf8))
+        #expect(try Data(contentsOf: remote) == Data("remote edit".utf8))
+        #expect(uploads == 0 && document.pending)
+    }
+
+    @Test func aNewServerSaveDuringReviewOrStagingRequiresAnotherExplicitConfirmation() async throws {
+        let document = try await open()
+        try await save("new contents", to: document)
+        try Data("remote 1".utf8).write(to: remote)
+        editor.upload(document)
+        await document.task?.value
+        let first = try #require(editor.review)
+        try Data("remote 2".utf8).write(to: remote)
+        editor.replaceAfterReview(first)
+        await document.task?.value
+        let second = try #require(editor.review)
+        #expect(first.id != second.id && uploads == 0)
+        #expect(!editor.canReplace(first) && editor.canReplace(second))
+        beforeBatch = { [remote] commands in
+            if commands.hasPrefix("put ") { try Data("remote 3".utf8).write(to: remote) }
+        }
+        editor.replaceAfterReview(second)
+        await document.task?.value
+        let third = try #require(editor.review)
+        #expect(second.id != third.id && uploads == 0)
+        #expect(try Data(contentsOf: remote) == Data("remote 3".utf8))
+        beforeBatch = nil
+        editor.replaceAfterReview(third)
+        await document.task?.value
+        #expect(uploads == 1 && !document.pending && editor.review == nil)
+        #expect(try Data(contentsOf: remote) == Data("new contents".utf8))
+    }
+
+    @Test func localSaveInvalidatesAnOpenComparisonAndRejectsStaleConfirmation() async throws {
+        let document = try await open()
+        try await save("local", to: document)
+        try Data("remote update".utf8).write(to: remote)
+        editor.upload(document)
+        await document.task?.value
+        let comparison = try #require(editor.review)
+        try await save("newer local", to: document)
+        #expect(!editor.canReplace(comparison) && editor.review == nil)
+        editor.replaceAfterReview(comparison)
+        #expect(document.task == nil && uploads == 0)
+        #expect(try Data(contentsOf: remote) == Data("remote update".utf8))
     }
 
     @Test func staleConfigurationPreventsPublicationAndDisconnectRetainsTheCopy() async throws {

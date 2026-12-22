@@ -10,7 +10,7 @@ struct AppLanguageView: WorkspacePage {
 
     var pageContent: some View {
         AppLanguageWorkbenchView(model: model)
-            .preference(key: UnsavedInlineEdits.self, value: model.selection != nil && model.selectedLanguage != model.savedLanguage)
+            .preference(key: UnsavedInlineEdits.self, value: !model.drafts.isEmpty)
             .task {
                 guard model.applications.isEmpty else { consumePetRequest(); return }
                 let restored = savedSelection
@@ -132,7 +132,7 @@ struct AppLanguageWorkbenchView: View {
                 Picker("来源", selection: $model.filter) {
                     ForEach(AppLanguageFilter.allCases) { filter in Text(filter.accessibilityTitle).tag(filter) }
                 }.pickerStyle(.menu)
-            }.padding(12).disabled(model.isBusy)
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(12).disabled(model.isBusy)
                 .help(model.isBusy ? "正在保存或重启所选应用" : "筛选应用列表")
             Divider()
             List(model.filteredApplications, selection: $model.selections) { app in
@@ -145,6 +145,9 @@ struct AppLanguageWorkbenchView: View {
                             .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                     }
                     Spacer(minLength: 0)
+                    if model.drafts[app.id] != nil {
+                        Image(systemName: "pencil").accessibilityLabel("有草稿").help("有未保存的语言设置")
+                    }
                 }.frame(minHeight: AppTokens.minRowHeight).tag(app.id).help(app.url.path)
             }
             .listStyle(.inset).disabled(model.isBusy)
@@ -196,7 +199,7 @@ struct AppLanguageWorkbenchView: View {
 
     @ViewBuilder private func batchActions(_ apps: [LanguageApplication]) -> some View {
         Button("设置同一语言…") { chooseLanguage(apps) }.disabled(model.isBusy || model.isScanning || apps.allSatisfy { $0.languages.isEmpty })
-        Button("恢复跟随系统") { model.apply(nil, to: apps) { listFocused = true } }.disabled(model.isBusy || model.isScanning)
+        Button("立即恢复 \(apps.count) 个应用跟随系统") { model.apply(nil, to: apps) { listFocused = true } }.disabled(model.isBusy || model.isScanning)
     }
 
     private var applicationDetail: some View {
@@ -214,7 +217,7 @@ struct AppLanguageWorkbenchView: View {
                 let editingHelp = busyHelp ?? (model.preferenceReadable ? nil : "无法读取应用的语言偏好设置")
                 Text("当前设置 · \(model.savedLanguage.isEmpty ? "跟随系统" : LanguageApplication.languageName(model.savedLanguage))")
                     .font(.callout).foregroundStyle(.secondary)
-                Picker("显示语言", selection: $model.selectedLanguage) {
+                Picker("显示语言", selection: Binding(get: { model.selectedLanguage }, set: model.chooseDraft)) {
                     Text("跟随系统").tag("")
                     if !model.savedLanguage.isEmpty && !app.languages.contains(model.savedLanguage) {
                         Text("\(LanguageApplication.languageName(model.savedLanguage))（现有设置）").tag(model.savedLanguage)
@@ -222,9 +225,10 @@ struct AppLanguageWorkbenchView: View {
                     ForEach(app.languages, id: \.self) { Text("\(LanguageApplication.languageName($0)) · \($0)").tag($0) }
                 }.disabled(!model.preferenceReadable || model.isBusy || model.isScanning)
                     .help(editingHelp ?? "选择该应用的显示语言")
-                Button("恢复跟随系统") { model.selectedLanguage = "" }.buttonStyle(.link)
-                    .disabled(model.selectedLanguage.isEmpty || !model.preferenceReadable || model.isBusy || model.isScanning)
-                    .help(editingHelp ?? (model.selectedLanguage.isEmpty ? "当前已跟随系统" : "将显示语言改为跟随系统"))
+                if hasChanges {
+                    Button("放弃草稿") { model.chooseDraft(model.savedLanguage) }.buttonStyle(.link)
+                        .disabled(!model.preferenceReadable || model.isBusy || model.isScanning)
+                }
                 HStack {
                     Button("保存") { Task { await model.save() } }.buttonStyle(.bordered)
                         .disabled(!hasChanges || !model.preferenceReadable || model.isBusy || model.isScanning)

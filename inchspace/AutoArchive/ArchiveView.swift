@@ -52,6 +52,8 @@ private struct ArchiveLoadingView: View {
 private struct ArchiveOnboardingView: View {
     @ObservedObject var model: ArchiveViewModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var watching = true
+    @State private var editsExclusions = false
 
     var body: some View {
         ScrollView {
@@ -72,6 +74,7 @@ private struct ArchiveOnboardingView: View {
         .defaultScrollAnchor(.center, for: .alignment)
         .appWindowToolbar(.autoArchive, subtitle: model.onboardingStep == .privacy ? "确认整理方式" : "设置归档文件夹") { EmptyView() }
         .animation(reduceMotion ? nil : AppMotion.transition, value: model.onboardingStep)
+        .sheet(isPresented: $editsExclusions) { ArchiveExclusionSheet(model: model) }
     }
 
     private var folder: some View {
@@ -96,23 +99,39 @@ private struct ArchiveOnboardingView: View {
                 Text(verbatim: disclosure).font(.callout).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Text(ArchiveViewModel.changesNotice + "完成设置会开启持续监听，可在自动归档中暂停。")
+            Text(ArchiveViewModel.changesNotice)
                 .font(.callout).foregroundStyle(.secondary)
-            if let folder = model.workspace {
-                Label(folder.url.lastPathComponent, systemImage: "folder")
-                    .font(.callout).foregroundStyle(.secondary).lineLimit(1)
+            VStack(alignment: .leading, spacing: AppTokens.inlineGap) {
+                Picker("整理方式", selection: $watching) {
+                    Text("持续监视").tag(true)
+                    Text("仅整理一次").tag(false)
+                }.pickerStyle(.segmented)
+                Text(watching ? "完成后继续监视文件夹，出现新文件时自动整理。" : "处理完这次的文件后停止，以后可手动整理。")
+                    .font(.callout).foregroundStyle(.secondary)
             }
+            if let folder = model.workspace {
+                HStack {
+                    Label(folder.url.path, systemImage: "folder")
+                        .font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(folder.url.path)
+                    Spacer()
+                    Button("排除规则 (\(model.state.configuration.exclusionCount))…") { editsExclusions = true }
+                }
+            }
+            if case .failed(let message) = model.activity { AppBanner(message, severity: .error) }
             VStack(spacing: 12) {
-                if model.isModelConfigured {
-                    Button { model.finishOnboarding() } label: { Text("同意并开始整理").frame(maxWidth: .infinity) }
+                if model.workspaceScope == nil {
+                    Button("重新选择文件夹…", action: model.chooseFolder)
+                } else if model.isModelConfigured {
+                    Button { model.finishOnboarding(watching: watching) } label: { Text("同意并开始整理").frame(maxWidth: .infinity) }
                         .buttonStyle(.borderedProminent).controlSize(.large)
                 } else {
                     Button { model.openModelSettings() } label: { Text("先配置 AI 模型").frame(maxWidth: .infinity) }
                         .buttonStyle(.borderedProminent).controlSize(.large)
-                    Button { model.finishOnboarding() } label: { Text("稍后配置，先进入页面").frame(maxWidth: .infinity) }
-                        .buttonStyle(.bordered).controlSize(.large)
                 }
-            }
+                Button { model.browseOnly() } label: { Text("稍后配置，仅浏览").frame(maxWidth: .infinity) }
+                    .buttonStyle(.bordered).controlSize(.large)
+                Text("仅浏览不会启用监视、整理文件或向模型发送资料。").font(.callout).foregroundStyle(.secondary)
+            }.disabled(model.changingWorkspace)
         }
     }
 }
@@ -131,6 +150,14 @@ struct ArchiveWorkbenchView: View {
     @ObservedObject var model: ArchiveViewModel
     @State private var confirmsReorganize = false
     @State private var editsConvention = false
+    @State private var editsExclusions = false
+    @State private var activation: Activation?
+    private struct Activation: Identifiable {
+        let id = UUID()
+        let watching: Bool
+        let provider: String
+        let scope: ArchiveWorkspaceScope
+    }
     @SceneStorage("archive.inspector") private var wideInspector = true
     @State private var searchRequest = 0
     @State private var compactInspector = false
@@ -182,17 +209,20 @@ struct ArchiveWorkbenchView: View {
                 if model.selectedItems.contains(where: { $0.status == .failed }) {
                     AppCommand("重试所选失败文件…") { model.request(.retry, paths: model.selectedPaths) }
                 }
-                AppCommand("标记所选 \(model.selectedPaths.count) 项跳过…") { model.request(.skip, paths: model.selectedPaths) }
+                if model.selectedItems.contains(where: { !$0.isDirectory && $0.status != .completed && $0.status != .skipped }) {
+                    AppCommand("标记所选 \(model.selectedPaths.count) 项跳过…") { model.request(.skip, paths: model.selectedPaths) }
+                }
             }
-            if model.isRunning || model.isModelConfigured {
-                AppCommand(model.isRunning ? "停止整理" : "开始整理", action: runOrStop)
+            if model.isRunning || canActivate {
+                AppCommand(model.isRunning ? "停止本次整理" : "开始整理", action: runOrStop)
             }
             AppCommand("搜索文件", key: "f", action: { searchRequest += 1 })
             AppCommand("显示或隐藏检查器", key: "i", modifiers: [.command, .option], action: toggleInspector)
-            AppCommand("暂停或恢复监视", action: { model.setWatching(!model.isWatching) })
+            if canToggleWatching { AppCommand(model.isWatching ? "暂停监视" : "恢复监视", action: toggleWatching) }
             AppCommand("整理规范", action: { if !model.isRunning { editsConvention = true } })
+            if model.canInspectWorkspace { AppCommand("排除规则…") { editsExclusions = true } }
             AppCommand("模型设置", action: model.openModelSettings)
-            if !model.isRunning { AppCommand("重新整理全部…", action: { confirmsReorganize = true }) }
+            if model.canInspectWorkspace && model.canOrganize { AppCommand("重新整理全部…", action: { confirmsReorganize = true }) }
             if let folder = model.workspace { AppCommand("在访达中显示文件夹", action: { model.reveal(folder.url) }) }
             AppCommand("更换文件夹", action: model.chooseFolder)
         }
@@ -212,6 +242,16 @@ struct ArchiveWorkbenchView: View {
             Button("取消", role: .cancel) {}
         } message: { request in Text(AppBatchConfirmation.message(names: request.rows.map(\.name), consequence: request.action.consequence)) }
         .sheet(isPresented: $editsConvention) { ArchiveConventionSheet(model: model) }
+        .sheet(isPresented: $editsExclusions) { ArchiveExclusionSheet(model: model) }
+        .confirmationDialog("授权 AI 整理此文件夹？", isPresented: Binding(get: { activation != nil }, set: { if !$0 { activation = nil } }), titleVisibility: .visible, presenting: activation) { request in
+            Button(request.watching ? "同意并持续监视" : "同意并整理一次") {
+                guard request.provider == model.archiveModelDisclosure, request.scope == model.workspaceScope else { return }
+                model.finishOnboarding(watching: request.watching)
+            }
+            Button("取消", role: .cancel) {}
+        } message: { request in
+            Text("\(model.workspace?.url.path ?? "")\n\(request.provider)\n\(ArchiveViewModel.dataNotice)\n\(ArchiveViewModel.changesNotice)\n\(request.watching ? "会立即整理并持续监视新文件。" : "本次完成后保持暂停。")")
+        }
         .confirmationDialog("重新整理全部文件？", isPresented: $confirmsReorganize, titleVisibility: .visible) {
             Button("重新整理全部") { Task { await model.reorganizeEverything() } }
             Button("取消", role: .cancel) {}
@@ -229,13 +269,24 @@ struct ArchiveWorkbenchView: View {
 
     private func toggleInspector() { if isWide { wideInspector.toggle() } else { compactInspector.toggle() } }
 
+    private var canActivate: Bool { model.canInspectWorkspace && model.isModelConfigured && model.workspaceScope != nil }
+    private var canToggleWatching: Bool { !model.changingWorkspace && (model.isWatching || canActivate) }
+
     @ViewBuilder private var toolbarActions: some View {
+        Button {
+            toggleWatching()
+        } label: {
+            Label(model.isWatching ? "监视中" : "已暂停", systemImage: model.isWatching ? "eye" : "pause.circle")
+        }
+        .labelStyle(.titleAndIcon)
+        .disabled(!canToggleWatching)
+        .help(model.isWatching ? "暂停监视，保留本次整理" : "恢复监视并开始整理")
+        .accessibilityLabel(model.isWatching ? "监视中，点按暂停监视" : "已暂停，点按恢复监视并开始整理")
         Button("检查器", systemImage: "sidebar.right", action: toggleInspector)
             .help("显示或隐藏归档检查器")
         Menu {
-            Button(model.isWatching ? "暂停监视" : "恢复监视", systemImage: model.isWatching ? "pause" : "play") {
-                model.setWatching(!model.isWatching)
-            }
+            Button("排除规则 (\(model.state.configuration.exclusionCount))…", systemImage: "line.3.horizontal.decrease.circle") { editsExclusions = true }
+                .disabled(!model.canInspectWorkspace)
             Button("整理规范", systemImage: "list.bullet.rectangle") { editsConvention = true }
                 .disabled(model.isRunning)
             Button("模型设置", systemImage: "cpu") { model.openModelSettings() }
@@ -244,25 +295,41 @@ struct ArchiveWorkbenchView: View {
                 Button("在访达中显示", systemImage: "folder") { model.reveal(folder.url) }
             }
             Button("更换文件夹…", systemImage: "folder.badge.gearshape") { model.chooseFolder() }
+                .disabled(!model.canInspectWorkspace)
             Divider()
             Button("重新整理全部…", systemImage: "arrow.counterclockwise") { confirmsReorganize = true }
-                .disabled(model.isRunning)
+                .disabled(!model.canInspectWorkspace || !model.canOrganize)
         } label: { Label("归档选项", systemImage: "ellipsis") }
         .menuStyle(.button)
-        Button(model.isRunning ? "停止整理" : "开始整理", systemImage: model.isRunning ? "stop.fill" : "play.fill", action: runOrStop)
+        Button(model.isRunning ? "停止本次整理" : "开始整理", systemImage: model.isRunning ? "stop.fill" : "play.fill", action: runOrStop)
             .appPrimaryToolbarAction()
-            .disabled(!model.isRunning && !model.isModelConfigured)
+            .disabled(!model.isRunning && !canActivate)
             .help(model.isRunning ? "停止本次整理" : model.isModelConfigured ? "整理工作区文件" : "先配置 AI 模型即可开始整理")
     }
     private func runOrStop() {
         if model.isRunning { model.cancelRun() }
-        else { model.dismissFailure(); model.organize() }
+        else { model.dismissFailure(); activate(watching: false) }
+    }
+
+    private func toggleWatching() {
+        guard canToggleWatching else { return }
+        if model.isWatching { model.setWatching(false) } else { activate(watching: true) }
+    }
+
+    private func activate(watching: Bool) {
+        guard canActivate, let scope = model.workspaceScope, let provider = model.archiveModelDisclosure else { return }
+        if !model.hasArchiveConsent { activation = Activation(watching: watching, provider: provider, scope: scope) }
+        else if watching { model.setWatching(true) } else { model.organize() }
     }
 
     @ViewBuilder private var messages: some View {
-        if !model.isModelConfigured {
-            AppBanner("整理文件前，请先选择 AI 模型。", severity: .info, actionTitle: "配置模型", retry: model.openModelSettings)
+        if model.workspace != nil && model.workspaceScope == nil {
+            AppBanner("目录授权不可用，已暂停整理。", severity: .warning, actionTitle: "重新选择", retry: model.chooseFolder)
+        } else if !model.isModelConfigured {
+            AppBanner("仅浏览 · 配置模型并确认授权后即可整理。", severity: .info, actionTitle: "配置模型", retry: model.openModelSettings)
                 .padding(.horizontal, AppTokens.rowGap).padding(.top, AppTokens.inlineGap)
+        } else if !model.hasArchiveConsent {
+            AppBanner("仅浏览 · 开始整理或监视时会先请你确认授权。", severity: .info, actionTitle: "排除规则", retry: { editsExclusions = true })
         }
         switch model.activity {
         case .working(let message):
@@ -271,7 +338,7 @@ struct ArchiveWorkbenchView: View {
                 ArchiveRunProgressBar(progress: model.progress, detail: model.progressDetail, startedAt: model.runStartedAt)
             }.padding(.horizontal, AppTokens.rowGap)
         case .failed(let message):
-            AppBanner(message, severity: .error, retry: { model.dismissFailure(); model.organize() })
+            AppBanner(message, severity: .error, actionTitle: "关闭", retry: model.dismissFailure)
         case .idle:
             if let notice = model.conventionNotice { AppBanner(notice, severity: .warning) }
         }
@@ -521,7 +588,7 @@ private struct ArchiveConventionSheet: View {
                 Spacer()
                 Button("取消", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                Button("保存并重新审计") {
+                Button(model.canOrganize ? "保存并重新审计" : "保存规范") {
                     Task { await model.setPreference(draft) }
                     dismiss()
                 }

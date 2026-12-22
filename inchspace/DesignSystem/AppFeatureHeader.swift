@@ -147,16 +147,39 @@ struct AppIconTile: View {
     }
 }
 
+extension EnvironmentValues {
+    @Entry var compactToolHeader = false
+}
+
+private struct WorkspaceHeaderButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.isFocused) private var focused
+    @State private var hovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: AppTokens.radiusControl)
+        configuration.label
+            .font(.body.weight(.medium)).padding(.horizontal, 7)
+            .frame(minWidth: 32, minHeight: 32)
+            .contentShape(shape)
+            .background(.primary.opacity(configuration.isPressed ? 0.16 : (enabled && hovered ? 0.1 : 0.055)), in: shape)
+            .overlay { if focused { shape.strokeBorder(Color.accentColor, lineWidth: 2) } }
+            .opacity(enabled ? 1 : 0.48)
+            .onHover { hovered = $0 }
+    }
+}
+
 private struct WorkspaceToolHeader<Actions: View>: View {
     let destination: SidebarDestination
     let subtitle: String
     @ViewBuilder var actions: () -> Actions
+    @Environment(\.compactToolHeader) private var compact
 
     var body: some View {
         HStack(spacing: AppTokens.rowGap) {
-            OverviewToolIcon(destination, size: 44)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(destination.title).font(.system(size: 20, weight: .bold))
+            OverviewToolIcon(destination, size: compact ? 36 : 44)
+            VStack(alignment: .leading, spacing: compact ? 1 : 3) {
+                Text(destination.title).font(.system(size: compact ? 17 : 20, weight: .bold))
                     .lineLimit(1).accessibilityAddTraits(.isHeader)
                 let description = subtitle.isEmpty ? destination.summary : subtitle
                 Text(description).font(.callout).foregroundStyle(.secondary).lineLimit(1)
@@ -165,10 +188,10 @@ private struct WorkspaceToolHeader<Actions: View>: View {
             Spacer(minLength: 0)
             HStack(spacing: AppTokens.inlineGap, content: actions)
                 .menuStyle(.button)
-                .labelStyle(.iconOnly).buttonStyle(.bordered).buttonBorderShape(.roundedRectangle(radius: 8))
+                .labelStyle(.iconOnly).buttonStyle(WorkspaceHeaderButtonStyle())
                 .controlSize(.large).menuIndicator(.hidden).lineLimit(1).layoutPriority(1)
         }
-        .padding(.horizontal, AppTokens.compactMargin).padding(.vertical, 14)
+        .padding(.horizontal, AppTokens.compactMargin).padding(.vertical, compact ? 8 : 14)
         .frame(maxWidth: AppTokens.browserWidth).frame(maxWidth: .infinity)
         .background {
             LinearGradient(colors: [.blue.opacity(0.06), .indigo.opacity(0.025), .blue.opacity(0.035)],

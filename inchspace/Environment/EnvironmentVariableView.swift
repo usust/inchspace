@@ -3,8 +3,8 @@ import SwiftUI
 
 struct EnvironmentVariableView: WorkspacePage {
     @StateObject private var model: EnvironmentVariableViewModel
-    private let terminalManager: TerminalManager
     @State private var searchRequest = 0
+    @State private var revealedName: String?
     @SceneSelection<String>("environment.selection") private var selection
     @FocusState private var listFocused: Bool
     @StateObject private var batch = AppBatchOperation<EnvironmentBatchDefinition>()
@@ -28,7 +28,6 @@ struct EnvironmentVariableView: WorkspacePage {
     }
 
     init(service: EnvironmentVariableService, terminalManager: TerminalManager) {
-        self.terminalManager = terminalManager
         _model = StateObject(wrappedValue: EnvironmentVariableViewModel(
             service: service,
             terminalManager: terminalManager
@@ -43,7 +42,7 @@ struct EnvironmentVariableView: WorkspacePage {
                 }
                 if !model.showsEditor, let error = model.presentedError { AppBanner(error.message, severity: .error, retry: { model.presentedError = nil; model.reload() }) }
                 if let toast = model.toast { AppBanner(toast, severity: .success) }
-                filters.padding(AppTokens.rowGap)
+                filters.frame(maxWidth: .infinity, alignment: .leading).padding(AppTokens.rowGap)
                 Divider()
                 variableTable
                 Divider()
@@ -76,7 +75,9 @@ struct EnvironmentVariableView: WorkspacePage {
             AppCommand("搜索变量", key: "f", action: { searchRequest += 1 })
             AppCommand("重新加载", key: "r", action: model.reload)
             AppCommand("显示或隐藏检查器", key: "i", modifiers: [.command, .option], action: { showsInspector.toggle() })
-            AppCommand("复制重新加载命令", action: { model.copy("source ~/.zprofile") })
+            if let file = reloadFiles.first, reloadFiles.count == 1 {
+                AppCommand("复制重新加载命令 · ~/\(file.lastPathComponent)", action: { model.copyReload(for: file) })
+            }
         }
         .task {
             model.searchText = search
@@ -84,15 +85,26 @@ struct EnvironmentVariableView: WorkspacePage {
             model.load()
         }
         .onChange(of: model.searchText) { _, value in search = value }
-        .onChange(of: model.sourceFilter) { _, value in sourceID = value.id }
-        .onChange(of: selection) { _, _ in if model.editingVariable?.id != selected?.id, model.editingVariable != nil { model.showsEditor = false } }
+        .onChange(of: model.sourceFilter) { _, value in sourceID = value.id; revealedName = nil; model.showsEditor = false }
+        .onChange(of: selection) { _, _ in
+            revealedName = nil
+            if model.editingVariable?.id != selected?.id, model.editingVariable != nil { model.showsEditor = false }
+        }
+        .onChange(of: showsInspector) { _, visible in if !visible { revealedName = nil } }
+        .onChange(of: model.variables) { _, _ in revealedName = nil }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in revealedName = nil }
+        .onDisappear { revealedName = nil }
+        .task(id: revealedName) {
+            guard revealedName != nil else { return }
+            do { try await Task.sleep(for: .seconds(15)); revealedName = nil } catch { }
+        }
+        .preference(key: UnsavedInlineEdits.self, value: !model.drafts.isEmpty)
         .sheet(isPresented: newEditorPresented) { environmentEditor }
         .sheet(isPresented: $model.showsPathManager) {
             if let source = model.pathSource {
-                EnvironmentPathManagerView(service: model.service, source: source) {
-                    let sourced = source.fileURL.map(terminalManager.sourceEnvironmentFile) ?? false
-                    model.load()
-                    model.showToast(sourced ? "PATH 已更新并在当前终端重新加载" : "PATH 已更新")
+                EnvironmentPathManagerView(service: model.service, source: source, isPrivate: model.isPrivate("PATH"),
+                    preview: model.service.writePreview(existing: model.variables.first { $0.name == "PATH" }, destination: source.fileURL)) {
+                    if let file = source.fileURL { model.didSave(name: "PATH", to: file) }
                 }
             }
         }
@@ -121,8 +133,8 @@ struct EnvironmentVariableView: WorkspacePage {
 
     private var environmentEditor: some View {
         EnvironmentEditorView(variable: model.editingVariable, source: model.editingSource,
-                              service: model.service, onCancel: { model.showsEditor = false }) {
-            model.save(name: $0, value: $1, destination: $2, exportToPath: $3)
+                              model: model, onCancel: { model.showsEditor = false }) {
+            model.save(name: $0, value: $1, destination: $2, exportToPath: $3, reviewed: $4)
         }
         .alert(item: errorBinding) { error in Alert(title: Text(error.title), message: Text(error.message), dismissButton: .default(Text("好"))) }
     }
@@ -130,22 +142,46 @@ struct EnvironmentVariableView: WorkspacePage {
     @ViewBuilder private var inspector: some View {
         if let selected {
             if model.showsEditor, model.editingVariable?.id == selected.id {
-                environmentEditor.id(model.editingSource?.id)
+                environmentEditor.id(EnvironmentBatchDefinition(name: selected.name, file: model.editingSource?.fileURL))
             } else {
                 Form {
                     Section(selected.name) {
                         LabeledContent("状态") {
                             AppStatusBadge(model.displayedStatus(for: selected).title, severity: model.displayedStatus(for: selected).severity)
                         }
-                        LabeledContent("当前值") {
-                            Text(model.displayedValue(for: selected)).font(.callout.monospaced()).textSelection(.enabled)
+                        let effective = selected.sources.last { !$0.isProcessEnvironment && $0.isEnabled }
+                        if let effective {
+                            LabeledContent("生效来源", value: effective.displayName)
+                            LabeledContent("寸空间生效值") { valueText(selected.effectiveValue, name: selected.name) }
+                        } else {
+                            Text("配置文件中没有已启用的定义。").font(.callout).foregroundStyle(.secondary)
+                        }
+                        Text("同名变量按配置文件读取顺序由后覆盖前。外部终端以对应 Shell 的启动脚本为准。")
+                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        if model.isPrivate(selected.name) {
+                            let visible = revealedName == selected.name
+                            Button(visible ? "隐藏变量值" : "显示 15 秒", systemImage: visible ? "eye.slash" : "eye") {
+                                revealedName = visible ? nil : selected.name
+                            }
                         }
                     }
                     ForEach(model.sources(for: selected)) { source in
                         Section(source.displayName) {
                             LabeledContent("位置", value: source.line.map { "第 \($0) 行" } ?? "当前 App")
-                            Text(source.value).font(.callout.monospaced()).textSelection(.enabled)
-                            if let url = source.fileURL { Button("在访达中显示") { model.reveal(url) } }
+                            if !source.isEnabled { Text("已停用").foregroundStyle(.secondary) }
+                            else if let latest = selected.sources.last(where: { !$0.isProcessEnvironment && $0.isEnabled }) {
+                                if latest.id == source.id { Label("当前生效", systemImage: "checkmark.circle") }
+                                else { Text("被 \(latest.displayName) 第 \(latest.line ?? 0) 行覆盖").foregroundStyle(.secondary) }
+                            }
+                            valueText(source.value, name: selected.name)
+                            if model.drafts[EnvironmentBatchDefinition(name: selected.name, file: source.fileURL)] != nil {
+                                Button("继续编辑草稿") { edit(selected, source: source) }.disabled(!source.isEnabled)
+                                Button("放弃草稿", role: .destructive) { model.updateDraft(nil, name: selected.name, source: source) }
+                            }
+                            if let url = source.fileURL {
+                                Button("在访达中显示") { model.reveal(url) }
+                                Button("复制此文件的重载命令") { model.copyReload(for: url) }
+                            }
                         }
                     }
                     Section("操作") { Menu("变量操作") { contextMenu(for: selected) } }
@@ -161,6 +197,13 @@ struct EnvironmentVariableView: WorkspacePage {
         } else { AppEmptyState("请选择变量", symbol: "curlybraces", description: "在表格中选择一个变量以查看来源及当前值。") }
     }
 
+    private func valueText(_ value: String, name: String) -> some View {
+        Text(model.presentationValue(name: name, value: value, revealed: revealedName == name))
+            .font(.callout.monospaced()).textSelection(.enabled)
+    }
+
+    private var reloadFiles: [URL] { model.reloadFiles(for: selectedRows) }
+
     @ViewBuilder
     private var toolbarActions: some View {
         Button("检查器", systemImage: "sidebar.right") { showsInspector.toggle() }
@@ -170,7 +213,15 @@ struct EnvironmentVariableView: WorkspacePage {
             Button("从 .env 文件导入…") { prepareImport(file: true) }
             Divider()
             Button("重新加载", systemImage: "arrow.clockwise") { model.reload() }
-            Button("复制重新加载命令", systemImage: "doc.on.doc") { model.copy("source ~/.zprofile") }
+            if reloadFiles.count == 1, let file = reloadFiles.first {
+                Button("复制重载命令 · ~/\(file.lastPathComponent)", systemImage: "doc.on.doc") { model.copyReload(for: file) }
+            } else {
+                Menu("复制重载命令") {
+                    ForEach(reloadFiles, id: \.self) { file in
+                        Button("~/\(file.lastPathComponent)") { model.copyReload(for: file) }
+                    }
+                }.disabled(reloadFiles.isEmpty)
+            }
         } label: {
             Label("更多操作", systemImage: "ellipsis").labelStyle(.iconOnly)
         }
@@ -194,11 +245,17 @@ struct EnvironmentVariableView: WorkspacePage {
     }
 
     private var variableTable: some View {
+        let drafted = Set(model.drafts.keys.map(\.name))
         let rows = model.filteredVariables.map { variable in
             EnvironmentVariableRow(id: variable.id, value: displayValue(for: variable), source: model.displayedSourceSummary(for: variable), status: model.displayedStatus(for: variable).title, severity: model.displayedStatus(for: variable).severity)
         }.sorted(using: sortOrder)
         return Table(rows, selection: $selection, sortOrder: $sortOrder, columnCustomization: $columns) {
-            TableColumn("名称", value: \.id) { Text($0.id).font(.callout.monospaced()).lineLimit(1).help($0.id) }.customizationID("name")
+            TableColumn("名称", value: \.id) { row in
+                HStack(spacing: 4) {
+                    Text(row.id).font(.callout.monospaced()).lineLimit(1).help(row.id)
+                    if drafted.contains(row.id) { Image(systemName: "pencil").accessibilityLabel("有草稿").help("有未保存的草稿") }
+                }
+            }.customizationID("name")
             TableColumn("值", value: \.value) { Text($0.value).font(.callout.monospaced()).lineLimit(1).truncationMode(.middle).help($0.value) }.customizationID("value")
             TableColumn("来源", value: \.source) { Text($0.source).lineLimit(1).help($0.source) }.customizationID("source")
             TableColumn("状态", value: \.status) { row in
@@ -227,12 +284,18 @@ struct EnvironmentVariableView: WorkspacePage {
         .overlay {
             if rows.isEmpty {
                 if model.isLoading { ProgressView("正在读取 Shell 配置…") }
-                else { AppEmptyState("没有匹配的环境变量", symbol: "curlybraces", description: "更改筛选条件，或新建一个变量。", actionTitle: "新建变量", action: model.newVariable) }
+                else if !model.searchText.isEmpty || model.sourceFilter != .all {
+                    AppEmptyState("没有匹配的环境变量", symbol: "magnifyingglass", description: "更改关键词或来源。", actionTitle: "清除筛选") {
+                        model.searchText = ""
+                        model.sourceFilter = .all
+                    }
+                } else { AppEmptyState("尚无环境变量", symbol: "curlybraces", description: "新建变量，或从文件中导入。", actionTitle: "新建变量", action: model.newVariable) }
             }
         }
     }
 
     private func edit(_ variable: EnvironmentVariable, source: EnvironmentVariableSource) {
+        revealedName = nil
         selection = [variable.id]
         showsInspector = true
         model.edit(variable, source: source)
@@ -272,8 +335,14 @@ struct EnvironmentVariableView: WorkspacePage {
         Divider()
         Button("复制变量名", systemImage: "doc.on.doc") { model.copy(variable.name) }
         Button("复制变量值", systemImage: "doc.on.doc") { model.copy(model.displayedValue(for: variable)) }
+        if !model.automaticallyPrivate(variable.name) {
+            Button(model.isPrivate(variable.name) ? "取消敏感标记" : "标记为敏感变量", systemImage: "eye.slash") {
+                revealedName = nil
+                model.togglePrivate(variable.name)
+            }
+        }
         if let source = sources.last?.fileURL {
-            Button("在 Finder 中显示来源", systemImage: "folder") { model.reveal(source) }
+            Button("在访达中显示来源", systemImage: "folder") { model.reveal(source) }
         }
         if !sources.isEmpty {
             Divider()
@@ -318,6 +387,9 @@ struct EnvironmentVariableView: WorkspacePage {
         remaining = Set(definitions)
         let title = change == .delete ? "删除变量" : (change == .enable ? "启用变量" : "禁用变量")
         batch.run(groups: groups, title: title, operation: { group in try await model.change(change, definitions: group); return [:] }, completion: { completed in
+            if change == .delete {
+                for entry in completed { model.discardDrafts(named: entry.name, in: entry.file.map { [$0] }) }
+            }
             remaining.subtract(completed)
             selection.subtract(Set(completed.map(\.name)).subtracting(remaining.map(\.name)))
             model.load()
@@ -386,7 +458,7 @@ struct EnvironmentVariableView: WorkspacePage {
         let value = model.displayedValue(for: variable)
         return variable.variableType == .path
             ? "\(Set(value.split(separator: ":").map(String.init)).count) 个目录"
-            : value
+            : model.presentationValue(name: variable.name, value: value)
     }
 
     private var deletionTitle: String {
@@ -396,23 +468,21 @@ struct EnvironmentVariableView: WorkspacePage {
 
     private var deletionMessage: String {
         guard let variable = model.pendingDeletion else { return "" }
-        let sources = model.editableSources(for: variable)
-        return sources.count > 1
-            ? "请选择要永久删除的用户文件定义；inchspace 不会创建备份。"
-            : "该操作将从 \(sources.first?.displayName ?? "配置文件") 中永久移除此变量，且无法撤销。"
+        let files = model.deletionFiles(for: variable)
+        return files.count > 1
+            ? "请选择要移除定义的文件。所选文件中所有同名定义都会删除，无法撤销。"
+            : "将从 ~/\(files.first?.lastPathComponent ?? "配置文件") 永久移除 \(model.editableSources(for: variable).count) 条同名定义，其他文件保持不变。"
     }
 
     @ViewBuilder
     private var deletionActions: some View {
         if let variable = model.pendingDeletion {
-            let sources = model.editableSources(for: variable)
-            ForEach(sources) { source in
-                if let url = source.fileURL {
-                    Button("删除 \(source.displayName) 中的定义", role: .destructive) { model.delete(variable, sources: [url]) }
-                }
+            let files = model.deletionFiles(for: variable)
+            ForEach(files, id: \.self) { file in
+                Button("删除 ~/\(file.lastPathComponent) 中的定义", role: .destructive) { model.delete(variable, sources: [file]) }
             }
-            if sources.count > 1 {
-                Button("删除全部定义", role: .destructive) { model.delete(variable) }
+            if files.count > 1 {
+                Button("删除这 \(files.count) 个文件中的定义", role: .destructive) { model.delete(variable, sources: files) }
             }
             Button("取消", role: .cancel) {}
         }

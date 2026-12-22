@@ -32,7 +32,7 @@ final class UpdateManager: ObservableObject {
     }
 
     init(bundle: Bundle = .main) {
-        guard Self.hasProductionUpdateConfiguration(in: bundle) else {
+        guard NSClassFromString("XCTestCase") == nil, Self.hasProductionUpdateConfiguration(in: bundle) else {
             updaterController = nil
             return
         }

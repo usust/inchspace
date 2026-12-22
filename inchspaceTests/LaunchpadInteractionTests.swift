@@ -58,6 +58,55 @@ final class LaunchpadInteractionTests: XCTestCase {
         XCTAssertNil(try host.persistence.load())
     }
 
+    func testLocalSearchFindsGroupedAndOtherCategoryEntriesWithoutReordering() throws {
+        let groupID = UUID()
+        let notes = LaunchItem(name: "项目笔记", category: .application,
+                               target: .application(bundleIdentifier: "", path: "/Fixture/Notes.app"), groupID: groupID)
+        let calculator = LaunchItem(name: "计算器", category: .application,
+                                    target: .application(bundleIdentifier: "", path: "/Fixture/Calculator.app"),
+                                    orderIndex: 1, groupID: groupID)
+        let group = LaunchGroup(id: groupID, name: "常用", category: .application, itemIDs: [notes.id, calculator.id])
+        let directory = LaunchItem(name: "项目资料", category: .directory, target: .directory(path: "/Fixture/Projects"))
+        let saved = LaunchpadLibrary(items: [notes, calculator, directory], groups: [group])
+        let host = try makeHost(saved: saved)
+        defer { host.close() }
+        host.waitForFavorites(count: 2)
+        XCTAssertEqual(saved.searchEntries(matching: ["常用", "笔记"]).map(\.id), [.shortcut(notes.id, .application)])
+        let field = try XCTUnwrap(host.localSearch)
+        field.stringValue = "项目"
+        XCTAssertTrue(field.sendAction(field.action, to: field.target))
+        host.wait { !host.visibility.isLaunchpadActive }
+        XCTAssertEqual(field.delegate?.control?(field, textView: NSTextView(), doCommandBy: #selector(NSResponder.moveDown(_:))), true)
+        XCTAssertEqual(field.delegate?.control?(field, textView: NSTextView(), doCommandBy: #selector(NSResponder.cancelOperation(_:))), true)
+        host.waitForFavorites(count: 2)
+
+        NotificationCenter.default.post(name: .inchspaceGoToTool, object: WorkspaceRoute(destination: .workspace) {
+            host.repository.requestedReview = directory.id
+        })
+        host.wait { field.stringValue == directory.name }
+        XCTAssertEqual(field.delegate?.control?(field, textView: NSTextView(), doCommandBy: #selector(NSResponder.cancelOperation(_:))), true)
+        host.wait { host.categoryPicker?.selectedSegment == 1 && field.stringValue.isEmpty }
+        host.invokeLaunchpad()
+        host.waitForFavorites(count: 2)
+        XCTAssertEqual(host.repository.library, saved)
+        XCTAssertEqual(try host.persistence.load(), saved)
+    }
+
+    func testReplacingABrokenBookmarkKeepsItsNameAndIdentity() throws {
+        var item = LaunchItem(name: "收藏目录", category: .directory, target: .directory(path: "/Fixture/Old"))
+        item.isAvailable = false
+        let host = try makeHost(saved: .init(items: [item]))
+        defer { host.close() }
+        let replacement = LaunchTarget.directory(path: "/Fixture/New")
+        try host.repository.updateItem(id: item.id, target: replacement, bookmarkData: Data([1]))
+        let updated = try XCTUnwrap(host.repository.item(withID: item.id))
+        XCTAssertEqual(updated.target, replacement)
+        XCTAssertEqual(updated.name, item.name)
+        XCTAssertFalse(updated.isAvailable, "Updating the target alone does not verify authorization.")
+        host.repository.markOpened(itemID: item.id)
+        XCTAssertEqual(host.repository.item(withID: item.id)?.isAvailable, true)
+    }
+
     private func makeHost(page: SidebarDestination = .workspace, saved: LaunchpadLibrary? = nil) throws -> LaunchpadTestWindow {
         let suite = "inchspace.LaunchpadInteraction.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -128,6 +177,7 @@ private final class LaunchpadTestWindow {
         return firstView(NSSearchField.self, in: item?.view)
     }
     var categoryPicker: NSSegmentedControl? { firstView(NSSegmentedControl.self, in: window.contentView) }
+    var localSearch: NSSearchField? { firstView(NSSearchField.self, in: window.contentView) }
 
     private func firstView<T: NSView>(_ type: T.Type, in view: NSView?) -> T? {
         guard let view else { return nil }
@@ -153,10 +203,10 @@ private final class LaunchpadTestWindow {
 
     func waitForFavorites(count: Int, file: StaticString = #filePath, line: UInt = #line) {
         wait(file: file, line: line) {
-            !libraryVisible && visibility.isLaunchpadActive && toolSearch?.stringValue == "" &&
+            !libraryVisible && visibility.isLaunchpadActive && toolSearch?.stringValue == "" && localSearch?.stringValue == "" &&
                 window.title == SidebarDestination.workspace.title && window.subtitle.hasPrefix("已收藏 \(count) 个应用")
         }
-        XCTAssertNil(firstView(NSSearchField.self, in: window.contentView), file: file, line: line)
+        XCTAssertNil(localSearch?.currentEditor(), file: file, line: line)
     }
 
     func wait(file: StaticString = #filePath, line: UInt = #line, until ready: () -> Bool) {

@@ -9,6 +9,13 @@ struct WorkspaceSidebarItems {
         favorites = pins.destinations
         shortcuts = favorites.contains(.runner) ? [] : [.runner]
     }
+
+    /// Reserve rows for the open-page list, then use only whole rows for favorites.
+    func visibleFavorites(height: CGFloat, row: CGFloat, heading: CGFloat, opened: Int) -> Int {
+        let headers = (opened > 0 ? heading : 0) + (favorites.isEmpty ? 0 : heading)
+        let capacity = max(0, Int((height - headers) / row) - shortcuts.count - min(opened, 4))
+        return min(favorites.count, capacity)
+    }
 }
 
 struct AppSidebar: View {
@@ -25,7 +32,7 @@ struct AppSidebar: View {
     @Environment(\.colorScheme) private var scheme
 
     private var activeTool: SidebarDestination? {
-        library.wrappedValue.isVisible ? nil : selection
+        library.wrappedValue.browsing ? nil : selection
     }
 
     private var selectedPage: SidebarDestination? {
@@ -38,8 +45,6 @@ struct AppSidebar: View {
 
     var body: some View {
         let items = WorkspaceSidebarItems(pins: pins)
-        let shortcutHeight = CGFloat(items.shortcuts.count + items.favorites.count) * rowHeight
-            + (items.favorites.isEmpty ? 0 : headingHeight)
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
                 Image(nsImage: NSApplication.shared.applicationIconImage)
@@ -49,29 +54,39 @@ struct AppSidebar: View {
             .padding(.horizontal, AppTokens.compactMargin).padding(.vertical, compact ? 9 : AppTokens.cardPadding)
             VStack(spacing: 0) {
                 ForEach(SidebarDestination.workspaceItems) { row($0) }
-                navigationButton("全部工具", icon: "square.grid.2x2", selected: library.wrappedValue.isVisible) {
+                navigationButton("全部工具", icon: "square.grid.2x2", selected: library.wrappedValue.browsing) {
                     library.wrappedValue = OverviewLibraryState(browsing: true)
                 }
                 .help("搜索或浏览全部工具（⇧⌘P）")
                 .accessibilityIdentifier("workspace.sidebar.library")
             }
             .padding(.horizontal, AppTokens.cardPadding)
-            List {
-                ForEach(items.shortcuts) { row($0) }
-                if !items.favorites.isEmpty {
-                    heading("收藏")
-                    ForEach(items.favorites) { row($0) }
-                        .onMove { offsets, index in pins.move(from: offsets, to: index) }
+            GeometryReader { region in
+                let count = items.visibleFavorites(height: region.size.height, row: rowHeight, heading: headingHeight, opened: openPages.count)
+                let quickHeight = CGFloat(items.shortcuts.count + count) * rowHeight + (items.favorites.isEmpty ? 0 : headingHeight)
+                VStack(spacing: 0) {
+                    List {
+                        ForEach(items.shortcuts) { row($0) }
+                        if !items.favorites.isEmpty {
+                            heading("收藏")
+                                .overlay(alignment: .bottomTrailing) {
+                                    if count < items.favorites.count { moreFavorites(Array(items.favorites.dropFirst(count))) }
+                                }
+                            ForEach(items.favorites.prefix(count)) { row($0) }
+                                .onMove { offsets, index in pins.move(from: offsets, to: index) }
+                        }
+                    }
+                    .listStyle(.plain).scrollContentBackground(.hidden)
+                    .environment(\.defaultMinListRowHeight, rowHeight - 1)
+                    .contentMargins(.vertical, 0, for: .scrollContent)
+                    .padding(.horizontal, 8)
+                    .frame(height: quickHeight)
+                    if !openPages.isEmpty {
+                        heading("已打开", count: openPages.count).padding(.horizontal, AppTokens.cardPadding)
+                        let available = region.size.height - quickHeight - headingHeight
+                        openPageList.frame(height: max(0, floor(available / rowHeight) * rowHeight))
+                    }
                 }
-            }
-            .listStyle(.plain).scrollContentBackground(.hidden)
-            .environment(\.defaultMinListRowHeight, rowHeight - 1)
-            .padding(.horizontal, 8)
-            .frame(maxHeight: openPages.isEmpty ? .infinity : shortcutHeight)
-            .layoutPriority(1)
-            if !openPages.isEmpty {
-                heading("已打开", count: openPages.count).padding(.horizontal, AppTokens.cardPadding)
-                openPageList.frame(minHeight: CGFloat(min(4, openPages.count)) * rowHeight)
             }
             navigationButton("设置", icon: "gearshape") { openSettings() }
                 .help("打开设置（⌘,）").padding(.horizontal, AppTokens.cardPadding).padding(.vertical, compact ? 5 : 10)
@@ -83,6 +98,28 @@ struct AppSidebar: View {
                            startPoint: .topLeading, endPoint: .bottomTrailing).ignoresSafeArea()
         }
         .navigationSplitViewColumnWidth(min: 200, ideal: Self.idealWidth, max: 300)
+    }
+
+    private func moreFavorites(_ remaining: [SidebarDestination]) -> some View {
+        Menu("更多 \(remaining.count) 项") {
+            ForEach(remaining) { item in
+                Button(item.title, systemImage: rowSymbol(item)) { selection = item }
+            }
+            Divider()
+            Menu("整理收藏") {
+                ForEach(remaining) { item in
+                    Menu(item.title) {
+                        Button("移到首位") {
+                            if let index = pins.destinations.firstIndex(of: item) { pins.move(from: [index], to: 0) }
+                        }
+                        pinMenu(item)
+                    }
+                }
+            }
+        }
+        .menuStyle(.borderlessButton).fixedSize().font(.callout)
+        .padding(.trailing, 10).padding(.bottom, 2)
+        .accessibilityLabel("显示其余 \(remaining.count) 个收藏")
     }
 
     private var openPageList: some View {
@@ -176,8 +213,6 @@ struct AppSidebar: View {
     private func rowSymbol(_ item: SidebarDestination) -> String {
         switch item {
         case .overview: return "house"
-        case .runner: return "waveform.path.ecg"
-        case .fileSync: return "icloud"
         case .hotspot: return "dot.radiowaves.left.and.right"
         default: return item.systemImage
         }

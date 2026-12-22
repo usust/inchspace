@@ -71,6 +71,9 @@ final class AIChatSyncToolsTests: XCTestCase {
         let (tools, _) = try fixture()
         try Data("{invalid-private".utf8).write(to: libraryURL)
         let broken = AIChatSyncTools(store: FileSyncStore(fileURL: libraryURL), servers: tools.servers)
+        XCTAssertThrowsError(try broken.targets(for: .syncStatus))
+        broken.store.errorMessage = nil
+        XCTAssertThrowsError(try broken.targets(for: .syncRun))
         do {
             _ = try await broken.execute(.syncStatus, target: nil)
             XCTFail()

@@ -60,13 +60,14 @@ extension ArchiveService {
             try expected.checkDirectory()
             try ArchiveFileSystem.validateConfiguration(config, stateDirectory: persistence.directory)
             let scan = try ArchiveFileSystem.scan(config, role: .inbox, hashing: false)
-            var result = ArchiveWorkspacePreview(scanned: scan.files.count, partial: !scan.warnings.isEmpty)
+            var result = ArchiveWorkspacePreview(scanned: scan.files.count, partial: scan.warnings.contains { $0 != ArchiveFileSystem.exclusionNotice })
             var metadata = Hasher()
             let blocked = Set(state.operations.filter { [.planned, .undoPlanned, .needsReview].contains($0.status) }.map(\.source))
             let skipped = Dictionary(grouping: state.suggestions.filter { $0.status == .skipped }, by: \.source)
             let paths = Set(scan.files.map { $0.url.path })
             var relocated: [String: ArchiveFileRecord] = [:]
             for (path, record) in state.files ?? [:] where !paths.contains(path) {
+                if config.excludesFile(URL(fileURLWithPath: path), size: record.size) { continue }
                 relocated[record.fingerprint.identityKey] = record
             }
             for file in scan.files {

@@ -43,6 +43,9 @@ final class TransferManager: ObservableObject {
     }
 
     var isDraining: Bool { !running.isEmpty || !cleanups.isEmpty }
+    private(set) var isTerminating = false
+
+    func beginTermination() { isTerminating = true }
 
     func record(for id: UUID) -> TransferRecord? { records[id] }
 
@@ -85,6 +88,7 @@ final class TransferManager: ObservableObject {
         operation: @escaping @MainActor (CancellableProcess) async throws -> Void
     ) -> UUID {
         let id = restoredID ?? UUID()
+        guard !isTerminating else { return id }
         if let restoredID {
             guard let record = records[restoredID], record.route == route, record.plan == resumePlan?.snapshot,
                   let index = transfers.firstIndex(where: { $0.id == id && $0.awaitingConnection }) else { return id }
@@ -269,6 +273,7 @@ final class TransferManager: ObservableObject {
     }
 
     private func schedule() {
+        guard !isTerminating else { return }
         // Rows display newest first. Start the oldest eligible transfer, skipping occupied destinations.
         // Detached connections can take time to drain. Their cancelled jobs retain the
         // destination lock, but cannot exhaust all slots for a newly connected server.
@@ -454,7 +459,10 @@ final class TransferManager: ObservableObject {
         } catch {
             persisted.remove(id)
             recoveryWarning = "无法保存断点，退出后可能无法恢复。\(error.localizedDescription)"
-            do { try store.remove(id) } catch { return false }
+            do { try store.remove(id) } catch {
+                recoveryWarning = "无法保存或清除旧断点，重启后请核对传输状态。\(error.localizedDescription)"
+                return false
+            }
         }
         return true
     }

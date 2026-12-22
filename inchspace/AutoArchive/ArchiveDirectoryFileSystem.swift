@@ -33,7 +33,7 @@ nonisolated enum ArchiveDirectoryFileSystem {
 
     static func checkScope(_ url: URL, root: ArchiveFolder, configuration: ArchiveConfiguration, deleting: Bool = false) throws {
         guard root.role != .excluded, ArchiveFileSystem.contains(url, in: root.url),
-              !configuration.exclusions.contains(where: { ArchiveFileSystem.contains(url, in: $0) }) else {
+              !configuration.excludesLocation(url) else {
             throw ArchiveError("目录操作超出授权范围或进入了排除目录。")
         }
         if deleting {

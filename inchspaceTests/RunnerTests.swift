@@ -1,8 +1,23 @@
+import Darwin
 import XCTest
 @testable import inchspace
 
 @MainActor
 final class RunnerTests: XCTestCase {
+    func testLogClearMessageAlwaysIncludesHiddenEntries() {
+        let entries = ["started", "running", "ERROR"].map { RunnerLogEntry(timestamp: .now, message: $0, isError: false) }
+        let filtered = RunnerLogResults(logs: entries, search: "error")
+        XCTAssertEqual(filtered.entries.map(\.message), ["ERROR"])
+        XCTAssertEqual(filtered.countText, "匹配 1 条，共 3 条")
+        XCTAssertTrue(filtered.clearMessage.contains("全部 3 条日志，包括未匹配的 2 条"))
+        let empty = RunnerLogResults(logs: entries, search: "not-found")
+        XCTAssertEqual(empty.countText, "匹配 0 条，共 3 条")
+        XCTAssertTrue(empty.clearMessage.contains("未匹配的 3 条"))
+        let all = RunnerLogResults(logs: entries, search: "")
+        XCTAssertEqual(all.countText, "共 3 条")
+        XCTAssertFalse(all.clearMessage.contains("未匹配"))
+    }
+
     func testRunnerLibraryRoundTrip() throws {
         let fileURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("inchspace-runner-\(UUID().uuidString).json")
@@ -43,6 +58,25 @@ final class RunnerTests: XCTestCase {
         XCTAssertEqual(loaded.servers, [server])
         XCTAssertEqual(loaded.managedServices, [service])
         try? FileManager.default.removeItem(at: fileURL)
+    }
+
+    func testUnreadableOrDuplicateRunnerLibraryCannotCrashOrBeOverwritten() throws {
+        let url = URL.temporaryDirectory.appending(path: "runner-\(UUID()).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let persistence = RunnerPersistence(fileURL: url)
+        let task = RunnerTask(name: "test", command: "pwd", workingDirectoryPath: "/tmp", launchMode: .temporary, environment: [])
+        try persistence.save(RunnerLibrary(tasks: [task, task]))
+        for invalid in [try Data(contentsOf: url), Data("{".utf8)] {
+            try invalid.write(to: url)
+            let store = RunnerStore(persistence: persistence)
+            XCTAssertNotNil(store.presentedError)
+            store.presentedError = nil
+            store.add(task)
+            XCTAssertNotNil(store.presentedError)
+            XCTAssertTrue(store.tasks.isEmpty)
+            XCTAssertThrowsError(try store.saveGroup(RunnerGroupDraft(name: "test")))
+            XCTAssertEqual(try Data(contentsOf: url), invalid)
+        }
     }
 
     func testLegacyTasksAndUnknownGroupIDsRemainVisible() throws {
@@ -439,6 +473,14 @@ final class RunnerTests: XCTestCase {
         }
     }
 
+    func testPausingStopsReportingCPUAndRetainsResidentMemory() {
+        var snapshot = RunnerTaskSnapshot(id: UUID(), state: .running, cpuPercent: 80, memoryBytes: 1024)
+        snapshot.markPaused()
+        XCTAssertEqual(snapshot.state, .paused)
+        XCTAssertEqual(snapshot.cpuPercent, 0)
+        XCTAssertEqual(snapshot.memoryBytes, 1024)
+    }
+
     func testStopOfPausedTaskAllowsTerminationHandlerWithoutUserResume() async throws {
         try await withStoppableTask { store, task in
             store.togglePause(task.id)
@@ -451,6 +493,102 @@ final class RunnerTests: XCTestCase {
             XCTAssertEqual(store.snapshots[task.id]?.lastExitCode, 143)
             XCTAssertEqual(store.snapshots[task.id]?.state, .stopped)
             XCTAssertFalse(store.isStopping(task.id))
+        }
+    }
+
+    func testStopAlsoEndsChildThatIgnoresTerminationAfterShellExits() async throws {
+        try await withStoppableTask(
+            command: """
+            ( trap '' TERM; : > child-ready; exec /bin/sleep 8 ) &
+            echo $! > child-pid
+            while [[ ! -e child-ready ]]; do /bin/sleep 0.01; done
+            : > stop-test-ready
+            wait
+            """,
+            terminationGrace: .milliseconds(250)
+        ) { store, task in
+            let childFile = URL(fileURLWithPath: task.workingDirectoryPath).appendingPathComponent("child-pid")
+            let child = try XCTUnwrap(Int32(try String(contentsOf: childFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
+            let leader = try XCTUnwrap(store.snapshots[task.id]?.pid)
+            XCTAssertEqual(getpgid(child), leader)
+            XCTAssertNotEqual(leader, getpgrp())
+            store.stop(task.id)
+            try await self.waitForRunner { store.snapshots[task.id]?.state == .stopped }
+            try await self.waitForRunner { kill(child, 0) == -1 && errno == ESRCH }
+            XCTAssertFalse(store.isStopping(task.id))
+        }
+    }
+
+    func testNormalExitDoesNotWaitForeverForInheritedOutputPipes() async throws {
+        try await withStoppableTask(command: """
+            /bin/sleep 3 &
+            printf '最后一行'
+            printf '错误输出' >&2
+            : > stop-test-ready
+            exit 0
+            """) { store, task in
+            let start = ContinuousClock.now
+            try await self.waitForRunner { store.snapshots[task.id]?.lastExitCode == 0 }
+            XCTAssertLessThan(start.duration(to: .now), .seconds(2))
+            let snapshot = try XCTUnwrap(store.snapshots[task.id])
+            XCTAssertTrue(snapshot.logs.contains { $0.message == "最后一行" && !$0.isError })
+            XCTAssertTrue(snapshot.logs.contains { $0.message == "错误输出" && $0.isError })
+            XCTAssertFalse(store.isStopping(task.id))
+        }
+    }
+
+    func testLogReaderWaitsForSlowConsumerAndDrainsTailInOrder() async throws {
+        let pipe = Pipe()
+        let input = (1...30_000).map { "日志第\($0)行\n" }.joined() + "没有换行的结尾"
+        let writer = Task.detached {
+            defer { try? pipe.fileHandleForWriting.close() }
+            try pipe.fileHandleForWriting.write(contentsOf: Data(input.utf8))
+        }
+        var output = ""
+        var consuming = false
+        await RunnerLogBuffer.read(from: pipe) { batch in
+            XCTAssertFalse(consuming, "每条管道应等待前一批日志消费完成")
+            consuming = true
+            try? await Task.sleep(for: .milliseconds(2))
+            output += batch
+            consuming = false
+        }
+        try await writer.value
+        XCTAssertFalse(consuming)
+        XCTAssertEqual(output.utf8.count, input.utf8.count)
+        XCTAssertTrue(output == input)
+    }
+
+    func testCancelledLogReaderFlushesTailAfterInFlightBatch() async throws {
+        let pipe = Pipe()
+        defer { try? pipe.fileHandleForWriting.close() }
+        try pipe.fileHandleForWriting.write(contentsOf: Data("首行\n末行".utf8))
+        var finishFirst: CheckedContinuation<Void, Never>?
+        var batches: [String] = []
+        let reader = Task {
+            await RunnerLogBuffer.read(from: pipe) { batch in
+                if batch == "首行\n" { await withCheckedContinuation { finishFirst = $0 } }
+                batches.append(batch)
+            }
+        }
+        try await waitForRunner { finishFirst != nil }
+        reader.cancel()
+        finishFirst?.resume()
+        await reader.value
+        XCTAssertEqual(batches, ["首行\n", "末行"])
+    }
+
+    func testLongLogPreservesPartialUTF8CharactersAtChunkBoundary() {
+        for scalar in ["é", "测", "😀"] {
+            for split in 1..<scalar.utf8.count {
+                let prefix = String(repeating: "x", count: 16 * 1024 - split)
+                let input = Data((prefix + scalar + "完成\n").utf8)
+                let buffer = RunnerLogBuffer()
+                let first = buffer.append(input.prefix(16 * 1024))
+                let second = buffer.append(input.dropFirst(16 * 1024))
+                XCTAssertEqual(first, prefix)
+                XCTAssertEqual(second, scalar + "完成\n")
+            }
         }
     }
 
@@ -639,21 +777,24 @@ final class RunnerTests: XCTestCase {
     }
 
     private func withStoppableTask(
+        command: String = """
+        trap 'exit 143' TERM
+        : > stop-test-ready
+        SECONDS=0
+        while (( SECONDS < 10 )); do /bin/sleep 0.05; done
+        """,
+        terminationGrace: Duration = .seconds(5),
         _ body: (RunnerStore, RunnerTask) async throws -> Void
     ) async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("inchspace-runner-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = RunnerStore(persistence: RunnerPersistence(fileURL: root.appendingPathComponent("tasks.json")))
+        let store = RunnerStore(persistence: RunnerPersistence(fileURL: root.appendingPathComponent("tasks.json")),
+                                terminationGrace: terminationGrace)
         let task = RunnerTask(
             name: "Stoppable Task",
-            command: """
-            trap 'exit 143' TERM
-            : > stop-test-ready
-            SECONDS=0
-            while (( SECONDS < 10 )); do /bin/sleep 0.05; done
-            """,
+            command: command,
             workingDirectoryPath: root.path,
             launchMode: .temporary,
             environment: [RunnerEnvironmentVariable(key: "ZDOTDIR", value: root.path)]

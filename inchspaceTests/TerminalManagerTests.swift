@@ -3,6 +3,107 @@ import XCTest
 
 @MainActor
 final class TerminalManagerTests: XCTestCase {
+    func testPinnedTabsDragAndRelativeSwitchFollowVisibleOrder() throws {
+        let (preferences, suite) = makePreferences()
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let manager = TerminalTestSupport.makeManager(preferences: preferences, testCase: self)
+        let tabs = (0..<4).map { _ in manager.openLocalSession(directory: "/tmp") }
+        defer { tabs.forEach(manager.close) }
+        tabs[1].isTabPinned = true
+        tabs[2].isTabPinned = true
+        let saved = [tabs[3].id, UUID(), tabs[1].id, tabs[1].id].map(\.uuidString).joined(separator: ",")
+        let order = TerminalTabOrder(sessions: manager.sessions, saved: saved)
+        XCTAssertEqual(order.ids, [tabs[1].id, tabs[2].id, tabs[3].id, tabs[0].id])
+        XCTAssertEqual(order.relative(to: tabs[1].id, offset: -1), tabs[0].id)
+        XCTAssertEqual(order.relative(to: tabs[0].id, offset: 1), tabs[1].id)
+        let moved = try XCTUnwrap(order.moving(tabs[2].id, to: tabs[1].id))
+        let reordered = TerminalTabOrder(sessions: manager.sessions, saved: moved)
+        XCTAssertEqual(reordered.ids, [tabs[2].id, tabs[1].id, tabs[3].id, tabs[0].id])
+        let clamped = try XCTUnwrap(reordered.moving(tabs[0].id, to: tabs[2].id))
+        let result = TerminalTabOrder(sessions: manager.sessions, saved: clamped)
+        XCTAssertEqual(result.ids, [tabs[2].id, tabs[1].id, tabs[0].id, tabs[3].id])
+        XCTAssertFalse(tabs[0].isTabPinned)
+        XCTAssertEqual(result.relative(to: tabs[1].id, offset: 1), tabs[0].id)
+        XCTAssertNil(result.relative(to: UUID(), offset: 1))
+        XCTAssertNil(result.moving(UUID(), to: tabs[1].id))
+        tabs[2].isTabPinned = false
+        XCTAssertEqual(TerminalTabOrder(sessions: manager.sessions, saved: clamped).ids.first, tabs[1].id)
+        manager.close(tabs[1])
+        XCTAssertEqual(TerminalTabOrder(sessions: manager.sessions, saved: clamped).ids, [tabs[2].id, tabs[0].id, tabs[3].id])
+        XCTAssertEqual(manager.sessions.map(\.id), [tabs[0].id, tabs[2].id, tabs[3].id])
+    }
+
+    func testRenamingAndMarkingAnSSHSessionDoesNotChangeItsIdentityOrCloseTarget() throws {
+        let (preferences, suite) = makePreferences()
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let manager = TerminalTestSupport.makeManager(preferences: preferences, testCase: self)
+        let server = Server(name: "服务", host: "example.invalid", user: "test", credentialID: UUID())
+        let session = manager.openRemoteSession(server: server, credential: nil, jumpHost: nil)
+        let request = TerminalCloseRequest(session)
+        session.renameTab("  生产环境  ")
+        session.isTabPinned = true
+        session.tabColor = .orange
+        session.title = "终端自动更新的标题"
+        XCTAssertEqual(session.tabTitle, "生产环境")
+        XCTAssertTrue(session.tabDetails.contains(server.endpoint))
+        XCTAssertTrue(session.tabDetails.contains("橙色标记"))
+        XCTAssertEqual(manager.sftpServer(for: session, in: [server]), server)
+        session.renameTab("  \n")
+        XCTAssertEqual(session.tabTitle, session.title)
+        let another = try XCTUnwrap(manager.duplicate(session))
+        defer { manager.close(another) }
+        XCTAssertEqual(another.tabColor, .none)
+        XCTAssertFalse(another.isTabPinned)
+        request.perform(in: manager)
+        XCTAssertEqual(manager.sessions.map(\.id), [another.id])
+        XCTAssertFalse(another.isRunning)
+    }
+
+    func testClosingPinnedOrMovedTabsFollowsVisibleNeighborsAndPreservesBackgroundSelection() {
+        let (preferences, suite) = makePreferences()
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let manager = TerminalTestSupport.makeManager(preferences: preferences, testCase: self)
+        let tabs = (0..<4).map { _ in manager.openLocalSession(directory: "/tmp") }
+        defer { tabs.forEach(manager.close) }
+        tabs[3].isTabPinned = true
+        let saved = [tabs[1].id, tabs[2].id, tabs[0].id].map(\.uuidString).joined(separator: ",")
+        func order() -> TerminalTabOrder { TerminalTabOrder(sessions: manager.sessions, saved: saved) }
+        XCTAssertEqual(order().ids, [tabs[3].id, tabs[1].id, tabs[2].id, tabs[0].id])
+        TerminalCloseRequest(tabs[3]).perform(in: manager, order: order())
+        XCTAssertEqual(manager.selectedSessionID, tabs[1].id)
+        TerminalCloseRequest(tabs[2]).perform(in: manager, order: order())
+        XCTAssertEqual(manager.selectedSessionID, tabs[1].id)
+        manager.select(tabs[0].id)
+        TerminalCloseRequest(tabs[0]).perform(in: manager, order: order())
+        XCTAssertEqual(manager.selectedSessionID, tabs[1].id)
+        XCTAssertNil(order().neighbor(afterClosing: tabs[1].id))
+    }
+
+    func testPaneCloseApprovalKeepsItsOriginalTargetAndHonorsPreferences() {
+        let (preferences, suiteName) = makePreferences()
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let manager = TerminalTestSupport.makeManager(preferences: preferences, testCase: self)
+        let session = manager.openLocalSession()
+        defer { manager.close(session) }
+        let first = session.activePane
+        session.split(.vertical)
+        let target = session.activePane
+        target.terminalView.startProcess(executable: "/bin/cat")
+        let request = TerminalCloseRequest(session, activePaneOnly: true)
+        XCTAssertTrue(request.needsConfirmation(in: manager))
+        preferences.confirmBeforeClosing = false
+        XCTAssertFalse(request.needsConfirmation(in: manager))
+        preferences.confirmBeforeClosing = true
+        session.activate(first)
+        XCTAssertFalse(TerminalCloseRequest(session, activePaneOnly: true).needsConfirmation(in: manager))
+        XCTAssertTrue(TerminalCloseRequest(session).needsConfirmation(in: manager))
+        XCTAssertEqual(session.panes.count, 2)
+        request.perform(in: manager)
+        request.perform(in: manager)
+        XCTAssertEqual(session.panes.map(\.id), [first.id])
+        XCTAssertTrue(manager.selectedSession === session)
+    }
+
     func testDuplicateQuickConnectSessionPreservesUnsavedConfiguration() throws {
         let (preferences, _) = makePreferences()
         let manager = TerminalTestSupport.makeManager(preferences: preferences, testCase: self)
@@ -51,6 +152,7 @@ final class TerminalManagerTests: XCTestCase {
         XCTAssertNil(manager.runningSSHSession(for: server))
         // Attach local PTYs directly, without invoking the real SSH configuration provider.
         for tab in [first, second] { tab.terminalView.startProcess(executable: "/bin/cat") }
+        XCTAssertEqual(manager.activeTaskCount, 2)
         manager.select(first.id)
         XCTAssertTrue(manager.runningSSHSession(for: server) === first)
         manager.openLocalSession()
@@ -696,6 +798,34 @@ final class TerminalManagerTests: XCTestCase {
         preferences.promptStyle = .custom
         preferences.customPrompt = "unchanged> "
         XCTAssertEqual(TerminalManager.prompt(for: "zsh", preferences: preferences), "unchanged> ")
+    }
+
+    func testTerminalContextPreservesSplitUTF8AndUsesBoundedCompleteLines() {
+        var buffer = TerminalOutputBuffer()
+        let utf8 = Array("中文📝".utf8)
+        for byte in utf8 { buffer.append([byte][...]) }
+        XCTAssertEqual(buffer.text, "中文📝")
+        buffer.append(Array(String(repeating: "资", count: 30_000).utf8)[...])
+        XCTAssertLessThanOrEqual(buffer.text.utf8.count, 64 * 1024)
+        XCTAssertFalse(buffer.text.contains("�"))
+        buffer.append(Array("\n最后一行\n".utf8)[...])
+        XCTAssertEqual(buffer.text, "最后一行\n")
+    }
+
+    func testCopilotRedactsCommandSelectionAndColoredTerminalOutput() async throws {
+        let (preferences, suiteName) = makePreferences()
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let manager = TerminalTestSupport.makeManager(preferences: preferences, testCase: self)
+        let session = manager.openLocalSession()
+        defer { manager.close(session) }
+        session.terminalView.startProcess(executable: "/bin/cat")
+        try session.run(command: "token='demo value'") { _ in }
+        session.terminalView.dataReceived(slice: Array("\u{1b}[31mpassword:\u{1b}[0m sample\n".utf8)[...])
+        let context = await manager.aiCopilot.contextBuilder?(session.id, "KEY=selected")
+        XCTAssertEqual(context?.lastCommand, "token='****'")
+        XCTAssertEqual(context?.selectedText, "KEY=****")
+        XCTAssertTrue(context?.recentOutput?.contains("password: ****") == true)
+        XCTAssertEqual(session.lastAICommand, "token='demo value'")
     }
 
     func testAICommandRoutesBySessionIDInsteadOfSelectedTab() async throws {

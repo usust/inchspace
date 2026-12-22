@@ -28,6 +28,9 @@ nonisolated struct ArchiveConfiguration: Codable, Equatable, Sendable {
     var stableSeconds: TimeInterval = 2
     var sampleLimit = 100
     var maxFileBytes = 20_000_000
+    // Optional so persisted workspaces created before exclusion rules remain readable.
+    var exclusionRules: ArchiveExclusionRules?
+    var authorizedFolders: [ArchiveFolder] { folders.filter { $0.role != .excluded } }
     var inboxes: [URL] { folders.filter { $0.role == .inbox || $0.role == .workspace }.map(\.url) }
     var libraries: [URL] { folders.filter { $0.role == .library || $0.role == .workspace }.map(\.url) }
     var exclusions: [URL] { folders.filter { $0.role == .excluded }.map(\.url) }

@@ -1,10 +1,15 @@
 import AppKit
 import Combine
+import Darwin
 import Foundation
 import ServiceManagement
 
 @MainActor
 final class RunnerStore: ObservableObject {
+    weak var pythonStore: PythonEnvironmentStore?
+    @Published private(set) var history = RunnerHistory()
+    @Published private(set) var historyError: String?
+    private(set) var historyUnreadable = false
     @Published private(set) var tasks: [RunnerTask] = []
     @Published private(set) var taskGroups: [RunnerTaskGroup] = []
     @Published private(set) var snapshots: [UUID: RunnerTaskSnapshot] = [:]
@@ -23,6 +28,8 @@ final class RunnerStore: ObservableObject {
     private(set) var serviceAttempts: [String: UUID] = [:]
 
     private let persistence: RunnerPersistence
+    private var loadError: RunnerError?
+    private let terminationGrace: Duration
     private let localServiceManager = LocalRunnerServiceManager()
     private var processes: [UUID: ManagedRunnerProcess] = [:]
     // The same request remains cancellable while the old process exits and during the restart delay.
@@ -35,9 +42,11 @@ final class RunnerStore: ObservableObject {
     private var metricsTask: Task<Void, Never>?
     private var busyPortByTask: [UUID: Int] = [:]
     private var hasBootstrapped = false
+    private var terminating = false
 
-    init(persistence: RunnerPersistence = RunnerPersistence()) {
+    init(persistence: RunnerPersistence = RunnerPersistence(), terminationGrace: Duration = .seconds(5)) {
         self.persistence = persistence
+        self.terminationGrace = terminationGrace
         do {
             let library = try persistence.load()
             taskGroups = library.taskGroups
@@ -45,15 +54,74 @@ final class RunnerStore: ObservableObject {
             servers = library.servers
             managedLocalServices = library.managedServices
             snapshots = Dictionary(uniqueKeysWithValues: library.tasks.map { ($0.id, RunnerTaskSnapshot(id: $0.id)) })
+            do { history = try RunnerHistory.load(from: persistence.historyURL, taskIDs: Set(snapshots.keys)) }
+            catch {
+                historyUnreadable = true
+                historyError = "无法读取运行历史，已保留原文件。可修复后重新打开应用，或清空全部历史重新记录。"
+            }
         } catch {
-            presentedError = RunnerPresentedError(error)
+            let failure = RunnerError.processFailed("无法读取任务库，已保留原文件。请检查权限或恢复配置后重新打开应用。\n\(error.localizedDescription)")
+            loadError = failure
+            presentedError = RunnerPresentedError(failure)
         }
     }
 
     deinit { metricsTask?.cancel() }
 
     var runningCount: Int {
-        snapshots.values.filter { $0.state.isActive }.count
+        snapshots.values.filter { $0.state == .running }.count
+    }
+
+    func statusSummary(for items: [RunnerTask]) -> String {
+        let counts = Dictionary(grouping: items, by: { snapshots[$0.id]?.state ?? .stopped })
+        var parts = ["\(items.count) 项任务", "\(counts[.running]?.count ?? 0) 项运行中"]
+        for state: RunnerTaskState in [.starting, .paused, .failed] {
+            if let count = counts[state]?.count { parts.append("\(count) 项\(state.title)") }
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    @discardableResult
+    private func persistHistory(_ value: RunnerHistory, reset: Bool = false) -> Bool {
+        guard !historyUnreadable || reset else { return false }
+        do {
+            let url = persistence.historyURL
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try PrivateFile.writeAtomically(JSONEncoder().encode(value), to: url)
+            history = value
+            historyError = nil
+            historyUnreadable = false
+            return true
+        } catch {
+            historyError = "无法写入运行历史，请检查目录权限和可用空间。"
+            return false
+        }
+    }
+
+    func retainOutput(_ keep: Bool, for id: UUID) {
+        guard tasks.contains(where: { $0.id == id }) else { return }
+        var value = history
+        value.retainOutput(keep, for: id)
+        if persistHistory(value), !keep { processes[id]?.tail = nil }
+    }
+
+    @discardableResult
+    func clearHistory(_ id: UUID? = nil) -> Bool {
+        var value = history
+        value.clear(id)
+        guard persistHistory(value, reset: id == nil) else { return false }
+        for (taskID, process) in processes where id == nil || taskID == id { process.tail = nil }
+        return true
+    }
+
+    private func finishRun(_ id: UUID, result: RunnerRun.Result, code: Int32?, output: String? = nil, attemptedAt: Date? = nil) {
+        guard let start = snapshots[id]?.startedAt ?? attemptedAt else { return }
+        let end = Date()
+        snapshots[id]?.finishedAt = end
+        snapshots[id]?.lastExitCode = code
+        var value = history
+        value.record(RunnerRun(taskID: id, startedAt: start, finishedAt: end, exitCode: code, result: result, output: output))
+        persistHistory(value)
     }
 
     var cpuPercent: Double { snapshots.values.reduce(0) { $0 + $1.cpuPercent } }
@@ -64,21 +132,63 @@ final class RunnerStore: ObservableObject {
     }
 
     func bootstrap() async {
-        guard !hasBootstrapped else { return }
+        guard !hasBootstrapped, !terminating, !Task.isCancelled else { return }
         hasBootstrapped = true
-        startMetricsUpdates()
+        updateMetricsSchedule()
         await refreshLocalServices()
+        guard !terminating, !Task.isCancelled else { return }
         await discover()
+        guard !terminating, !Task.isCancelled else { return }
         for task in tasks where task.launchMode == .login {
             start(task.id)
         }
     }
 
-    func add(_ task: RunnerTask) {
-        tasks.append(taskWithValidGroup(task))
-        snapshots[task.id] = RunnerTaskSnapshot(id: task.id)
-        save()
+    var temporaryRunCount: Int {
+        processes.values.filter { $0.launchMode == .temporary && $0.isRunning }.count
+    }
+
+    /// Only a temporary run belongs to this app session. Keep the mode it started with,
+    /// even if the user changed the next run's configuration while it was active.
+    func prepareForTermination(timeout: Duration = .seconds(7)) async {
+        terminating = true
+        metricsTask?.cancel()
+        let temporary = processes.filter { $0.value.launchMode == .temporary }.map(\.key)
+        for (id, restart) in pendingRestarts where restart.task.launchMode == .temporary {
+            pendingRestarts[id] = nil
+        }
+        for id in temporary { stop(id) }
+        let deadline = ContinuousClock.now + timeout
+        while temporary.contains(where: { processes[$0] != nil }) && ContinuousClock.now < deadline {
+            do { try await Task.sleep(for: .milliseconds(25)) } catch { break }
+        }
+        for id in temporary {
+            guard let managed = processes[id], managed.isRunning else { continue }
+            managed.signal(SIGKILL)
+        }
+    }
+
+    /// Persist before publishing. A failed save must leave the editor open and the old launch settings intact.
+    func saveTask(_ task: RunnerTask, editing: Bool) throws {
+        if let loadError { throw loadError }
+        var value = library
+        if editing {
+            guard let index = tasks.firstIndex(where: { $0.id == task.id }) else {
+                throw RunnerError.processFailed("该任务已移除，无法覆盖保存。")
+            }
+            value.tasks[index] = taskWithValidGroup(task)
+        } else {
+            guard snapshots[task.id] == nil else { throw RunnerError.processFailed("该任务已存在。") }
+            value.tasks.append(taskWithValidGroup(task))
+        }
+        try persistence.save(value)
+        if !editing { snapshots[task.id] = RunnerTaskSnapshot(id: task.id) }
+        tasks = value.tasks
         if task.launchMode == .login { enableLoginItem() }
+    }
+
+    func add(_ task: RunnerTask) {
+        do { try saveTask(task, editing: false) } catch { present(error) }
     }
 
     func duplicate(_ task: RunnerTask) {
@@ -99,10 +209,7 @@ final class RunnerStore: ObservableObject {
     }
 
     func update(_ task: RunnerTask) {
-        guard let index = tasks.firstIndex(where: { $0.id == task.id }) else { return }
-        tasks[index] = taskWithValidGroup(task)
-        save()
-        if task.launchMode == .login { enableLoginItem() }
+        do { try saveTask(task, editing: true) } catch { present(error) }
     }
 
     func delete(_ id: UUID) {
@@ -110,10 +217,17 @@ final class RunnerStore: ObservableObject {
             present(RunnerError.processFailed("请先停止任务，再将它删除。"))
             return
         }
+        var updated = library
+        updated.tasks.removeAll { $0.id == id }
+        do { try saveGrouping(updated) } catch { present(error); return }
         pendingRestarts[id] = nil
-        tasks.removeAll { $0.id == id }
         snapshots[id] = nil
-        save()
+        if history.retaining.contains(id) || !history.runs(id).isEmpty {
+            var value = history
+            value.retainOutput(false, for: id)
+            value.clear(id)
+            persistHistory(value)
+        }
     }
 
     func toggleFavorite(_ id: UUID) {
@@ -122,9 +236,9 @@ final class RunnerStore: ObservableObject {
         save()
     }
 
-    func taskSections(favoritesOnly: Bool) -> [RunnerTaskSection] {
+    func taskSections(favoritesOnly: Bool, including revealedID: UUID? = nil) -> [RunnerTaskSection] {
         let filtering = favoritesOnly && tasks.contains(where: \.isFavorite)
-        let visible = filtering ? tasks.filter(\.isFavorite) : tasks
+        let visible = filtering ? tasks.filter { $0.isFavorite || $0.id == revealedID } : tasks
         let grouped = Dictionary(grouping: visible, by: \.groupID)
         var sections = taskGroups.compactMap { group -> RunnerTaskSection? in
             let members = grouped[group.id] ?? []
@@ -218,10 +332,26 @@ final class RunnerStore: ObservableObject {
     }
 
     private func validateLaunch(_ task: RunnerTask) throws {
+        guard !terminating || task.launchMode != .temporary else { throw RunnerError.processFailed("应用正在退出，无法启动临时任务。") }
         guard !task.name.trimmingCharacters(in: .whitespaces).isEmpty,
               !task.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw RunnerError.invalidTask
         }
+    }
+
+    func pythonEnvironment(for task: RunnerTask) throws -> PythonEnvironment? {
+        guard let id = task.pythonEnvironmentID else { return nil }
+        guard let environment = pythonStore?.environments.first(where: { $0.id == id }) else {
+            throw RunnerError.processFailed("绑定的 Python 环境已移除，请编辑任务重新选择环境。")
+        }
+        var resolved = environment
+        // An environment's own default working directory is irrelevant to the task's working directory.
+        resolved.workingDirectory = environment.path
+        guard task.pythonEnvironmentPath == nil || environment.path == task.pythonEnvironmentPath,
+              !environment.path.contains(":"), (try? PythonEnvironmentService.validate(resolved)) != nil else {
+            throw RunnerError.processFailed("绑定的 Python 环境目录已更改或不可用，请检查环境并重新选择。")
+        }
+        return environment
     }
 
     private func launch(_ task: RunnerTask, verifyDirectory: (URL) throws -> Void = { _ in }) throws {
@@ -229,9 +359,14 @@ final class RunnerStore: ObservableObject {
         let id = task.id
         busyPortByTask[id] = nil
         snapshots[id, default: RunnerTaskSnapshot(id: id)].state = .starting
+        let attemptedAt = Date()
+        snapshots[id]?.startedAt = nil
+        snapshots[id]?.finishedAt = nil
+        snapshots[id]?.lastExitCode = nil
         appendLog(id, "正在启动“\(task.name)”…", isError: false)
 
         do {
+            let python = try pythonEnvironment(for: task)
             let directoryURL = try resolvedDirectory(for: task)
             let hasAccess = directoryURL.startAccessingSecurityScopedResource()
             let process = Process()
@@ -239,13 +374,21 @@ final class RunnerStore: ObservableObject {
             let errorPipe = Pipe()
             process.executableURL = URL(fileURLWithPath: "/bin/zsh")
             // Login profiles may change directory or replace PATH before the command runs.
+            let activate = python == nil ? "" : """
+            export VIRTUAL_ENV="$1"
+            shift
+            unset PYTHONHOME
+            export PATH="$VIRTUAL_ENV/bin:$PATH"
+            [[ -x "$VIRTUAL_ENV/bin/python" ]] || exit 126
+            """
             let command = """
             builtin cd -- "$1" || exit $?
             shift
             export PATH="$PATH:$PWD"
+            \(activate)
             \(task.command)
             """
-            process.arguments = ["-l", "-c", command, "inchspace-runner", directoryURL.path]
+            process.arguments = ["-l", "-c", command, "inchspace-runner", directoryURL.path] + (python.map { [$0.path] } ?? [])
             process.currentDirectoryURL = directoryURL
             var environment = AppEnvironmentStore.shared.environment()
             environment["PATH"] = environment["PATH"].flatMap { $0.isEmpty ? nil : $0 }
@@ -259,10 +402,12 @@ final class RunnerStore: ObservableObject {
 
             let managed = ManagedRunnerProcess(
                 process: process,
+                launchMode: task.launchMode,
                 outputPipe: outputPipe,
                 errorPipe: errorPipe,
                 securityScopedURL: hasAccess ? directoryURL : nil
             )
+            if history.retaining.contains(id) { managed.tail = RunnerOutputTail() }
             processes[id] = managed
             process.terminationHandler = { [weak self] process in
                 Task { @MainActor [weak self] in
@@ -271,7 +416,7 @@ final class RunnerStore: ObservableObject {
             }
             try verifyDirectory(directoryURL)
             try process.run()
-            // Each stream has one reader. Wait for both to reach EOF before publishing the exit status.
+            managed.group = OwnedProcessGroup(process)
             managed.outputTask = readOutput(from: outputPipe, id: id, isError: false)
             managed.errorTask = readOutput(from: errorPipe, id: id, isError: true)
             snapshots[id]?.state = .running
@@ -279,11 +424,13 @@ final class RunnerStore: ObservableObject {
             snapshots[id]?.startedAt = Date()
             snapshots[id]?.lastExitCode = nil
             appendLog(id, "任务已开始运行。", isError: false)
+            updateMetricsSchedule()
             notifyTaskStarted(task)
         } catch {
             processes[id]?.finishAccess()
             processes[id] = nil
             snapshots[id]?.state = .failed
+            finishRun(id, result: .launchFailed, code: nil, attemptedAt: attemptedAt)
             appendLog(id, error.localizedDescription, isError: true)
             notifyTaskEnded(task, failed: true, sink: .shared)
             throw (error as? RunnerError) ?? RunnerError.processFailed(error.localizedDescription)
@@ -296,17 +443,28 @@ final class RunnerStore: ObservableObject {
 
     func stop(_ id: UUID) {
         pendingRestarts[id] = nil
-        requestTermination(id, logStop: true)
+        requestTermination(id)
     }
 
-    private func requestTermination(_ id: UUID, logStop: Bool = false) {
-        guard let managed = processes[id], managed.process.isRunning else { return }
-        let wasPaused = !managed.stopRequested && snapshots[id]?.state == .paused
+    private func requestTermination(_ id: UUID) {
+        guard let managed = processes[id], !managed.stopRequested, managed.isRunning else { return }
         managed.stopRequested = true
-        if logStop { appendLog(id, "正在停止任务…", isError: false) }
-        managed.process.terminate()
-        // A suspended process may need to run its TERM handler before it can exit.
-        if wasPaused && managed.process.isRunning { _ = managed.process.resume() }
+        if snapshots[id]?.state == .paused, managed.process.isRunning { _ = managed.process.resume() }
+        managed.signal(SIGTERM)
+        let deadline = ContinuousClock.now + terminationGrace
+        appendLog(id, "正在停止任务，若 \(terminationGrace.components.seconds) 秒内未退出将强制结束。", isError: false)
+        updateMetricsSchedule()
+        managed.terminationTask = Task { [weak self, weak managed] in
+            while let managed, managed.isRunning {
+                if ContinuousClock.now >= deadline {
+                    managed.signal(SIGKILL)
+                    self?.appendLog(id, "任务未及时响应，已请求强制结束。", isError: false)
+                    return
+                }
+                do { try await Task.sleep(until: min(.now + .milliseconds(100), deadline), clock: .continuous) }
+                catch { return }
+            }
+        }
     }
 
     func restart(_ id: UUID) {
@@ -314,7 +472,9 @@ final class RunnerStore: ObservableObject {
             start(id)
             return
         }
-        pendingRestarts[id] = tasks.first { $0.id == id }.map { PendingRestart(task: $0, directory: nil) }
+        guard let task = tasks.first(where: { $0.id == id }) else { return }
+        do { _ = try pythonEnvironment(for: task) } catch { present(error); return }
+        pendingRestarts[id] = PendingRestart(task: task, directory: nil)
         requestTermination(id)
     }
 
@@ -324,6 +484,7 @@ final class RunnerStore: ObservableObject {
         }
         let task = try uniqueTask(id)
         try validateLaunch(task)
+        _ = try pythonEnvironment(for: task)
         // Refuse a moved project before interrupting the user's running process.
         let url = try resolvedDirectory(for: task)
         let granted = url.startAccessingSecurityScopedResource()
@@ -341,12 +502,16 @@ final class RunnerStore: ObservableObject {
                 appendLog(id, "任务已继续。", isError: false)
             }
         } else if managed.process.suspend() {
-            snapshots[id]?.state = .paused
+            snapshots[id]?.markPaused()
             appendLog(id, "任务已暂停。", isError: false)
         }
+        updateMetricsSchedule()
     }
 
-    func clearLogs(_ id: UUID) { snapshots[id]?.logs.removeAll() }
+    func clearLogs(_ id: UUID) {
+        snapshots[id]?.clearLogs()
+        if processes[id]?.tail != nil { processes[id]?.tail = RunnerOutputTail() }
+    }
 
     func refreshLocalServices() async {
         do {
@@ -358,6 +523,7 @@ final class RunnerStore: ObservableObject {
     }
 
     func addManagedService(_ service: RunnerManagedService) {
+        if let loadError { present(loadError); return }
         guard !managedLocalServices.contains(where: { $0.id == service.id }) else { return }
         managedLocalServices.append(service)
         save()
@@ -409,11 +575,13 @@ final class RunnerStore: ObservableObject {
     }
 
     func addServer(_ server: RunnerServer) {
+        if let loadError { present(loadError); return }
         servers.append(server)
         save()
     }
 
     func deleteServer(_ id: UUID) {
+        guard servers.contains(where: { $0.id == id }) else { return }
         RunnerServerCredentialStore.deletePassword(for: id)
         serviceAttempts = serviceAttempts.filter { !$0.key.hasPrefix("\(id):") }
         servers.removeAll { $0.id == id }
@@ -498,70 +666,60 @@ final class RunnerStore: ObservableObject {
 
     private func readOutput(from pipe: Pipe, id: UUID, isError: Bool) -> Task<Void, Never> {
         Task.detached(priority: .utility) { [weak self] in
-            let handle = pipe.fileHandleForReading
-            var pending = Data()
-            while true {
-                // An idle pipe must not block other tasks' stdout or stderr readers.
-                let chunk: Data = await withCheckedContinuation { continuation in
-                    DispatchQueue.global(qos: .utility).async {
-                        continuation.resume(returning: handle.availableData)
-                    }
-                }
-                pending.append(chunk)
-                let end: Data.Index
-                if let newline = pending.lastIndex(where: { $0 == 10 || $0 == 13 }) {
-                    end = pending.index(after: newline)
-                } else if chunk.isEmpty || pending.count >= 16 * 1024 {
-                    end = pending.endIndex
-                } else {
-                    continue
-                }
-                let output = String(decoding: pending[..<end], as: UTF8.self)
-                pending.removeSubrange(..<end)
-                await self?.appendOutput(id, output, isError: isError)
-                if chunk.isEmpty { break }
+            await RunnerLogBuffer.read(from: pipe) { [weak self] output in
+                self?.appendOutput(id, output, isError: isError)
             }
         }
     }
 
     private func appendOutput(_ id: UUID, _ output: String, isError: Bool) {
+        processes[id]?.tail?.append(output)
+        let detectsConflict = PetAlertSink.shared.isEnabled(.portConflict)
+        let configuredPort = detectsConflict ? tasks.first(where: { $0.id == id })?.port : nil
+        var entries: [RunnerLogEntry] = []
         for line in output.split(whereSeparator: \Character.isNewline) {
             let message = String(line)
             if snapshots[id]?.detectedWebURL == nil, let url = RunnerWebAddress.detectedURL(in: message) {
                 snapshots[id]?.detectedWebURL = url
                 notifyServiceReady(id, url: url, sink: .shared)
             }
-            if PetAlertSink.shared.isEnabled(.portConflict), busyPortByTask[id] == nil,
-               let port = PetDeveloperSignals.portConflict(message, configured: tasks.first(where: { $0.id == id })?.port) {
+            if detectsConflict, busyPortByTask[id] == nil,
+               let port = PetDeveloperSignals.portConflict(message, configured: configuredPort) {
                 busyPortByTask[id] = port
             }
-            appendLog(id, message, isError: isError)
+            entries.append(RunnerLogEntry(timestamp: Date(), message: message, isError: isError))
         }
+        if !entries.isEmpty { snapshots[id]?.appendLogs(entries) }
     }
 
     private func appendLog(_ id: UUID, _ message: String, isError: Bool) {
-        snapshots[id, default: RunnerTaskSnapshot(id: id)].logs.append(
-            RunnerLogEntry(timestamp: Date(), message: message, isError: isError)
-        )
-        if let count = snapshots[id]?.logs.count, count > 4_000 {
-            snapshots[id]?.logs.removeFirst(count - 4_000)
-        }
+        snapshots[id]?.appendLogs([RunnerLogEntry(timestamp: Date(), message: message, isError: isError)])
     }
 
     private func processDidExit(_ task: RunnerTask, code: Int32) async {
         let id = task.id
         guard let managed = processes[id] else { return }
+        // Normally both streams drain immediately. A descendant might keep either pipe open.
+        let drainTimeout = Task {
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            managed.outputTask?.cancel()
+            managed.errorTask?.cancel()
+        }
         await managed.outputTask?.value
         await managed.errorTask?.value
+        drainTimeout.cancel()
+        if managed.isRunning { await managed.terminationTask?.value }
+        managed.terminationTask?.cancel()
         processes[id] = nil
+        updateMetricsSchedule()
         managed.finishAccess()
         snapshots[id]?.pid = nil
         snapshots[id]?.cpuPercent = 0
         snapshots[id]?.memoryBytes = 0
-        snapshots[id]?.lastExitCode = code
         snapshots[id]?.detectedWebURL = nil
         let failed = code != 0 && !managed.stopRequested
         snapshots[id]?.state = failed ? .failed : .stopped
+        finishRun(id, result: managed.stopRequested ? .stopped : failed ? .failed : .completed, code: code, output: managed.tail?.text)
         appendLog(id, failed ? "任务异常结束（代码 \(code)）。" : "任务已停止。", isError: failed)
         let port = busyPortByTask.removeValue(forKey: id)
         if !managed.stopRequested {
@@ -581,8 +739,18 @@ final class RunnerStore: ObservableObject {
         }
     }
 
-    private func startMetricsUpdates() {
-        metricsTask?.cancel()
+    private var runningPIDs: [UUID: Int32] {
+        processes.filter { snapshots[$0.key]?.state == .running && !$0.value.stopRequested }
+            .mapValues { $0.process.processIdentifier }
+    }
+
+    private func updateMetricsSchedule() {
+        guard !terminating, hasBootstrapped, !runningPIDs.isEmpty else {
+            metricsTask?.cancel()
+            metricsTask = nil
+            return
+        }
+        guard metricsTask == nil else { return }
         metricsTask = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.refreshMetrics()
@@ -592,19 +760,19 @@ final class RunnerStore: ObservableObject {
     }
 
     private func refreshMetrics() async {
-        let ids = processes.mapValues { $0.process.processIdentifier }
+        let ids = runningPIDs
         guard !ids.isEmpty else { return }
         let pidList = ids.values.map(String.init).joined(separator: ",")
         guard let result = try? await RunnerCommandExecutor.run(
             executable: "/bin/ps", arguments: ["-o", "pid=,%cpu=,rss=", "-p", pidList]
-        ) else { return }
+        ), !Task.isCancelled else { return }
         var metrics: [Int32: (Double, UInt64)] = [:]
         for row in result.output.split(separator: "\n") {
             let columns = row.split(whereSeparator: \Character.isWhitespace)
             guard columns.count >= 3, let pid = Int32(columns[0]), let cpu = Double(columns[1]), let rss = UInt64(columns[2]) else { continue }
             metrics[pid] = (cpu, rss * 1024)
         }
-        for (id, pid) in ids {
+        for (id, pid) in ids where snapshots[id]?.pid == pid && snapshots[id]?.state == .running {
             snapshots[id]?.cpuPercent = metrics[pid]?.0 ?? 0
             snapshots[id]?.memoryBytes = metrics[pid]?.1 ?? 0
         }
@@ -623,12 +791,14 @@ final class RunnerStore: ObservableObject {
     }
 
     private func saveGrouping(_ updated: RunnerLibrary) throws {
+        if let loadError { throw loadError }
         try persistence.save(updated)
         taskGroups = updated.taskGroups
         tasks = updated.tasks
     }
 
     private func save() {
+        if let loadError { present(loadError); return }
         do { try persistence.save(library) }
         catch { present(error) }
     }
@@ -651,19 +821,38 @@ struct RunnerPresentedError: Identifiable {
 
 private final class ManagedRunnerProcess: @unchecked Sendable {
     let process: Process
+    let launchMode: RunnerLaunchMode
+    var tail: RunnerOutputTail?
+    var group: OwnedProcessGroup?
     let outputPipe: Pipe
     let errorPipe: Pipe
     let securityScopedURL: URL?
     var outputTask: Task<Void, Never>?
     var errorTask: Task<Void, Never>?
+    var terminationTask: Task<Void, Never>?
     var stopRequested = false
 
-    init(process: Process, outputPipe: Pipe, errorPipe: Pipe, securityScopedURL: URL?) {
+    init(process: Process, launchMode: RunnerLaunchMode, outputPipe: Pipe, errorPipe: Pipe, securityScopedURL: URL?) {
         self.process = process
+        self.launchMode = launchMode
         self.outputPipe = outputPipe
         self.errorPipe = errorPipe
         self.securityScopedURL = securityScopedURL
     }
 
     func finishAccess() { securityScopedURL?.stopAccessingSecurityScopedResource() }
+
+    var isRunning: Bool { process.isRunning || group?.isRunning == true }
+
+    func signal(_ signal: Int32) {
+        if group?.send(signal) == true { return }
+        // An unverified group must never receive a signal, even if the launcher changes.
+        let pid = process.processIdentifier
+        if pid > 1, pid != getpid(), process.isRunning { _ = kill(pid, signal) }
+    }
+
+    deinit {
+        outputTask?.cancel()
+        errorTask?.cancel()
+    }
 }

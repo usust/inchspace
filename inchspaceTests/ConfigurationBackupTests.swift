@@ -111,7 +111,7 @@ final class ConfigurationBackupTests: XCTestCase {
 
     func testFutureVersionsWrongFormatAndSectionsAreRejected() throws {
         for (key, value) in [
-            ("schemaVersion", 2 as Any), ("format", "other" as Any),
+            ("schemaVersion", 3 as Any), ("format", "other" as Any),
             ("includedSections", ["library"] as Any),
             ("includedSections", ["library", "library"] as Any),
             ("includedSections", ["library", "preferences", "secrets"] as Any),
@@ -128,6 +128,52 @@ final class ConfigurationBackupTests: XCTestCase {
             }
             XCTAssertThrowsError(try ConfigurationBackup.decode(data))
         }
+    }
+
+    func testModularPayloadMustMatchDeclarationAndAllowlistedValues() throws {
+        let document = ConfigurationBackup(library: nil, preferences: nil,
+            layout: .init(pinnedTools: "terminal", overviewModules: OverviewModules().rawValue, showsFavorites: false),
+            tools: .init(archiveLayout: "icons", petSize: "large", bubbleSeconds: 22, chatSidebarVisible: true), appVersion: "test")
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: document.encoded()) as? [String: Any])
+        XCTAssertEqual(object["schemaVersion"] as? Int, 2)
+        XCTAssertEqual(object["includedSections"] as? [String], ["layout", "tools"])
+        let payload = try XCTUnwrap(object["payload"] as? [String: Any])
+        XCTAssertEqual(Set(payload.keys), ["layout", "tools"])
+        for included in [[], ["layout"], ["layout", "tools", "tools"], ["layout", "tools", "credentials"]] {
+            XCTAssertThrowsError(try ConfigurationBackup.decode(mutate(document) { $0["includedSections"] = included }))
+        }
+        XCTAssertThrowsError(try ConfigurationBackup.decode(mutate(document) { $0["schemaVersion"] = 1 }))
+        for (section, field, value) in [("tools", "bubbleSeconds", -1 as Any), ("tools", "archiveLayout", "other" as Any),
+                                         ("layout", "pinnedTools", "terminal,terminal" as Any), ("layout", "overviewModules", "bad" as Any)] {
+            let data = try mutate(document) { json in
+                var modified = payload
+                var details = modified[section] as! [String: Any]
+                details[field] = value
+                modified[section] = details
+                json["payload"] = modified
+            }
+            XCTAssertThrowsError(try ConfigurationBackup.decode(data))
+        }
+        for url in ["https://user:demo@example.test", "https://example.test?access_token=demo", "https://example.test/#/login?code=demo"] {
+            XCTAssertThrowsError(try backup(LaunchpadLibrary(items: [website(url: url)])).encoded())
+        }
+    }
+
+    func testImportedIconURLsFollowTheExportRules() throws {
+        let invalid = "https://example.test/picture.png?api_key=demo"
+        let data = try mutate(backup()) { object in
+            var payload = object["payload"] as! [String: Any]
+            var library = payload["library"] as! [String: Any]
+            var items = library["items"] as! [[String: Any]]
+            items[0]["iconReference"] = invalid
+            library["items"] = items
+            payload["library"] = library
+            object["payload"] = payload
+        }
+        let decoded = try ConfigurationBackup.decode(data)
+        XCTAssertNil(decoded.library.items.first?.iconReference)
+        XCTAssertFalse(String(decoding: try decoded.encoded(), as: UTF8.self).contains("api_key"))
+        XCTAssertEqual(ConfigurationBackup.portableIcon("https://example.test/image?v=2"), "https://example.test/image?v=2")
     }
 
     func testDuplicateIDsAndTargetsAreRejected() throws {
@@ -241,5 +287,30 @@ final class ConfigurationBackupTests: XCTestCase {
         let fifo = folder.appendingPathComponent("fifo")
         XCTAssertEqual(mkfifo(fifo.path, 0o600), 0)
         XCTAssertThrowsError(try ConfigurationBackup.read(from: fifo))
+    }
+
+    func testExportsAndRecoveryCopiesArePrivateAndAtomicallyReplaceOlderFiles() throws {
+        let manager = FileManager.default
+        let folder = manager.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: folder) }
+        let url = folder.appending(path: "备份.inchspacebackup")
+        let oldLink = folder.appending(path: "prior")
+        let prior = backup()
+        try prior.write(to: url)
+        var info = stat()
+        XCTAssertEqual(lstat(url.path, &info), 0)
+        XCTAssertEqual(info.st_mode & 0o777, 0o600)
+        try manager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path)
+        try manager.linkItem(at: url, to: oldLink)
+
+        let updated = backup(groupedLibrary())
+        try ConfigurationBackup.writeData(updated.encoded(), to: url)
+        XCTAssertEqual(lstat(url.path, &info), 0)
+        XCTAssertEqual(info.st_mode & 0o777, 0o600)
+        XCTAssertEqual(try ConfigurationBackup.read(from: url).library, updated.library)
+        XCTAssertEqual(try ConfigurationBackup.read(from: oldLink).library, prior.library)
+        XCTAssertThrowsError(try updated.write(to: folder))
+        XCTAssertEqual(try manager.contentsOfDirectory(atPath: folder.path).count, 2)
     }
 }

@@ -3,7 +3,7 @@ import Network
 
 nonisolated enum BitwardenError: LocalizedError, Equatable {
     case notInstalled, invalidInput, invalidServer, command, timeout, tooLarge, locked, invalidResponse, changed, restricted, noPassword
-    case login, unlock, authentication, copy
+    case login, unlock, authentication, copy, keychain
 
     var errorDescription: String? {
         switch self {
@@ -22,13 +22,15 @@ nonisolated enum BitwardenError: LocalizedError, Equatable {
         case .unlock: "未能解锁，请检查主密码。如果登录已失效，请重新登录。"
         case .authentication: "未完成 Mac 身份验证，没有显示或复制密码。"
         case .copy: "未能写入剪贴板，请重试。"
+        case .keychain: "无法访问本机钥匙串。可手动解锁，稍后再开启自动解锁。"
         }
     }
 }
 
-nonisolated struct BitwardenAccount: Equatable, Sendable {
+nonisolated struct BitwardenAccount: Equatable, Codable, Sendable {
     let email: String
     let server: String
+    var userID: String? = nil
 }
 
 /// The local workspace and chat card retain only this summary, never a raw CLI item.
@@ -65,16 +67,27 @@ protocol BitwardenVault {
     func logout() async throws
 }
 
+@MainActor protocol BitwardenRestorableVault: BitwardenVault {
+    var hasRememberedSession: Bool { get }
+    func restoreSession(for account: BitwardenAccount) async throws -> Bool
+    func rememberSession(_ enabled: Bool, for account: BitwardenAccount) async throws
+    func endApplicationSession()
+}
+
 @MainActor
-final class BitwardenCLI: BitwardenVault {
-    static let shared = BitwardenCLI()
+final class BitwardenCLI: BitwardenRestorableVault {
+    static let shared = BitwardenCLI(memory: BitwardenSessionMemory())
     private let configuration: () throws -> BitwardenLoginConfiguration
+    private let memory: BitwardenSessionMemory?
+    private var identity: BitwardenAccount?
     private var client: BitwardenProcess?
     private var session: String?
     private var pendingLock: Task<Void, Never>?
     private var generation = 0
 
-    init(configuration: @escaping () throws -> BitwardenLoginConfiguration = BitwardenLoginConfiguration.installed) {
+    init(memory: BitwardenSessionMemory? = nil,
+         configuration: @escaping () throws -> BitwardenLoginConfiguration = BitwardenLoginConfiguration.installed) {
+        self.memory = memory
         self.configuration = configuration
     }
 
@@ -82,26 +95,74 @@ final class BitwardenCLI: BitwardenVault {
         let status: String
         let userEmail: String?
         let serverUrl: String?
+        let userId: String?
+
+        var account: BitwardenAccount? {
+            guard let email = userEmail, !email.isEmpty else { return nil }
+            return BitwardenAccount(email: email, server: serverUrl ?? "https://bitwarden.com", userID: userId)
+        }
     }
 
     func account() async throws -> BitwardenAccount? {
         await pendingLock?.value
         try Task.checkCancellation()
+        let version = generation
         let process = BitwardenProcess(configuration: try configuration())
         let data = try await process.run(["status"])
         guard let status = try? JSONDecoder().decode(Status.self, from: data) else { throw BitwardenError.invalidResponse }
         try Task.checkCancellation()
+        guard version == generation else { throw CancellationError() }
         client = process
-        // A status check never trusts or reuses an old in-memory BW_SESSION. The user
-        // must explicitly unlock this app session after every account check.
+        // An account check on its own never authorizes a read.
         session = nil
+        identity = nil
         switch status.status {
-        case "unauthenticated": return nil
+        case "unauthenticated":
+            memory?.forget()
+            return nil
         case "locked", "unlocked":
-            guard let email = status.userEmail, !email.isEmpty else { throw BitwardenError.invalidResponse }
-            // Never treat a reported unlocked state as local authorization.
-            return .init(email: email, server: status.serverUrl ?? "https://bitwarden.com")
+            guard let account = status.account else { throw BitwardenError.invalidResponse }
+            identity = account
+            return account
         default: throw BitwardenError.invalidResponse
+        }
+    }
+
+    private static func validSession(_ key: String) -> Bool {
+        guard key.utf8.count <= 256, let bytes = Data(base64Encoded: key) else { return false }
+        return [32, 64].contains(bytes.count)
+    }
+
+    var hasRememberedSession: Bool { memory?.enabled == true }
+
+    func restoreSession(for account: BitwardenAccount) async throws -> Bool {
+        guard let client, let memory, identity == account, session == nil else { return false }
+        let version = generation
+        guard let key = try await memory.load(for: account) else { return false }
+        guard version == generation, identity == account else { throw CancellationError() }
+        guard Self.validSession(key) else { memory.forget(); return false }
+        // Verify the saved, app-issued grant with the official CLI before exposing a ready UI.
+        let data = try await client.run(["status"], session: key)
+        try Task.checkCancellation()
+        guard version == generation, memory.enabled, identity == account else { throw CancellationError() }
+        guard let status = try? JSONDecoder().decode(Status.self, from: data),
+              status.status == "unlocked", status.account == account else {
+            memory.forget()
+            return false
+        }
+        session = key
+        return true
+    }
+
+    func rememberSession(_ enabled: Bool, for account: BitwardenAccount) async throws {
+        guard let memory else { throw BitwardenError.keychain }
+        if !enabled { try await memory.forget()?.value; return }
+        guard let session, identity == account else { throw BitwardenError.locked }
+        let version = generation
+        try await memory.remember(session, for: account)
+        guard version == generation, self.session == session else {
+            memory.forget()
+            throw CancellationError()
         }
     }
 
@@ -124,9 +185,7 @@ final class BitwardenCLI: BitwardenVault {
         do {
             let raw = try await client.run(["unlock", "--raw", "--passwordfile", "/dev/stdin"], input: masterPassword)
             let key = String(decoding: raw, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard key.utf8.count <= 256, let bytes = Data(base64Encoded: key), [32, 64].contains(bytes.count) else {
-                throw BitwardenError.invalidResponse
-            }
+            guard Self.validSession(key) else { throw BitwardenError.invalidResponse }
             try Task.checkCancellation()
             guard version == generation else { throw CancellationError() }
             session = key
@@ -178,10 +237,20 @@ final class BitwardenCLI: BitwardenVault {
 
     func lock() {
         generation &+= 1
-        guard let client, session != nil else { return }
+        let shouldLock = session != nil || hasRememberedSession
+        memory?.forget()
+        guard let client, shouldLock else { return }
         session = nil
         // Drop local access synchronously. Don't let a delayed CLI lock revoke the next unlock.
         pendingLock = Task { _ = try? await client.run(["lock", "--quiet"]) }
+    }
+
+    func endApplicationSession() {
+        guard hasRememberedSession else { lock(); return }
+        generation &+= 1
+        session = nil
+        identity = nil
+        client = nil
     }
 
     func logout() async throws {

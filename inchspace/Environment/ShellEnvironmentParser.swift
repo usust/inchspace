@@ -27,7 +27,8 @@ nonisolated enum ShellEnvironmentParser {
         _ content: String,
         inheritedEnvironment: [String: String] = ProcessInfo.processInfo.environment,
         managedStartMarker: String = EnvironmentVariableService.managedStartMarker,
-        managedEndMarker: String = EnvironmentVariableService.managedEndMarker
+        managedEndMarker: String = EnvironmentVariableService.managedEndMarker,
+        onReference: (String, String) -> Void = { _, _ in }
     ) -> ParsedShellEnvironment {
         let newline = content.contains("\r\n") ? "\r\n" : "\n"
         let lines = content.components(separatedBy: newline)
@@ -37,6 +38,10 @@ nonisolated enum ShellEnvironmentParser {
         var values = inheritedEnvironment
         var insideManagedBlock = false
         var pathExportNames = Set<String>()
+
+        func expandedValue(_ raw: String, for name: String) -> String {
+            decode(raw, environment: values) { dependency in onReference(dependency, name) }
+        }
 
         for line in lines {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
@@ -67,7 +72,7 @@ nonisolated enum ShellEnvironmentParser {
                     declaredNames.insert(assignment.name)
                     definitions.append(ParsedEnvironmentDefinition(
                         name: assignment.name,
-                        value: decode(assignment.rawValue, environment: values),
+                        value: expandedValue(assignment.rawValue, for: assignment.name),
                         rawValue: assignment.rawValue,
                         assignmentLineIndex: index,
                         exportLineIndex: nil,
@@ -82,7 +87,7 @@ nonisolated enum ShellEnvironmentParser {
 
             if let assignment = assignment(in: line) {
                 declaredNames.insert(assignment.name)
-                let value = decode(assignment.rawValue, environment: values)
+                let value = expandedValue(assignment.rawValue, for: assignment.name)
                 values[assignment.name] = value
                 if assignment.exported {
                     definitions.append(ParsedEnvironmentDefinition(
@@ -107,7 +112,7 @@ nonisolated enum ShellEnvironmentParser {
                     guard let assignment = pending[name] else { continue }
                     definitions.append(ParsedEnvironmentDefinition(
                         name: name,
-                        value: decode(assignment.rawValue, environment: values),
+                        value: expandedValue(assignment.rawValue, for: name),
                         rawValue: assignment.rawValue,
                         assignmentLineIndex: assignment.line,
                         exportLineIndex: index,
@@ -185,7 +190,8 @@ nonisolated enum ShellEnvironmentParser {
         return line
     }
 
-    private static func decode(_ rawValue: String, environment: [String: String], expandsVariables: Bool = true) -> String {
+    private static func decode(_ rawValue: String, environment: [String: String], expandsVariables: Bool = true,
+                               onReference: (String) -> Void = { _ in }) -> String {
         let input = rawValue.trimmingCharacters(in: .whitespaces)
         var value = ""
         var index = input.startIndex
@@ -213,7 +219,9 @@ nonisolated enum ShellEnvironmentParser {
                 if next < input.endIndex, input[next] == "{" {
                     let nameStart = input.index(after: next)
                     if let close = input[nameStart...].firstIndex(of: "}") {
-                        value += environment[String(input[nameStart..<close])] ?? ""
+                        let name = String(input[nameStart..<close])
+                        onReference(name)
+                        value += environment[name] ?? ""
                         index = input.index(after: close)
                         continue
                     }
@@ -224,7 +232,9 @@ nonisolated enum ShellEnvironmentParser {
                     end = input.index(after: end)
                 }
                 if end > next {
-                    value += environment[String(input[next..<end])] ?? ""
+                    let name = String(input[next..<end])
+                    onReference(name)
+                    value += environment[name] ?? ""
                     index = end
                     continue
                 }

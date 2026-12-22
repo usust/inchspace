@@ -1,10 +1,31 @@
 import AppKit
+import Carbon.HIToolbox
 import Translation
 import XCTest
 @testable import inchspace
 
 @MainActor
 final class ScreenTranslationTests: XCTestCase {
+    func testTranslationShortcutPersistsAndConflictsLeavePreviousValueIntact() throws {
+        let suite = "translation-hotkeys-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let controller = ScreenTranslationController(defaults: defaults)
+        let original = TranslationShortcuts()
+        XCTAssertEqual(controller.shortcuts, original)
+        let new = AppGlobalShortcut(keyCode: UInt32(kVK_ANSI_B), modifiers: UInt32(controlKey | optionKey), keyLabel: "B")
+        XCTAssertNil(controller.setShortcut(new, for: .capture, global: .defaultShortcut))
+        for conflict in [AppGlobalShortcut.defaultShortcut, original.selection,
+                         AppGlobalShortcut(keyCode: UInt32(kVK_ANSI_L), modifiers: UInt32(cmdKey | shiftKey), keyLabel: "L"),
+                         AppGlobalShortcut(keyCode: UInt32(kVK_ANSI_X), modifiers: UInt32(shiftKey), keyLabel: "X")] {
+            XCTAssertNotNil(controller.setShortcut(conflict, for: .capture, global: .defaultShortcut))
+        }
+        let reopened = ScreenTranslationController(defaults: defaults)
+        XCTAssertEqual(reopened.shortcuts.capture, new)
+        XCTAssertEqual(reopened.shortcuts.selection, original.selection)
+        XCTAssertNotNil(reopened.setShortcut(new, for: .selection, global: .defaultShortcut))
+    }
+
     func testScreenshotRecognizesEnglishAtItsOriginalPositionAndMatchesUnorderedTranslations() async throws {
         let size = NSSize(width: 720, height: 320)
         let fixture = NSImage(size: size, flipped: false) { rect in

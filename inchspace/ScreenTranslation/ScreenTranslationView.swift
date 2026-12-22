@@ -9,14 +9,17 @@ struct ScreenTranslationView: WorkspacePage {
         AppPage(.form) {
             AppCard {
                 VStack(alignment: .leading, spacing: 12) {
-                    shortcut("截图快捷键", ScreenTranslationController.captureShortcut.displayName, available: controller.captureKeyAvailable)
+                    shortcut("截图快捷键", controller.shortcuts.capture.displayName, available: controller.captureKeyAvailable)
                     Divider()
-                    shortcut("划词快捷键", ScreenTranslationController.selectionShortcut.displayName, available: controller.selectionKeyAvailable)
+                    shortcut("划词快捷键", controller.shortcuts.selection.displayName, available: controller.selectionKeyAvailable)
                     Divider()
                     if let job = controller.latest {
                         TranslationSummary(job: job, show: controller.reopen)
                     } else { LabeledContent("上次结果", value: "尚无翻译") }
                 }
+            }
+            if !controller.captureKeyAvailable || !controller.selectionKeyAvailable {
+                AppBanner("快捷键被占用，仍可打开图片或粘贴内容翻译。", severity: .warning, actionTitle: "修改快捷键") { openShortcutSettings() }
             }
             HStack {
                 Button("打开图片…", systemImage: "photo", action: controller.openImage)
@@ -34,6 +37,7 @@ struct ScreenTranslationView: WorkspacePage {
         }
         .appWindowToolbar(.screenTranslation, subtitle: "英语 → 简体中文") {
             if controller.isCapturing { ProgressView("请框选英文，按 Esc 取消").controlSize(.small) }
+            Button("修改快捷键", systemImage: "keyboard", action: openShortcutSettings).help("查看或修改截图和划词快捷键")
             Button("开始截图", systemImage: "camera.viewfinder", action: controller.capture)
                 .appPrimaryToolbarAction().disabled(controller.isCapturing)
                 .help(controller.isCapturing ? "请先完成或取消当前截图" : "框选屏幕上的英文")
@@ -46,6 +50,10 @@ struct ScreenTranslationView: WorkspacePage {
                 AppCommand("粘贴翻译", action: controller.translateClipboard)
             }
         }
+    }
+
+    private func openShortcutSettings() {
+        NotificationCenter.default.post(name: .inchspaceOpenSettings, object: nil, userInfo: ["tab": SettingsTab.general.rawValue])
     }
 
     private func shortcut(_ title: String, _ keys: String, available: Bool) -> some View {

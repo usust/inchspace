@@ -4,7 +4,6 @@ struct AIChatModelPicker: View {
     let store: AIChatStore
     let chat: AIChatSession
     @ObservedObject var settings: TerminalAISettings
-    var compact = false
     @State private var presented = false
     @State private var hovered = false
     @State private var pending: AIChatModel?
@@ -18,7 +17,6 @@ struct AIChatModelPicker: View {
                 if let model {
                     Image(systemName: model.isLocal ? "desktopcomputer" : "cloud")
                         .foregroundStyle(.secondary)
-                    if !compact { Text(model.providerName).foregroundStyle(.secondary).lineLimit(1) }
                     Text(model.name).fontWeight(.medium).truncationMode(.middle)
                 } else {
                     Image(systemName: "cpu")
@@ -26,7 +24,7 @@ struct AIChatModelPicker: View {
                 }
                 Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
             }
-            .font(compact ? .callout : .body).lineLimit(1)
+            .font(.callout).lineLimit(1)
             .padding(.horizontal, 8).frame(height: 28)
             .background(hovered || presented ? AppTokens.surfaceHover : .clear, in: .rect(cornerRadius: AppTokens.radiusControl))
             .contentShape(Rectangle())
@@ -36,10 +34,10 @@ struct AIChatModelPicker: View {
         .onChange(of: chat.toolsLocked) { _, locked in
             if locked { presented = false; pending = nil }
         }
-        .frame(maxWidth: compact ? 232 : 282, alignment: compact ? .leading : .trailing)
+        .frame(maxWidth: 232, alignment: .leading)
         .help(model.map { "\($0.label) · \($0.name)\n\($0.address)" } ?? "选择模型")
-        .accessibilityIdentifier(compact ? "aiChat.inputModel" : "aiChat.model")
-        .popover(isPresented: $presented, arrowEdge: compact ? .top : .bottom) {
+        .accessibilityIdentifier("aiChat.inputModel")
+        .popover(isPresented: $presented, arrowEdge: .top) {
             AIChatModelList(store: store, chat: chat, settings: settings, close: { presented = false }) { model in
                 presented = false
                 pending = model

@@ -11,6 +11,7 @@ nonisolated final class EnvironmentVariableService {
     private let processEnvironment: [String: String]
     private let updatesEnvironmentStore: Bool
     private(set) var scanIssues: [EnvironmentScanIssue] = []
+    private(set) var dependentNames: [String: Set<String>] = [:]
     private var declaredNames = Set<String>()
 
     init(
@@ -41,6 +42,7 @@ nonisolated final class EnvironmentVariableService {
 
     func listEnvironmentVariables() -> [EnvironmentVariable] {
         scanIssues = []
+        dependentNames = [:]
         declaredNames = Set(processEnvironment.keys)
         var grouped: [String: [EnvironmentVariableSource]] = [:]
         for (name, value) in processEnvironment {
@@ -62,9 +64,14 @@ nonisolated final class EnvironmentVariableService {
                 scanIssues.append(EnvironmentScanIssue(fileURL: url, message: error.localizedDescription))
                 continue
             }
-            let parsed = ShellEnvironmentParser.parse(content, inheritedEnvironment: inherited)
+            let parsed = ShellEnvironmentParser.parse(content, inheritedEnvironment: inherited) { dependency, name in
+                dependentNames[dependency, default: []].insert(name)
+            }
             declaredNames.formUnion(parsed.declaredNames)
             for definition in parsed.definitions {
+                if definition.isEnabled, definition.isExportedToPath {
+                    dependentNames[definition.name, default: []].insert("PATH")
+                }
                 let source = EnvironmentVariableSource(
                     fileURL: url,
                     displayName: "~/\(url.lastPathComponent)",
@@ -144,7 +151,8 @@ nonisolated final class EnvironmentVariableService {
                     inherit(parsed, into: &environment)
                 }
             }
-            let parsed = ShellEnvironmentParser.parse(try read(url), inheritedEnvironment: environment)
+            let original = try read(url)
+            let parsed = ShellEnvironmentParser.parse(original, inheritedEnvironment: environment)
             let byName = Dictionary(grouping: parsed.definitions, by: \.name)
             var occupied = parsed.declaredNames.union(processEnvironment.keys)
             var additions: [String] = [], skipped: [String: String] = [:]
@@ -173,7 +181,7 @@ nonisolated final class EnvironmentVariableService {
             for path in pathExports {
                 lines = updatingPathExport(in: lines, name: path.name, enabled: path.enabled, remembersDisabledState: !path.enabled)
             }
-            try write(lines.joined(separator: parsed.newline), to: url)
+            try write(lines.joined(separator: parsed.newline), to: url, replacing: original)
             if updatesEnvironmentStore {
                 for (name, copy) in copies where skipped[name] == nil { AppEnvironmentStore.shared.restore(copy) }
             }
@@ -191,21 +199,37 @@ nonisolated final class EnvironmentVariableService {
         try updateEnvironmentVariable(name: name, value: value, destination: destination, exportToPath: exportToPath)
     }
 
+    func writePreview(existing: EnvironmentVariable?, destination: URL?) -> EnvironmentWritePreview {
+        let definitions = existing?.sources.filter { $0.fileURL != nil } ?? []
+        let active = definitions.filter(\.isEnabled).compactMap(\.fileURL)
+        let target = destination ?? active.last ?? homeDirectory.appending(path: ".zprofile")
+        let effective = shellConfigURLs.last { active.contains($0) || $0 == target } ?? target
+        return EnvironmentWritePreview(target: target, definitions: definitions, effectiveFile: effective)
+    }
+
+    /// Only return a literal command for one recognized source. Saving never sends input to a terminal.
+    func reloadCommand(for url: URL) -> String? {
+        guard url.isFileURL, shellConfigURLs.contains(url), let source = try? validatedWritableURL(url),
+              (try? source.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+              fileManager.isReadableFile(atPath: source.path) else { return nil }
+        return "source ~/" + url.lastPathComponent
+    }
+
     @discardableResult
     func updateEnvironmentVariable(
         name: String,
         value: String,
         destination: URL? = nil,
-        exportToPath: Bool? = nil
+        exportToPath: Bool? = nil,
+        expected: EnvironmentWritePreview? = nil
     ) throws -> EnvironmentVariable {
         guard Self.isValidVariableName(name) else { throw EnvironmentServiceError.invalidVariableName }
-        let existing = getEnvironmentVariable(name)
-        let existingSource = existing?.sources.last(where: { !$0.isProcessEnvironment && $0.isEnabled })
-        let requestedTarget = destination ?? existingSource?.fileURL ?? homeDirectory.appending(path: ".zprofile")
         let target = try Self.writeLock.withLock {
-            let target = try validatedWritableURL(requestedTarget)
+            let preview = writePreview(existing: getEnvironmentVariable(name), destination: destination)
+            if let expected, expected != preview { throw EnvironmentServiceError.changedSource }
+            let target = try validatedWritableURL(preview.target)
             let content = try readIfPresent(target)
-            try write(upserting(name: name, value: value, exportToPath: exportToPath, in: content), to: target)
+            try write(upserting(name: name, value: value, exportToPath: exportToPath, in: content), to: target, replacing: content)
             return target
         }
         if updatesEnvironmentStore { AppEnvironmentStore.shared.restore(name) }
@@ -267,7 +291,7 @@ nonisolated final class EnvironmentVariableService {
         }
         if change == .delete { lines = removingEmptyManagedBlock(from: lines) }
         let updated = lines.joined(separator: parsed.newline)
-        if updated != original { try write(updated, to: url) }
+        if updated != original { try write(updated, to: url, replacing: original) }
         if change == .enable, updatesEnvironmentStore { names.forEach(AppEnvironmentStore.shared.restore) }
     }
 
@@ -275,7 +299,8 @@ nonisolated final class EnvironmentVariableService {
         Self.writeLock.lock()
         defer { Self.writeLock.unlock() }
         let url = try validatedWritableURL(requestedURL)
-        let parsed = ShellEnvironmentParser.parse(try readIfPresent(url), inheritedEnvironment: processEnvironment)
+        let original = try readIfPresent(url)
+        let parsed = ShellEnvironmentParser.parse(original, inheritedEnvironment: processEnvironment)
         let existing = Dictionary(grouping: parsed.definitions, by: \.name)
         var lines = parsed.lines
         var redundant = Set<Int>(), seen = Set<String>(), newLines: [String] = []
@@ -291,7 +316,7 @@ nonisolated final class EnvironmentVariableService {
         }
         lines = lines.enumerated().compactMap { redundant.contains($0.offset) ? nil : $0.element }
         if !newLines.isEmpty { lines = updatingManagedBlock(in: lines, adding: newLines) }
-        try write(lines.joined(separator: parsed.newline), to: url)
+        try write(lines.joined(separator: parsed.newline), to: url, replacing: original)
         if updatesEnvironmentStore { seen.forEach(AppEnvironmentStore.shared.restore) }
     }
 
@@ -354,10 +379,10 @@ nonisolated final class EnvironmentVariableService {
         return result
     }
 
-    func savePathEntries(_ entries: [EnvironmentPathEntry], destination: URL? = nil) throws {
+    func savePathEntries(_ entries: [EnvironmentPathEntry], destination: URL? = nil, expected: EnvironmentWritePreview? = nil) throws {
         var seen = Set<String>()
         let paths = entries.map(\.path).filter { seen.insert(normalizePath($0)).inserted }
-        _ = try updateEnvironmentVariable(name: "PATH", value: paths.joined(separator: ":"), destination: destination)
+        _ = try updateEnvironmentVariable(name: "PATH", value: paths.joined(separator: ":"), destination: destination, expected: expected)
     }
 
     var shellConfigURLs: [URL] {
@@ -376,7 +401,7 @@ nonisolated final class EnvironmentVariableService {
         fileManager.fileExists(atPath: url.path) ? try read(url) : ""
     }
 
-    private func write(_ content: String, to url: URL) throws {
+    private func write(_ content: String, to url: URL, replacing expected: String? = nil) throws {
         let data = Data(content.utf8)
         let validationURL = fileManager.temporaryDirectory.appending(path: "inchspace-env-\(UUID().uuidString)")
         defer { try? fileManager.removeItem(at: validationURL) }
@@ -385,6 +410,7 @@ nonisolated final class EnvironmentVariableService {
             throw EnvironmentServiceError.invalidConfiguration(url)
         }
         try fileManager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if let expected, try !readIfPresent(url).utf8.elementsEqual(expected.utf8) { throw EnvironmentServiceError.changedSource }
         try data.write(to: url, options: .atomic)
     }
 

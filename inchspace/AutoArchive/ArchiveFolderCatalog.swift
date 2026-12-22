@@ -27,20 +27,21 @@ nonisolated struct ArchiveFolderCatalog: Sendable {
     var folders: [Folder]
 
     /// Reads each folder's direct files once. `records` supplies topics found by earlier reviews.
-    static func build(root: URL, folders paths: [String], records: [String: ArchiveFileRecord], limit: Int = 600) -> ArchiveFolderCatalog {
+    static func build(root: URL, folders paths: [String], records: [String: ArchiveFileRecord], limit: Int = 600,
+                      configuration: ArchiveConfiguration = .init()) -> ArchiveFolderCatalog {
         var topicsByFolder: [String: [String: Int]] = [:]
         let prefix = root.path + "/"
         for record in records.values where record.path.hasPrefix(prefix) && !record.topic.isEmpty {
+            let url = URL(fileURLWithPath: record.path)
+            guard !configuration.excludesFile(url, size: record.size), configuration.exclusionCount == 0 || configuration.permitsSample(url) else { continue }
             let folder = (String(record.path.dropFirst(prefix.count)) as NSString).deletingLastPathComponent
             topicsByFolder[folder, default: [:]][record.topic, default: 0] += 1
         }
         var result: [Folder] = []
         for path in ([""] + paths).prefix(limit) {
             let url = path.isEmpty ? root : root.appendingPathComponent(path, isDirectory: true)
-            let entries = (try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: [.isRegularFileKey],
-                                                                         options: [.skipsHiddenFiles])) ?? []
-            let files = entries.filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
-                .map(\.lastPathComponent).sorted()
+            guard !configuration.excludesLocation(url) else { continue }
+            let files = ArchiveStructureAudit.directFiles(url, configuration: configuration)
             var extensions: [String: Int] = [:]
             for name in files { extensions[(name as NSString).pathExtension.lowercased(), default: 0] += 1 }
             let topics = (topicsByFolder[path] ?? [:]).sorted { ($1.value, $0.key) < ($0.value, $1.key) }.map(\.key)

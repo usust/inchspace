@@ -6,17 +6,28 @@ protocol FileSyncTransport: AnyObject {
     func connect(server: Server, credential: SSHCredential?) async throws -> String
     func trust(_ request: PendingHostTrust) throws
     func synchronize(_ task: FileSyncTask, to destination: URL, cancellation: CancellableProcess) async throws -> String
+    func previewChanges(_ task: FileSyncTask, to destination: URL) async throws -> FileSyncPreview
     func watch(_ task: FileSyncTask, session: FileSyncWatchSession) throws -> AsyncThrowingStream<FileSyncWatchEvent, Error>
     func disconnect()
+}
+
+extension FileSyncTransport {
+    // An implementation without an explicit dry run must never fall back to a real transfer.
+    func previewChanges(_ task: FileSyncTask, to destination: URL) async throws -> FileSyncPreview {
+        throw RemoteFileError.processFailed("当前连接不支持变更预览。")
+    }
 }
 
 extension RemoteFileService: FileSyncTransport {}
 
 @MainActor
 final class FileSyncStore: ObservableObject {
+    private static let unreadableTasks = "无法读取同步任务，已保留原文件。请检查文件权限或恢复配置后重新打开应用。"
+    private(set) var loadFailed = false
     @Published private(set) var tasks: [FileSyncTask] = []
     @Published private(set) var running: Set<UUID> = []
     @Published private(set) var watchStatus: [UUID: String] = [:]
+    @Published private(set) var watchFailures: [UUID: String] = [:]
     @Published var errorMessage: String?
     @Published var showsEditor = false
     @Published var requestedServerID: UUID?
@@ -30,6 +41,8 @@ final class FileSyncStore: ObservableObject {
     private var trustTaskID: UUID?
     private var trustTarget: FileSyncTransferTarget?
     private var manager: ServerManager?
+    private enum Lifecycle { case active, checkingTermination, terminating }
+    private var lifecycle = Lifecycle.active
     private var timer: AnyCancellable?
     private var workers: [UUID: Task<Void, Error>] = [:]
     private(set) var transferIDs: [UUID: UUID] = [:]
@@ -42,35 +55,93 @@ final class FileSyncStore: ObservableObject {
     private var retryCounts: [UUID: Int] = [:]
     private var needsFollowup: Set<UUID> = []
     private let fileURL: URL
+    let history: FileSyncHistory
     private let alerts: PetAlertSink?
     private let transport: @MainActor (String) -> any FileSyncTransport
 
-    init(fileURL: URL? = nil, alerts: PetAlertSink? = nil,
+    init(fileURL: URL? = nil, alerts: PetAlertSink? = nil, historyRoot: URL? = nil,
          transport: @escaping @MainActor (String) -> any FileSyncTransport = { RemoteFileService(controlSuffix: $0) }) {
         self.alerts = alerts
         self.transport = transport
         self.fileURL = fileURL ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("vip.lylab.inchspace/file-sync.json")
+        self.history = FileSyncHistory(root: historyRoot ?? self.fileURL.deletingLastPathComponent()
+            .appending(path: "SyncVersions", directoryHint: .isDirectory))
         do {
-            if FileManager.default.fileExists(atPath: self.fileURL.path) {
-                tasks = try JSONDecoder().decode([FileSyncTask].self, from: Data(contentsOf: self.fileURL))
-            }
-        } catch { errorMessage = "无法读取同步任务：\(error.localizedDescription)" }
+            tasks = try JSONDecoder().decode([FileSyncTask].self, from: Data(contentsOf: self.fileURL))
+        } catch CocoaError.fileReadNoSuchFile {
+            // The first save creates the library. All other read failures must preserve it.
+        } catch {
+            loadFailed = true
+            errorMessage = Self.unreadableTasks
+        }
     }
 
     func start(manager: ServerManager) {
-        guard timer == nil else { return }
+        guard lifecycle != .terminating, timer == nil else { return }
         self.manager = manager
         timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect().sink { [weak self] _ in self?.tick() }
         tick()
     }
 
-    func isReady(for manager: ServerManager) -> Bool { self.manager === manager }
+    func isReady(for manager: ServerManager) -> Bool { lifecycle == .active && self.manager === manager }
+
+    /// Freeze new transfers before counting outstanding operations. Leave running
+    /// transfers and watch streams intact while the user can still cancel Quit.
+    func beginTerminationCheck() {
+        guard lifecycle == .active else { return }
+        lifecycle = .checkingTermination
+    }
+
+    func cancelTerminationCheck() {
+        guard lifecycle == .checkingTermination else { return }
+        lifecycle = .active
+        // A realtime change can arrive well before the next scheduled check.
+        // A still-running transfer will consume its own follow-up on completion.
+        for id in needsFollowup.subtracting(running) { resumeFollowup(id) }
+        tick()
+    }
+
+    /// Called only after all cancellable quit prompts have been resolved. Keep
+    /// worker handles until their defers have closed streams and settled history.
+    func prepareForTermination(timeout: Duration = .seconds(4)) async -> Bool {
+        lifecycle = .terminating
+        timer?.cancel()
+        timer = nil
+        needsFollowup.removeAll()
+        for worker in watchWorkers.values { worker.cancel() }
+        for session in watchSessions.values { session.stop() }
+        watchStatus.removeAll()
+        watchFailures.removeAll()
+        for id in running { cancel(id) }
+        let deadline = ContinuousClock.now + timeout
+        while !workers.isEmpty || !watchWorkers.isEmpty {
+            guard ContinuousClock.now < deadline else { return false }
+            do { try await Task.sleep(until: min(deadline, .now + .milliseconds(25)), clock: .continuous) }
+            catch { return false }
+        }
+        return true
+    }
 
     func isAwaitingTrust(_ id: UUID) -> Bool { trustTaskID == id }
+    func isWatchUnavailable(_ id: UUID) -> Bool { watchFailures[id] != nil }
+
+    /// A transient reconnect stays in the row. Only repeated failures need a global action.
+    var watchFailuresForReview: [UUID: String] {
+        watchFailures.filter { (retryCounts[$0.key] ?? 0) >= 2 }
+    }
+
+    private func overlapsHistory(_ path: String, task: FileSyncTask) -> Bool {
+        (task.historyPolicy != nil || tasks.contains { $0.historyPolicy != nil } || FileManager.default.fileExists(atPath: history.root.path))
+            && FileSyncHistory.overlaps(path, history.root.path)
+    }
 
     func save(_ task: FileSyncTask, approved: FileSyncTransferTarget? = nil) -> Bool {
+        guard lifecycle != .terminating else { return false }
         if let error = task.validationError { errorMessage = error; return false }
+        if overlapsHistory(task.localPath, task: task) || tasks.contains(where: { $0.id != task.id && overlapsHistory($0.localPath, task: task) }) {
+            errorMessage = "历史版本需要独立存储，请选择与本机历史目录互不嵌套的同步目录。"; return false
+        }
         if tasks.contains(where: { $0.id != task.id && Self.overlaps($0.localPath, task.localPath) }) {
             errorMessage = "保存目录不能与其他同步任务相同或互相嵌套。"; return false
         }
@@ -79,7 +150,19 @@ final class FileSyncStore: ObservableObject {
         var task = task
         task.approvedTarget = approved
         var updated = tasks
-        if let index = updated.firstIndex(where: { $0.id == task.id }) { updated[index] = task }
+        if let index = updated.firstIndex(where: { $0.id == task.id }) {
+            let current = updated[index]
+            // An automatic pull may have completed while the editor was open.
+            if current.serverID == task.serverID, current.localPath == task.localPath, current.remotePath == task.remotePath,
+               (current.lastAttempt ?? .distantPast) >= (task.lastAttempt ?? .distantPast) {
+                task.lastAttempt = current.lastAttempt
+                task.lastSuccess = current.lastSuccess
+                task.log = current.log
+                task.lastDuration = current.lastDuration
+                task.lastChangeCount = current.lastChangeCount
+            }
+            updated[index] = task
+        }
         else { updated.append(task) }
         guard persist(updated) else { return false }
         // An editor may remain open while a remote event starts a transfer.
@@ -106,6 +189,7 @@ final class FileSyncStore: ObservableObject {
     }
 
     @discardableResult func delete(_ task: FileSyncTask) -> Bool {
+        guard lifecycle != .terminating else { return false }
         guard persist(tasks.filter { $0.id != task.id }) else { return false }
         stopWatching(task.id)
         cancel(task.id)
@@ -145,7 +229,7 @@ final class FileSyncStore: ObservableObject {
     }
 
     func acceptTrust(_ request: PendingHostTrust) {
-        guard pendingTrust?.id == request.id, let id = trustTaskID,
+        guard lifecycle == .active, pendingTrust?.id == request.id, let id = trustTaskID,
               let task = tasks.first(where: { $0.id == id }) else { return }
         let approved = trustTarget
         do {
@@ -175,18 +259,18 @@ final class FileSyncStore: ObservableObject {
     }
 
     private func tick(_ task: FileSyncTask) {
-        guard task.enabled && task.id != trustTaskID else { return }
+        guard lifecycle == .active, task.enabled, task.id != trustTaskID else { return }
         if task.mode == .realtime {
             if let last = lastWatchSignal[task.id], Date().timeIntervalSince(last) > 35 {
                 stopWatching(task.id)
-                watchStatus[task.id] = "监听心跳超时，正在重连；将补同步遗漏的变更。"
+                retryCounts[task.id] = min(5, (retryCounts[task.id] ?? 0) + 1)
+                watchFailures[task.id] = "监听心跳超时，正在重连。每分钟继续补查。"
             }
             if watchWorkers[task.id] == nil && (retryAfter[task.id].map { $0 <= Date() } ?? true) {
                 startWatching(task)
             }
         }
-        let interval = task.mode == .realtime ? 60 : task.interval
-        if task.lastAttempt.map({ Date().timeIntervalSince($0) >= interval }) ?? true { run(task.id, automatic: true) }
+        if task.nextScheduledSync.map({ $0 <= Date() }) ?? true { run(task.id, automatic: true) }
     }
 
     private func stopWatching(_ id: UUID) {
@@ -195,6 +279,7 @@ final class FileSyncStore: ObservableObject {
         watchSessions.removeValue(forKey: id)?.stop()
         lastWatchSignal[id] = nil
         watchStatus[id] = nil
+        watchFailures[id] = nil
     }
 
     private func recordTrust(_ error: Error, for id: UUID, approved: FileSyncTransferTarget?) {
@@ -207,8 +292,15 @@ final class FileSyncStore: ObservableObject {
     }
 
     private func requestEventSync(_ id: UUID) {
-        if running.contains(id) { needsFollowup.insert(id) }
+        guard lifecycle != .terminating else { return }
+        if lifecycle == .checkingTermination || running.contains(id) { needsFollowup.insert(id) }
         else { run(id, automatic: true) }
+    }
+
+    private func resumeFollowup(_ id: UUID) {
+        guard lifecycle == .active, needsFollowup.remove(id) != nil,
+              tasks.contains(where: { $0.id == id && $0.enabled && $0.mode == .realtime }) else { return }
+        run(id, automatic: true)
     }
 
     private func startWatching(_ task: FileSyncTask) {
@@ -253,12 +345,15 @@ final class FileSyncStore: ObservableObject {
                     case "ready":
                         receivedReady = true
                         retryCounts[id] = 0
+                        retryAfter[id] = nil
+                        watchFailures[id] = nil
                         watchStatus[id] = "实时监听中 · 变更后约 1 秒触发"
                         requestEventSync(id)
                     case "change", "rescan": requestEventSync(id)
                     default: break
                     }
                 }
+                throw RemoteFileError.processFailed("实时监听连接已断开。")
             } catch {
                 guard !Task.isCancelled, watchTokens[id] == token else { return }
                 recordTrust(error, for: id, approved: approved)
@@ -267,19 +362,84 @@ final class FileSyncStore: ObservableObject {
                 let delay = min(30, 1 << attempts)
                 retryAfter[id] = Date().addingTimeInterval(TimeInterval(delay))
                 watchStatus[id] = "监听不可用：\(error.localizedDescription) · \(delay) 秒后重连，可切换定时同步。"
+                watchFailures[id] = watchStatus[id]
             }
         }
     }
 
+    func isCurrent(_ request: FileSyncPreviewRequest) -> Bool {
+        guard lifecycle != .terminating, let manager, !loadFailed, !running.contains(request.task.id), !isAwaitingTrust(request.task.id) else { return false }
+        return request.matches(tasks.first { $0.id == request.task.id }, servers: manager.servers)
+    }
+
+    /// This path has its own connection and never records an attempt, publishes a
+    /// notification, updates the schedule or resumes a transfer after host review.
+    func preview(_ request: FileSyncPreviewRequest, accepting trust: PendingHostTrust? = nil) async throws -> FileSyncPreview {
+        try Task.checkCancellation()
+        guard let manager, isCurrent(request) else { throw FileSyncTransferTarget.changed }
+        let service = transport("p" + String(UUID().uuidString.prefix(7)))
+        defer { service.disconnect() }
+        if let trust { try service.trust(trust) }
+        return try await withTransferSource(request.task, manager: manager, service: service,
+                                            approved: request.task.approvedTarget) { source, destination in
+            guard isCurrent(request) else { throw FileSyncTransferTarget.changed }
+            let result = try await service.previewChanges(source, to: destination)
+            try Task.checkCancellation()
+            guard isCurrent(request) else { throw FileSyncTransferTarget.changed }
+            return result
+        }
+    }
+
+    /// Keep host, bookmark, directory overlap and approval checks identical for
+    /// previews and transfers, with the scoped resource open for the entire operation.
+    private func withTransferSource<Result>(_ task: FileSyncTask, manager: ServerManager,
+                                             service: any FileSyncTransport, approved: FileSyncTransferTarget?,
+                                             action: (FileSyncTask, URL) async throws -> Result) async throws -> Result {
+        try Task.checkCancellation()
+        if let error = task.validationError { throw RemoteFileError.processFailed(error) }
+        guard let server = manager.servers.first(where: { $0.id == task.serverID }) else {
+            throw RemoteFileError.processFailed("服务器已被删除，请重新选择服务器。")
+        }
+        guard server.jumpHostID == nil else {
+            throw RemoteFileError.processFailed("文件同步暂不支持跳板机，请使用可直接连接的服务器。")
+        }
+        guard let bookmark = task.localBookmark else { throw FileSyncTransferTarget.changed }
+        let destination = try SecurityScopedBookmarkService.resolve(bookmark)
+        let access = destination.startAccessingSecurityScopedResource()
+        defer { if access { destination.stopAccessingSecurityScopedResource() } }
+        guard destination.resolvingSymlinksInPath().path != "/" else { throw RemoteFileError.processFailed("不能同步到磁盘根目录。") }
+        guard !overlapsHistory(destination.path, task: task) else { throw RemoteFileError.processFailed("不能将历史存储目录用作同步目录。") }
+        try approved?.validate(task: task, server: server, destination: destination)
+        // Also pin ordinary scheduled pulls during login. A folder can be moved or
+        // replaced while connecting, even when its bookmark originally resolved.
+        let pinnedDirectory = approved == nil
+            ? try FileSyncTransferTarget.directoryIdentity(path: task.localPath, destination: destination) : nil
+        for other in tasks where other.id != task.id {
+            let otherURL = try other.localBookmark.map(SecurityScopedBookmarkService.resolve) ?? URL(fileURLWithPath: other.localPath)
+            guard !overlapsHistory(otherURL.path, task: task) else { throw RemoteFileError.processFailed("其他任务与历史版本目录重叠，请重新选择。") }
+            if Self.overlaps(destination.path, otherURL.path) { throw RemoteFileError.processFailed("本地目录与另一个任务重叠，请重新选择。") }
+        }
+        _ = try await service.connect(server: server, credential: manager.credential(for: server))
+        try Task.checkCancellation()
+        try approved?.validate(task: task, server: manager.servers.first { $0.id == task.serverID }, destination: destination)
+        if let pinnedDirectory {
+            guard server.savedConnection(in: manager.servers)?.credentialID == server.credentialID,
+                  try pinnedDirectory == FileSyncTransferTarget.directoryIdentity(path: task.localPath, destination: destination)
+            else { throw FileSyncTransferTarget.changed }
+        }
+        return try await action(task.source(for: server), destination)
+    }
+
     @discardableResult func run(_ id: UUID, approved: FileSyncTransferTarget? = nil, automatic: Bool = false) -> Task<Void, Error>? {
         // Watcher events and queued follow-ups cannot resubmit a pending host review.
-        guard id != trustTaskID, !running.contains(id), let task = tasks.first(where: { $0.id == id }),
+        guard lifecycle == .active, id != trustTaskID, !running.contains(id), let task = tasks.first(where: { $0.id == id }),
               let manager else { return nil }
         let approved = approved ?? task.approvedTarget
         let attempt = UUID()
         transferIDs[id] = attempt
         running.insert(id)
         let cancellation = CancellableProcess()
+        let started = ContinuousClock.now
         cancellations[id] = cancellation
         update(id) { $0.lastAttempt = Date(); $0.log = "正在连接服务器…" }
         workers[id] = Task { [weak self] in
@@ -289,42 +449,22 @@ final class FileSyncStore: ObservableObject {
             defer {
                 service.disconnect()
                 running.remove(id); workers[id] = nil; cancellations[id] = nil; transferIDs[id] = nil
-                if needsFollowup.remove(id) != nil,
-                   tasks.contains(where: { $0.id == id && $0.enabled && $0.mode == .realtime }) {
-                    run(id, automatic: true)
-                }
+                resumeFollowup(id)
             }
             do {
-                try Task.checkCancellation()
-                if let error = task.validationError { throw RemoteFileError.processFailed(error) }
-                guard let server = manager.servers.first(where: { $0.id == task.serverID }) else {
-                    throw RemoteFileError.processFailed("服务器已被删除，请重新选择服务器。")
+                let output = try await withTransferSource(task, manager: manager, service: service, approved: approved) { source, destination in
+                    try await self.pull(task, source: source, destination: destination, service: service, cancellation: cancellation)
                 }
-                guard server.jumpHostID == nil else {
-                    throw RemoteFileError.processFailed("文件同步暂不支持跳板机，请使用可直接连接的服务器。")
-                }
-                let destination = try SecurityScopedBookmarkService.resolve(task.localBookmark!)
-                let access = destination.startAccessingSecurityScopedResource()
-                defer { if access { destination.stopAccessingSecurityScopedResource() } }
-                guard destination.resolvingSymlinksInPath().path != "/" else { throw RemoteFileError.processFailed("不能同步到磁盘根目录。") }
-                try approved?.validate(task: task, server: server, destination: destination)
-                for other in tasks where other.id != id {
-                    let otherURL = try other.localBookmark.map(SecurityScopedBookmarkService.resolve) ?? URL(fileURLWithPath: other.localPath)
-                    if Self.overlaps(destination.path, otherURL.path) { throw RemoteFileError.processFailed("本地目录与另一个任务重叠，请重新选择。") }
-                }
-                _ = try await service.connect(server: server, credential: manager.credential(for: server))
+                let summary = await FileSyncPreview.summary(output)
                 try Task.checkCancellation()
-                try approved?.validate(task: task, server: manager.servers.first { $0.id == task.serverID }, destination: destination)
-                update(id) { $0.log = "正在同步文件…" }
-                var source = task
-                let host = server.host.contains(":") ? "[\(server.host)]" : server.host
-                let path = task.remotePath.hasSuffix("/") ? task.remotePath : task.remotePath + "/"
-                source.remotePath = "\(server.user)@\(host):\(FileSyncTask.shellQuote(path))"
-                let output = try await service.synchronize(source, to: destination, cancellation: cancellation)
-                try Task.checkCancellation()
-                update(id) { $0.lastSuccess = Date(); $0.log = "同步完成\n" + output }
+                let elapsed = started.duration(to: .now).components
+                update(id) {
+                    $0.lastSuccess = Date(); $0.log = "同步完成\n" + summary.log
+                    $0.lastDuration = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+                    $0.lastChangeCount = summary.count
+                }
                 let sink = alerts ?? .shared
-                if sink.isEnabled(.fileSync), !automatic || task.lastFailure != nil || Self.hasSyncChanges(output) {
+                if sink.isEnabled(.fileSync), !automatic || task.lastFailure != nil || summary.count > 0 {
                     notifySyncEnded(id, succeeded: true, recovered: automatic && task.lastFailure != nil, sink: sink)
                 }
             } catch {
@@ -340,6 +480,40 @@ final class FileSyncStore: ObservableObject {
         return workers[id]
     }
 
+    private func pull(_ task: FileSyncTask, source: FileSyncTask, destination: URL, service: any FileSyncTransport,
+                      cancellation: CancellableProcess) async throws -> String {
+        let id = task.id
+        guard let policy = task.historyPolicy else {
+            update(id) { $0.log = "正在同步文件…" }
+            return try await service.synchronize(source, to: destination, cancellation: cancellation)
+        }
+        update(id) { $0.log = "正在保护同步前的本地文件…" }
+        guard let server = manager?.servers.first(where: { $0.id == task.serverID }) else { throw FileSyncTransferTarget.changed }
+        let identity = try FileSyncTransferTarget.directoryIdentity(path: task.localPath, destination: destination)
+        let version: FileSyncVersion?
+        do { version = try await history.begin(taskID: id, name: task.name, destination: destination) }
+        catch { throw RemoteFileError.processFailed("无法保存本地历史版本，已停止本次同步。\(error.localizedDescription)") }
+        let output: String
+        do {
+            try Task.checkCancellation()
+            guard server.savedConnection(in: manager?.servers ?? [])?.credentialID == server.credentialID,
+                  try identity == FileSyncTransferTarget.directoryIdentity(path: task.localPath, destination: destination) else {
+                throw FileSyncTransferTarget.changed
+            }
+            update(id) { $0.log = "正在同步文件…" }
+            output = try await service.synchronize(source, to: destination, cancellation: cancellation)
+            try Task.checkCancellation()
+        } catch {
+            do { _ = try await history.finish(version, taskID: id, success: false, policy: policy) }
+            catch { errorMessage = "未能整理中断的同步，已保留同步前的版本。\(error.localizedDescription)" }
+            throw error
+        }
+        do {
+            if let warning = try await history.finish(version, taskID: id, success: true, policy: policy) { errorMessage = warning }
+        } catch { errorMessage = "文件同步完成，但历史版本整理失败。\(error.localizedDescription)" }
+        return output
+    }
+
     private func update(_ id: UUID, change: (inout FileSyncTask) -> Void) {
         var updated = tasks
         guard let index = updated.firstIndex(where: { $0.id == id }) else { return }
@@ -347,9 +521,11 @@ final class FileSyncStore: ObservableObject {
     }
 
     @discardableResult private func persist(_ updated: [FileSyncTask]) -> Bool {
+        guard !loadFailed else { errorMessage = Self.unreadableTasks; return false }
         do {
-            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try JSONEncoder().encode(updated).write(to: fileURL, options: .atomic)
+            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            try PrivateFile.writeAtomically(JSONEncoder().encode(updated), to: fileURL)
             tasks = updated; return true
         } catch { errorMessage = "无法保存同步任务：\(error.localizedDescription)"; return false }
     }

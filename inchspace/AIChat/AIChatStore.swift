@@ -7,6 +7,11 @@ final class AIChatSession: Identifiable {
     var info: AIChatConversation
     var messages: [AIChatMessage] = []
     var pageRequest: UUID?
+    struct Jump: Equatable {
+        let id = UUID()
+        let sequence: Int
+    }
+    var pendingJump: Jump?
     var isLoading: Bool { pageRequest != nil }
     var loadError: String?
     var inputError: String?
@@ -143,6 +148,7 @@ final class AIChatStore {
             old.bitwardenLookup = nil
             flushDraft(in: old)
             old.pageRequest = nil
+            old.pendingJump = nil
             if !old.info.isGenerating { old.messages = [] }
         }
         selected = chat
@@ -150,7 +156,29 @@ final class AIChatStore {
         if chat.needsPage { Task { await self.loadPage(in: chat) } }
     }
 
-    func loadPage(in chat: AIChatSession) async {
+    func openSearchHit(_ chat: AIChatSession, sequence: Int?) {
+        guard sessions.contains(where: { $0 === chat }) else { return }
+        select(chat)
+        chat.pendingJump = sequence.flatMap { $0 > 0 && $0 <= chat.info.messageCount ? .init(sequence: $0) : nil }
+    }
+
+    /// Extend the same contiguous transcript, retaining in-flight replies, edits and unsaved drafts.
+    func resolveJump(_ jump: AIChatSession.Jump, in chat: AIChatSession) async -> UUID? {
+        while !Task.isCancelled && selected === chat && chat.pendingJump == jump {
+            if let found = chat.messages.first(where: { $0.sequence == jump.sequence }) { return found.id }
+            if chat.isLoading {
+                do { try await Task.sleep(for: .milliseconds(15)) } catch { return nil }
+                continue
+            }
+            guard chat.needsPage || chat.hasOlder, chat.loadError == nil else { return nil }
+            let start = chat.messages.first?.id
+            await loadPage(in: chat, limit: 200)
+            if start == chat.messages.first?.id { return nil }
+        }
+        return nil
+    }
+
+    func loadPage(in chat: AIChatSession, limit: Int = 50) async {
         guard selected === chat, !chat.isLoading, chat.needsPage || chat.hasOlder else { return }
         let request = UUID()
         chat.pageRequest = request
@@ -159,7 +187,7 @@ final class AIChatStore {
         let before = chat.messages.first?.sequence
         await writes.flush()
         do {
-            let page = try await database.messages(in: chat.id, before: before)
+            let page = try await database.messages(in: chat.id, before: before, limit: limit)
             guard chat.pageRequest == request, selected === chat, chat.messages.first?.sequence == before else { return }
             guard writes.error == nil, page.last?.sequence == (before.map { $0 - 1 } ?? chat.info.messageCount)
             else { throw AIChatError.historyUnavailable }
@@ -257,6 +285,13 @@ final class AIChatStore {
         await writes.flush()
         try Task.checkCancellation()
         return try await database.search(text)
+    }
+
+    func searchHistory(_ text: String) async throws -> [UUID: AIChatSearchMatch] {
+        await writes.flush()
+        try Task.checkCancellation()
+        guard writes.error == nil else { throw AIChatError.historyUnavailable }
+        return try await database.searchHistory(text)
     }
 
     func transcript(_ chat: AIChatSession) async throws -> String {

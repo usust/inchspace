@@ -28,16 +28,23 @@ nonisolated struct HostsParser: Sendable {
     }
 
     func importedEntries(_ text: String) throws -> [HostEntry] {
+        guard text.utf8.count <= 2 * 1_024 * 1_024 else { throw HostsError.invalidContent }
+        return try validatedBackup(text.replacingOccurrences(of: "\r\n", with: "\n")).entries
+    }
+
+    /// A full replacement cannot silently treat unrecognized mappings as harmless comments.
+    /// Preserve the original bytes for the subsequent comparison and install.
+    func validatedBackup(_ text: String) throws -> HostsDocument {
         guard text.utf8.count <= 2 * 1_024 * 1_024, !text.contains("\0") else { throw HostsError.invalidContent }
-        let document = parse(text.replacingOccurrences(of: "\r\n", with: "\n"))
+        let document = parse(text)
         for (index, line) in document.lines.enumerated() {
-            let trimmed = line.raw.trimmingCharacters(in: .whitespaces)
+            let trimmed = line.raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty || (trimmed.hasPrefix("#") && !trimmed.hasPrefix(Self.disabledMarker)) { continue }
             guard let entry = line.entry else { throw HostsError.invalidLine(index + 1) }
             try validate(address: entry.address, hostnames: entry.hostnames)
         }
         guard !document.entries.isEmpty else { throw HostsError.invalidContent }
-        return document.entries
+        return document
     }
 
     func export(_ entries: [HostEntry]) -> String {
@@ -76,7 +83,7 @@ nonisolated struct HostsParser: Sendable {
         guard fields.count >= 2, IPv4Address(fields[0]) != nil || IPv6Address(fields[0]) != nil else { return nil }
         let comment = split.count == 2 ? String(split[1]).trimmingCharacters(in: .whitespaces) : ""
         let hostnames = Array(fields.dropFirst())
-        let system = hostnames.contains { Self.protectedPairs.contains("\(fields[0]) \($0)") }
+        let system = hostnames.contains { Self.protectedPairs.contains("\(fields[0]) \($0.lowercased())") }
         return HostEntry(id: id, address: fields[0], hostnames: hostnames, comment: comment, enabled: enabled, isSystem: system, lineIndex: index)
     }
 }

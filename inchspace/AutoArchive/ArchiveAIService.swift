@@ -42,6 +42,7 @@ extension ArchiveService {
             // closed (or just before a crash); the same inode, size and modification time identify it at its new path.
             var orphaned: [String: String] = [:]
             for (path, record) in next.files ?? [:] where !scanned.contains(path) {
+                if config.excludesFile(URL(fileURLWithPath: path), size: record.size) { continue }
                 orphaned[record.fingerprint.identityKey] = path
             }
             // Each round takes only the first few eligible files, so the order decides who waits: in plain path
@@ -86,6 +87,7 @@ extension ArchiveService {
                     if warnings.count < 40 { warnings.append("跳过 \(file.url.lastPathComponent)：\(error.localizedDescription)") }
                     continue
                 }
+                guard !config.excludesFile(file.url, size: fingerprint.size) else { continue }
                 // Keyword extraction (PDF, Word, text parsing) is slow; an unchanged file reuses its last result.
                 // A file that cannot be read for keywords (too large, unsupported) is still reviewed by its name.
                 var words: [String] = []
@@ -119,7 +121,7 @@ extension ArchiveService {
                 next.files = next.files?.filter { !isGone($0.key) }
             }
             try commit(next)
-            let context = ArchiveAIContext(version: state.version, createdAt: now, folders: config.folders,
+            let context = ArchiveAIContext(version: state.version, createdAt: now, folders: config.authorizedFolders,
                                            directories: directories, files: files, warnings: warnings,
                                            unsettledCount: unsettled, pendingCount: pending, structure: structure)
             aiContext = context
@@ -269,6 +271,7 @@ extension ArchiveService {
                 guard root.directoryPermission?.canCreate == true, let source = operation.source,
                       let identity = operation.resultingIdentity else { throw ArchiveError("撤销移动需要“新建子目录”权限及目录身份记录。") }
                 try ArchiveDirectoryFileSystem.checkScope(source, root: root, configuration: config)
+                try config.validateSubtreeMove(operation.target, to: source)
                 guard try ArchiveDirectoryFileSystem.identity(operation.target) == identity else { throw ArchiveError("目录身份或权限已变化，请人工核对：\(operation.target.path)") }
                 guard !ArchiveFileSystem.exists(source) else { throw ArchiveError("原位置已被占用，无法移回：\(source.path)") }
             } else if operation.action == .create {
@@ -445,6 +448,7 @@ extension ArchiveService {
             }
         }
         for operation in plan.files {
+            guard !config.excludesFile(operation.destination, size: operation.fingerprint.size) else { throw ArchiveError("目标文件符合排除规则。") }
             try ArchiveFileSystem.check(operation.source, role: operation.sourceRole ?? .inbox, config: config)
             try verifyAIParent(operation.source.deletingLastPathComponent(), context: context, running: nil, config: config)
             guard ArchiveFileSystem.matches(operation.source, operation.fingerprint, maxBytes: config.maxFileBytes) else {
@@ -479,7 +483,10 @@ extension ArchiveService {
         guard permitted == true else { throw ArchiveError("没有“\(operation.action.title)”权限：\(root.url.path)") }
         try ArchiveDirectoryFileSystem.checkScope(operation.target, root: root, configuration: config, deleting: operation.action == .removeEmpty)
         // Moving a folder away is as strong as removing it: never a root, an exclusion or anything containing one.
-        if let source = operation.source { try ArchiveDirectoryFileSystem.checkScope(source, root: root, configuration: config, deleting: true) }
+        if let source = operation.source {
+            try ArchiveDirectoryFileSystem.checkScope(source, root: root, configuration: config, deleting: true)
+            try config.validateSubtreeMove(source, to: operation.target)
+        }
     }
 
     private func verifyAIParent(_ url: URL, context: ArchiveAIContext, running: ArchiveAIPlan?, config: ArchiveConfiguration) throws {

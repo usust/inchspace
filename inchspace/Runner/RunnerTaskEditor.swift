@@ -28,17 +28,23 @@ struct RunnerTaskEditor: View {
     @State private var draft: RunnerTask
     @State private var webAddress: String
     @State private var errorMessage: String?
-    private let onSave: (RunnerTask) -> Void
+    private let onSave: (RunnerTask) throws -> Void
     private let groups: [RunnerTaskGroup]
+    private let store: RunnerStore
     private let isEditing: Bool
 
     init(request: RunnerTaskEditorRequest, store: RunnerStore) {
+        self.store = store
         let task = request.initialDraft
         isEditing = request.task != nil
         groups = store.taskGroups
         _draft = State(initialValue: task)
         _webAddress = State(initialValue: task.webURL?.absoluteString ?? task.port.map(String.init) ?? "")
-        onSave = { request.save($0, to: store) }
+        onSave = { draft in
+            var task = draft
+            task.id = request.task?.id ?? draft.id
+            try store.saveTask(task, editing: request.task != nil)
+        }
     }
 
     var body: some View {
@@ -73,6 +79,7 @@ struct RunnerTaskEditor: View {
                             Button("选择…", action: selectDirectory).buttonStyle(WorkspaceOutlineButtonStyle())
                         }
                     }
+                    pythonSelection
                     field("网页地址（可选）", hint: "留空时从启动日志识别本机网址，也可以指定端口或完整的 HTTP、HTTPS 网址。") {
                         TextField("自动识别，也可填写 8080 或 https://localhost:8443/app", text: $webAddress)
                             .textFieldStyle(.roundedBorder)
@@ -119,6 +126,34 @@ struct RunnerTaskEditor: View {
         }
     }
 
+    private var pythonSelection: some View {
+        let environments = store.pythonStore?.environments ?? []
+        let missing = draft.pythonEnvironmentID != nil && (try? store.pythonEnvironment(for: draft)) == nil
+        return VStack(alignment: .leading, spacing: 5) {
+            Picker("Python 环境", selection: $draft.pythonEnvironmentID) {
+                Text("不绑定 · 沿用系统环境").tag(UUID?.none)
+                if let id = draft.pythonEnvironmentID, !environments.contains(where: { $0.id == id }) {
+                    Text("已移除的环境").tag(Optional(id))
+                }
+                ForEach(environments) { item in
+                    Text("\(item.name) · \(item.path)").lineLimit(1).truncationMode(.middle).tag(Optional(item.id))
+                }
+            }
+            .onChange(of: draft.pythonEnvironmentID) { _, id in
+                draft.pythonEnvironmentPath = environments.first { $0.id == id }?.path
+            }
+            if missing {
+                Text("环境已移除、更换目录或不可用。请先取消绑定，再重新选择有效环境。")
+                    .font(.callout).foregroundStyle(.red)
+            } else if draft.pythonEnvironmentID != nil {
+                Text("在任务的项目位置运行，优先使用所选环境的 bin 目录，并设置 VIRTUAL_ENV。")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else if environments.isEmpty {
+                Text("可先在“Python 环境”中登记虚拟环境。").font(.callout).foregroundStyle(.secondary)
+            }
+        }
+    }
+
     private func field<Content: View>(_ title: String, hint: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(title).font(.body.weight(.medium))
@@ -159,7 +194,10 @@ struct RunnerTaskEditor: View {
         }
         draft.port = port
         draft.webURL = url
-        onSave(draft)
+        do { draft.pythonEnvironmentPath = try store.pythonEnvironment(for: draft)?.path }
+        catch { errorMessage = error.localizedDescription; return }
+        do { try onSave(draft) }
+        catch { errorMessage = "任务未保存，草稿已保留。\(error.localizedDescription)"; return }
         dismiss()
     }
 }

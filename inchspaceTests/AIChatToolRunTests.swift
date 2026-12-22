@@ -58,9 +58,9 @@ final class AIChatToolRunTests: XCTestCase {
             .xenSummary, .hotspotStatus, .translationStatus, .launchpadSummary, .codexSummary, .appLanguages, .inspectionSummary]
         XCTAssertEqual(Set(tools.filter { !$0.isOperation }), queries)
         XCTAssertEqual(tools.count, 48)
-        // 桌宠和进制计算器仅供本机使用，不向对话模型提供信息或控制入口。
+        // 本地项目、工具箱、桌宠和进制计算器不向对话模型提供信息或控制入口。
         let destinations = Set(ToolSection.allCases.flatMap(\.destinations) + [.workspace])
-        XCTAssertEqual(Set(tools.map(\.destination)), destinations.subtracting([.desktopPet, .radixCalculator]))
+        XCTAssertEqual(Set(tools.map(\.destination)), destinations.subtracting([.desktopPet, .radixCalculator, .projects, .toolbox]))
         XCTAssertTrue(tools.allSatisfy { !$0.example.isEmpty && !$0.detail.isEmpty })
         let schema = try JSONEncoder().encode(tools.map(\.schema))
         let definitions = try XCTUnwrap(JSONSerialization.jsonObject(with: schema) as? [[String: Any]])
@@ -807,6 +807,7 @@ extension AIChatToolRunTests {
     func testDirectBitwardenLookupRequiresAnExplicitSingleSiteQuestion() {
         for (question, expected) in [
             ("github的密码是什么", "github"), ("GitHub 的密码是什么？", "GitHub"),
+            ("github的密码是什么\n", "github"), ("   \tGitHub 的密码是什么？\r\n", "GitHub"),
             ("GitHub 密码", "GitHub"), ("查一下 GitHub 的账号密码", "GitHub"),
             ("能帮我在 Bitwarden 里查一下 GitHub 的密码吗？", "GitHub"), ("我想看看 QQ邮箱 的密码", "QQ邮箱"),
             ("Apple ID 的密码是什么？", "Apple ID"), ("What’s my Apple ID password?", "Apple ID"),
@@ -820,11 +821,47 @@ extension AIChatToolRunTests {
                          "什么是密码", "随机密码", "重设密码", "删除密码", "set password", "random password", "what is a password?",
                          "不要查github的密码", "别查知乎的密码", "如何修改GitHub的密码", "重置淘宝的密码", "生成新密码",
                          "如何找回密码", "解释 GitHub 的密码是什么", "翻译：github的密码是什么", "‘github的密码是什么’",
-                         "github和gitlab的密码", "知乎和淘宝的密码", "github的密码是什么\n", "`github`的密码",
+                         "github和gitlab的密码", "知乎和淘宝的密码", "github的密码是什么\n还有呢", "`github`的密码",
                          "github\n的密码是什么", "GitHub", "password for", String(repeating: " ", count: 500) + "密码",
                          String(repeating: "a", count: 129) + "的密码"] {
             XCTAssertNil(BitwardenChatLookup.directSite(in: question), question)
         }
+    }
+
+    func testUncertainLookupRequiresChoiceInsteadOfAutomaticallySending() {
+        for question in ["我的密码是什么", "帮我查查 github 和 gitlab 的密码", "github的密码是什么\n还有呢", "show my passwords",
+                         "GitHub 的密码是什么？怎么修改它？", "帮我查 GitHub 密码并解释如何重置", "如何查看我的密码",
+                         "Show my passwords and explain how to reset them"] {
+            XCTAssertTrue(BitwardenChatLookup.needsChoice(question, assistantEnabled: true), question)
+        }
+        for question in ["如何修改密码", "怎么重置登录密码", "How do I reset my password?", "正常问答", "GitHub 的密码是什么？\n"] {
+            XCTAssertFalse(BitwardenChatLookup.needsChoice(question, assistantEnabled: true), question)
+        }
+        XCTAssertTrue(BitwardenChatLookup.needsChoice("GitHub 的密码是什么？\n", assistantEnabled: false))
+    }
+
+    func testChoosingLocalLookupNeverEnablesToolsOrUsesAnUnconfirmedDraft() async throws {
+        let (store, chat) = try await launch(remote: true)
+        chat.assistantEnabled = false
+        let question = "GitHub的密码是多少？\n"
+        store.updateDraft(question, in: chat)
+        store.lookupLocally(chat, question: "旧请求", unlockID: nil)
+        XCTAssertNil(chat.bitwardenLookup)
+        store.lookupLocally(chat, question: question, unlockID: nil)
+        XCTAssertEqual(chat.bitwardenLookup?.query, "GitHub")
+        XCTAssertEqual(chat.bitwardenLookup?.requiresAssistant, false)
+        XCTAssertFalse(chat.assistantEnabled)
+        XCTAssertTrue(chat.availableTools.isEmpty)
+        XCTAssertTrue(chat.messages.last?.isLocalBitwardenReply == true)
+        let ambiguous = "帮我查一下两个站点的密码，并解释怎么修改"
+        store.updateDraft(ambiguous, in: chat)
+        store.lookupLocally(chat, question: ambiguous, unlockID: nil)
+        XCTAssertNotNil(chat.bitwardenLookup)
+        XCTAssertNil(chat.bitwardenLookup?.query)
+        XCTAssertEqual(chat.info.draft, ambiguous)
+        XCTAssertEqual(chat.info.messageCount, 2)
+        XCTAssertTrue(provider.requests.isEmpty)
+        XCTAssertTrue(executor.actions.isEmpty)
     }
 
     func testDirectBitwardenQuestionIsLocalAcrossReloadRetryAndFollowUp() async throws {

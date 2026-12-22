@@ -32,6 +32,100 @@ final class ConfigurationImportTests: XCTestCase {
 
     private enum TestError: Error { case failed }
 
+    func testInvalidLocalToolsUseRuntimeDefaultsAndRecoveryIsVerifiedBeforeImport() throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        f.defaults.set("previous-layout", forKey: "archive.browser.layout")
+        f.defaults.set("previous-size", forKey: "desktopPet.size")
+        f.defaults.set(80, forKey: "desktopPet.seconds")
+        let tools = ConfigurationBackup.ToolPreferences(archiveLayout: "icons", petSize: "large", bubbleSeconds: 16, chatSidebarVisible: false)
+        let replacement = ConfigurationBackup(library: nil, preferences: nil, layout: nil, tools: tools, appVersion: "test")
+        let corrupted = ConfigurationImportCoordinator(recoveryDirectory: f.recoveryDirectory, defaults: f.defaults,
+                                                        writeRecovery: { _, url in try Data("{}".utf8).write(to: url) })
+        XCTAssertThrowsError(try corrupted.importConfiguration(replacement, repository: f.repository, preferences: f.preferences))
+        XCTAssertEqual(f.defaults.integer(forKey: "desktopPet.seconds"), 80)
+        let coordinator = ConfigurationImportCoordinator(recoveryDirectory: f.recoveryDirectory, defaults: f.defaults)
+        let result = try coordinator.importConfiguration(replacement, repository: f.repository, preferences: f.preferences)
+        XCTAssertEqual(f.defaults.integer(forKey: "desktopPet.seconds"), 16)
+        let recovery = try ConfigurationBackup.read(from: result.recoveryURL)
+        XCTAssertEqual(recovery.sections, [.tools])
+        XCTAssertEqual(recovery.tools, .init(archiveLayout: "list", petSize: "medium", bubbleSeconds: 60, chatSidebarVisible: true))
+        XCTAssertNil(try f.persistence.load())
+    }
+
+    func testSilentPreferenceFailureRollsBackTheOtherSelectedSections() throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let coordinator = ConfigurationImportCoordinator(recoveryDirectory: f.recoveryDirectory, defaults: f.defaults,
+                                                          applyPreferences: { _, _ in })
+        let initial = f.preferences.portablePreferences
+        XCTAssertNotEqual(initial, document().preferences)
+        XCTAssertThrowsError(try coordinator.importConfiguration(document(), repository: f.repository, preferences: f.preferences))
+        XCTAssertTrue(f.repository.library.items.isEmpty)
+        XCTAssertEqual(f.preferences.portablePreferences, initial)
+    }
+
+    func testModularSelectionPreservesOtherSectionsAndSupportsSelectiveRecovery() throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let coordinator = ConfigurationImportCoordinator(recoveryDirectory: f.recoveryDirectory, defaults: f.defaults)
+        let library = f.repository.library, preferences = f.preferences.portablePreferences
+        f.defaults.set("terminal,runner", forKey: PinnedTools.storageKey)
+        f.defaults.set(33, forKey: "desktopPet.seconds")
+        for key in ["window.globalShortcut", "navigation.recentResources", "environment.privateNames", "runner.commands", "ssh", "archive.autopilot.aiConsent"] {
+            f.defaults.set("unrelated-marker", forKey: key)
+        }
+        let snapshot = try coordinator.snapshot(repository: f.repository, preferences: f.preferences, sections: [.layout, .tools])
+        let bytes = try snapshot.encoded()
+        XCTAssertFalse(String(decoding: bytes, as: UTF8.self).contains("unrelated-marker"))
+        let decoded = try ConfigurationBackup.decode(bytes)
+        XCTAssertEqual(decoded.sections, [.layout, .tools])
+        f.defaults.set("autoArchive", forKey: PinnedTools.storageKey)
+        f.defaults.set(8, forKey: "desktopPet.seconds")
+        let result = try coordinator.importConfiguration(decoded, repository: f.repository, preferences: f.preferences, sections: [.layout])
+        XCTAssertEqual(f.defaults.string(forKey: PinnedTools.storageKey), "terminal,runner")
+        XCTAssertEqual(f.defaults.integer(forKey: "desktopPet.seconds"), 8)
+        XCTAssertEqual(f.preferences.portablePreferences, preferences)
+        XCTAssertEqual(f.repository.library, library)
+        XCTAssertNil(try f.persistence.load())
+        let recovery = try ConfigurationBackup.read(from: result.recoveryURL)
+        XCTAssertEqual(recovery.sections, [.layout])
+        _ = try coordinator.importConfiguration(recovery, repository: f.repository, preferences: f.preferences)
+        XCTAssertEqual(f.defaults.string(forKey: PinnedTools.storageKey), "autoArchive")
+        _ = try coordinator.importConfiguration(decoded, repository: f.repository, preferences: f.preferences, sections: [.tools])
+        XCTAssertEqual(f.defaults.integer(forKey: "desktopPet.seconds"), 33)
+        XCTAssertEqual(f.defaults.string(forKey: "window.globalShortcut"), "unrelated-marker")
+        XCTAssertEqual(f.defaults.string(forKey: "archive.autopilot.aiConsent"), "unrelated-marker")
+        XCTAssertThrowsError(try coordinator.importConfiguration(decoded, repository: f.repository, preferences: f.preferences, sections: []))
+        XCTAssertThrowsError(try coordinator.importConfiguration(decoded, repository: f.repository, preferences: f.preferences, sections: [.library]))
+    }
+
+    func testModularRollbackRestoresMissingKeysAndSelectiveLegacyPreferences() throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        var calls = 0
+        let coordinator = ConfigurationImportCoordinator(recoveryDirectory: f.recoveryDirectory, defaults: f.defaults, applyPreferences: { prefs, portable in
+            prefs.applyPortablePreferences(portable)
+            calls += 1
+            if calls == 1 { throw TestError.failed }
+        })
+        let legacy = try ConfigurationBackup.decode(document().encoded())
+        let all = ConfigurationBackup(library: legacy.library, preferences: legacy.preferences,
+            layout: .init(pinnedTools: "terminal", overviewModules: OverviewModules().rawValue, showsFavorites: true),
+            tools: .init(archiveLayout: "icons", petSize: "large", bubbleSeconds: 29, chatSidebarVisible: false), appVersion: "test")
+        let initial = f.preferences.portablePreferences
+        f.defaults.set(21, forKey: "desktopPet.seconds")
+        XCTAssertThrowsError(try coordinator.importConfiguration(all, repository: f.repository, preferences: f.preferences))
+        XCTAssertEqual(f.defaults.integer(forKey: "desktopPet.seconds"), 21)
+        XCTAssertNil(f.defaults.object(forKey: PinnedTools.storageKey))
+        XCTAssertNil(f.defaults.object(forKey: OverviewModules.storageKey))
+        XCTAssertEqual(f.preferences.portablePreferences, initial)
+        XCTAssertTrue(f.repository.library.items.isEmpty)
+        _ = try coordinator.importConfiguration(legacy, repository: f.repository, preferences: f.preferences, sections: [.preferences])
+        XCTAssertEqual(f.preferences.portablePreferences, legacy.preferences)
+        XCTAssertTrue(f.repository.library.items.isEmpty)
+    }
+
     private func document() -> ConfigurationBackup {
         ConfigurationBackup(
             library: LaunchpadLibrary(items: [

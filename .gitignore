@@ -46,6 +46,7 @@ build/
 
 # Machine-local configuration and secrets
 /.local/
+/.workbuddy-ai/memory/
 .env
 .env.*
 !.env.example

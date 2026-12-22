@@ -79,7 +79,7 @@ struct AppToolbar: ToolbarContent {
                     Image(systemName: "chevron.forward").font(.caption.weight(.medium))
                         .foregroundStyle(.tertiary).accessibilityHidden(true)
                     if browsing {
-                        Text("全部工具").fontWeight(.semibold)
+                        Text(library.wrappedValue.searchTerm.isEmpty ? "全部工具" : "搜索结果").fontWeight(.semibold)
                     } else if destination.section == nil {
                         Text(destination.title).fontWeight(.semibold)
                     } else {

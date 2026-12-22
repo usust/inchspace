@@ -13,6 +13,8 @@ struct OverviewToolIcon: View {
 
     private var palette: (top: Color, bottom: Color) {
         switch item {
+        case .projects: (ink(0x57A7FF), ink(0x3650CC))
+        case .toolbox: (ink(0xC28CFF), ink(0x683AC4))
         case .terminal: (ink(0x60646D), ink(0x1F2228))
         case .hotspot, .screenTranslation: (ink(0x9087FF), ink(0x324FFE))
         case .remoteFiles, .appLanguage: (ink(0x31B7FF), ink(0x0068EF))

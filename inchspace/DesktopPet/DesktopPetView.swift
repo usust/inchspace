@@ -9,6 +9,8 @@ struct DesktopPetView: WorkspacePage {
     @State private var greeting = 0
     @AppStorage("desktopPet.tab") private var tab = PetSettingsTab.alerts
     @State private var compact = false
+    @State private var query = ""
+    @State private var searchRequest = 0
 
     init(controller: DesktopPetController) {
         self.controller = controller
@@ -20,14 +22,52 @@ struct DesktopPetView: WorkspacePage {
     private var supportsRest: Bool { style.supportsRest(for: controller.character, kinds: alerts.enabled) }
 
     var pageContent: some View {
-        AppPage(.form) {
-            stage
-            Picker("桌面宠物设置", selection: $tab) {
-                ForEach(PetSettingsTab.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: .infinity)
-            if tab == .appearance { appearanceCard }
-            PetAlertSettings(sink: alerts, mail: controller.mailAlerts, tab: tab)
-            if tab == .appearance { audioCard; credits }
+        let key = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let appearance = tab == .appearance && key.isEmpty
+        let matches = PetSettingsSection.matches(key)
+        VStack(spacing: 0) {
+            VStack(spacing: AppTokens.inlineGap) {
+                HStack(spacing: AppTokens.rowGap) {
+                    if !appearance {
+                        let name = style.displayName(for: controller.character, kinds: alerts.enabled)
+                        Button { tab = .appearance; query = "" } label: {
+                            HStack(spacing: AppTokens.inlineGap) {
+                                PetSprite(character: controller.character, accessory: controller.accessory, greeting: greeting, sink: alerts)
+                                    .frame(width: 40, height: 40)
+                                Text(name).font(.headline).lineLimit(1)
+                            }
+                        }.buttonStyle(.plain).help("查看外观与声音").accessibilityLabel("\(name) · 查看外观与声音")
+                        if !compact {
+                            Text(controller.isEnabled ? "已放到桌面" : "已收起").font(.callout).foregroundStyle(.secondary)
+                        }
+                    } else { Text("外观与声音").font(AppTokens.sectionTitle) }
+                    Spacer(minLength: 4)
+                    LocalToolSearchField(prompt: "搜索全部设置", text: $query, focusRequest: searchRequest, onCancel: { query = "" })
+                        .frame(maxWidth: compact ? 170 : 230)
+                }.frame(minHeight: 44)
+                if key.isEmpty {
+                    Picker("桌面宠物设置", selection: $tab) {
+                        ForEach(PetSettingsTab.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: .infinity)
+                } else {
+                    HStack {
+                        Text("全部设置中的搜索结果").font(.callout).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("返回\(tab.rawValue)") { query = "" }
+                    }
+                }
+            }
+            .padding(.horizontal, AppTokens.compactMargin).padding(.vertical, AppTokens.inlineGap)
+            .frame(maxWidth: AppTokens.formWidth)
+            Divider()
+            AppPage(.form) {
+                if appearance || matches.contains(.preview) { stage }
+                if appearance || matches.contains(.appearance) { appearanceCard }
+                if matches.contains(.audio) { audioCard }
+                if matches.contains(.credits) { credits }
+                PetAlertSettings(sink: alerts, mail: controller.mailAlerts, tab: tab, query: key)
+                if appearance { audioCard; credits }
+            }.id(key.isEmpty ? tab.rawValue : "search")
         }
         .onGeometryChange(for: Bool.self) { $0.size.width < 590 } action: { compact = $0 }
         .appWindowToolbar(.desktopPet) {
@@ -35,6 +75,7 @@ struct DesktopPetView: WorkspacePage {
                 .appPrimaryToolbarAction().accessibilityIdentifier("desktopPet.toggle")
         }
         .appCommands {
+            AppCommand("搜索宠物设置", key: "f") { searchRequest += 1 }
             AppCommand(actionTitle, action: togglePet)
             if controller.isEnabled { AppCommand("重置宠物位置", action: controller.resetPosition) }
         }
@@ -43,6 +84,12 @@ struct DesktopPetView: WorkspacePage {
             if alerts.enabled.contains(.customPet) { style.loadSelection() }
         }
         .onDisappear { controller.setPageVisible(false) }
+        .onChange(of: PetSettingsRequest.shared.query, initial: true) { _, value in
+            guard let value else { return }
+            query = value
+            PetSettingsRequest.shared.query = nil
+        }
+        .onChange(of: tab) { _, _ in query = ""; preview = nil }
         .onChange(of: controller.output) { preview = nil }
         .onChange(of: controller.deviceOverride) { preview = nil }
     }
@@ -129,7 +176,9 @@ struct DesktopPetView: WorkspacePage {
     }
 
     private var characterPicker: some View {
-        let pets = PetCharacter.characters(in: category)
+        let key = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matching = key.isEmpty ? [] : PetCharacter.matching(key)
+        let pets = matching.isEmpty ? PetCharacter.characters(in: category) : matching
         let columns = Array(repeating: GridItem(.flexible(), spacing: AppTokens.inlineGap),
                             count: min(pets.count, category == nil ? 6 : 5))
         return VStack(spacing: AppTokens.rowGap) {
@@ -137,12 +186,16 @@ struct DesktopPetView: WorkspacePage {
                 Text("选择宠物").font(.headline)
                 Text("\(pets.count)").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
                 Spacer()
-                Picker("宠物类别", selection: $category) {
-                    Text("全部").tag(PetCategory?.none)
-                    ForEach(PetCategory.allCases, id: \.self) { group in Text(group.rawValue).tag(group) }
+                if matching.isEmpty {
+                    Picker("宠物类别", selection: $category) {
+                        Text("全部").tag(PetCategory?.none)
+                        ForEach(PetCategory.allCases, id: \.self) { group in Text(group.rawValue).tag(group) }
+                    }
+                    .labelsHidden().pickerStyle(.segmented).fixedSize()
+                    .accessibilityIdentifier("desktopPet.category")
+                } else {
+                    Button("查看全部宠物") { category = nil; tab = .appearance; query = "" }
                 }
-                .labelsHidden().pickerStyle(.segmented).fixedSize()
-                .accessibilityIdentifier("desktopPet.category")
             }
             LazyVGrid(columns: columns, spacing: AppTokens.inlineGap) {
                 ForEach(pets, id: \.self) { pet in

@@ -20,11 +20,23 @@ struct AppGlobalShortcut: Codable, Equatable {
         keyLabel: "Space"
     )
 
+    var hasActivationModifier: Bool {
+        modifiers & UInt32(cmdKey | optionKey | controlKey) != 0
+    }
+
+    func usesSameKeys(as other: AppGlobalShortcut) -> Bool {
+        keyCode == other.keyCode && modifiers == other.modifiers
+    }
+
+    var opensLaunchpadInApp: Bool {
+        keyCode == UInt32(kVK_ANSI_L) && modifiers == UInt32(cmdKey | shiftKey)
+    }
+
     var reservedAction: String? {
-        if keyCode == UInt32(kVK_ANSI_L), modifiers == UInt32(cmdKey | shiftKey) { return "应用内打开启动台" }
+        if opensLaunchpadInApp { return "应用内打开启动台" }
         let translation = [(ScreenTranslationController.captureShortcut, "截图翻译"),
                            (ScreenTranslationController.selectionShortcut, "划词翻译")]
-        return translation.first { $0.0.keyCode == keyCode && $0.0.modifiers == modifiers }?.1
+        return translation.first { usesSameKeys(as: $0.0) }?.1
     }
 
     var displayName: String {
@@ -44,14 +56,14 @@ struct AppGlobalShortcut: Codable, Equatable {
         if flags.contains(.control) { carbonModifiers |= UInt32(controlKey) }
         if flags.contains(.shift) { carbonModifiers |= UInt32(shiftKey) }
 
-        // 全局注册裸字母或数字会妨碍正常输入，因此至少要求一个修饰键。
-        guard carbonModifiers != 0,
-              let keyLabel = Self.label(for: event) else { return nil }
-        return AppGlobalShortcut(
+        guard let keyLabel = Self.label(for: event) else { return nil }
+        let shortcut = AppGlobalShortcut(
             keyCode: UInt32(event.keyCode),
             modifiers: carbonModifiers,
             keyLabel: keyLabel
         )
+        // Shift alone is part of ordinary text entry.
+        return shortcut.hasActivationModifier ? shortcut : nil
     }
 
     private static func label(for event: NSEvent) -> String? {

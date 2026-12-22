@@ -100,7 +100,7 @@ struct RadixBitEditor: View {
     let compact: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: compact ? 6 : 9) {
             HStack(spacing: 10) {
                 Button {
                     register.showsBits.toggle()
@@ -121,11 +121,11 @@ struct RadixBitEditor: View {
             if register.showsBits {
                 let rowWidth = min(register.width, columns)
                 ForEach(0..<(register.width / rowWidth), id: \.self) { row in
-                    HStack(spacing: 7) {
-                        ForEach(0..<(rowWidth / 4), id: \.self) { group in
-                            let high = register.width - 1 - row * rowWidth - group * 4
+                    HStack(spacing: 10) {
+                        ForEach(0..<(rowWidth / 8), id: \.self) { group in
+                            let high = register.width - 1 - row * rowWidth - group * 8
                             HStack(spacing: 2) {
-                                ForEach(0..<4) { offset in bit(high - offset) }
+                                ForEach(0..<8) { offset in bit(high - offset) }
                             }
                         }
                     }
@@ -145,7 +145,7 @@ struct RadixBitEditor: View {
                     .foregroundStyle(on ? Color.white : Color.secondary)
                     .frame(maxWidth: .infinity, minHeight: compact ? 22 : 26)
                     .background(on ? Color.accentColor : AppTokens.surfaceHover, in: .rect(cornerRadius: 4))
-                Text(verbatim: String(index)).font(.system(size: 10).monospacedDigit()).foregroundStyle(.secondary)
+                Text(verbatim: String(index)).font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary)
             }.contentShape(Rectangle())
         }
         .buttonStyle(.plain).help("翻转第 \(index) 位")

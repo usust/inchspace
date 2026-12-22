@@ -60,5 +60,10 @@ enum PetCharacter: String, CaseIterable, Sendable {
         return allCases.filter { $0.details.category == category }
     }
 
+    static func matching(_ text: String) -> [Self] {
+        let query = PetSettingsQuery(text)
+        return allCases.filter { query.matches([$0.title, $0.rawValue, $0.details.category.rawValue, $0.details.credit]) }
+    }
+
     static let searchNames = allCases.map { "\($0.title) \($0.rawValue) \($0.details.credit)" }.joined(separator: " ")
 }

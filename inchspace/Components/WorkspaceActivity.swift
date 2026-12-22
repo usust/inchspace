@@ -1,0 +1,178 @@
+import SwiftUI
+
+/// A live view of outstanding work. Keep no second event history or persisted copy of service data.
+struct WorkspaceActivity {
+    var items: [WorkspaceEntry] = []
+    var showAll: () -> Void = {}
+    var review: (WorkspaceEntry.Target) -> Void = { _ in }
+
+    var reviewIssue: (WorkspaceEntry.Target) -> Void = { _ in }
+    var recent: () -> [WorkspaceEntry] = { [] }
+    var recordProjectSelection: (UUID) -> Void = { _ in }
+
+    /// Summaries must never contain raw logs, paths, account details or server responses.
+    static func reason(_ message: String, fallback: String) -> String {
+        let reasons: [([String], String)] = [
+            (["权限", "permission denied", "access denied"], "权限不足"),
+            (["timeout", "timed out", "超时"], "连接超时"),
+            (["认证", "authentication"], "认证失败"),
+            (["不存在", "no such file", "not found"], "找不到目标"),
+            (["空间不足", "no space"], "空间不足"),
+            (["拒绝连接", "connection refused"], "连接被拒绝")
+        ]
+        return reasons.first { tokens, _ in tokens.contains { message.localizedCaseInsensitiveContains($0) } }?.1 ?? fallback
+    }
+
+    static func failures(tasks: [RunnerTask], snapshots: [UUID: RunnerTaskSnapshot],
+                         sync: [FileSyncTask], running: Set<UUID>, trust: Set<UUID> = [],
+                         watchFailures: [UUID: String] = [:]) -> [WorkspaceEntry] {
+        var pending: [WorkspaceEntry] = []
+        var syncIssues: [WorkspaceEntry] = []
+        for task in sync {
+            if trust.contains(task.id) {
+                pending.append(WorkspaceEntry(id: .sync(task.id), title: task.name, subtitle: "文件同步 · 待确认服务器身份"))
+            } else if let error = task.lastFailure, !running.contains(task.id) {
+                let hint = reason(error, fallback: "查看原因")
+                syncIssues.append(WorkspaceEntry(id: .sync(task.id), title: task.name, subtitle: "同步失败 · \(hint)"))
+            } else if let error = watchFailures[task.id], task.enabled, task.mode == .realtime {
+                let hint = reason(error, fallback: "等待重连")
+                syncIssues.append(WorkspaceEntry(id: .sync(task.id), title: task.name, subtitle: "监听异常 · \(hint)"))
+            }
+        }
+        return pending + syncIssues + tasks.compactMap { task in
+            guard let snapshot = snapshots[task.id], snapshot.state == .failed else { return nil }
+            let hint = snapshot.lastExitCode.map { "退出码 \($0)" } ?? "查看日志"
+            return WorkspaceEntry(id: .task(task.id), title: task.name, subtitle: "运行失败 · \(hint)")
+        }
+    }
+
+    static func transfers(_ rows: [FileTransfer]) -> [WorkspaceEntry] {
+        rows.compactMap { transfer in
+            guard transfer.awaitingConnection || transfer.state == .failed else { return nil }
+            let status = transfer.awaitingConnection ? "传输待重连" : "传输失败"
+            let hint = transfer.error.map { reason($0, fallback: "") }
+            let detail = [status, hint?.isEmpty == false ? hint : nil, transfer.serverName].compactMap { $0 }.joined(separator: " · ")
+            return WorkspaceEntry(id: .transfer(transfer.id), title: transfer.filename, subtitle: detail)
+        }
+    }
+
+    static func distinct(_ items: [WorkspaceEntry]) -> [WorkspaceEntry] {
+        var seen = Set<WorkspaceEntry.Target>()
+        return items.filter { seen.insert($0.id).inserted }
+    }
+}
+
+extension WorkspaceSources {
+    func isPending(_ target: WorkspaceEntry.Target) -> Bool {
+        guard isValid(target) else { return false }
+        switch target {
+        case .sync(let id):
+            guard let task = sync.tasks.first(where: { $0.id == id }) else { return false }
+            return sync.isAwaitingTrust(id) || (task.lastFailure != nil && !sync.running.contains(id))
+                || (task.enabled && task.mode == .realtime && sync.watchFailuresForReview[id] != nil)
+        case .task(let id): return runner.snapshots[id]?.state == .failed
+        case .transfer(let id): return remote.transfers.transfers.contains { $0.id == id && ($0.awaitingConnection || $0.state == .failed) }
+        case .document(let id): return remote.tabs.contains { $0.editor.documents.contains { $0.id == id && $0.pending && $0.task == nil } }
+        case .approval: return true
+        default: return false
+        }
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var workspaceActivity = WorkspaceActivity()
+}
+
+struct WorkspaceActivityItems: PreferenceKey {
+    static var defaultValue: [WorkspaceEntry] { [] }
+    static func reduce(value: inout [WorkspaceEntry], nextValue: () -> [WorkspaceEntry]) { value += nextValue() }
+}
+
+/// Only emit a preference when the visible issues change. Console output and byte counters stay local.
+struct WorkspaceActivityMonitor: View {
+    @ObservedObject var runner: RunnerStore
+    @ObservedObject var sync: FileSyncStore
+    @ObservedObject var remote: RemoteFileWorkspace
+    let chat: AIChatStore?
+
+    var body: some View {
+        let trust = Set(sync.tasks.lazy.map(\.id).filter { sync.isAwaitingTrust($0) })
+        let failures = WorkspaceActivity.failures(tasks: runner.tasks, snapshots: runner.snapshots, sync: sync.tasks,
+                                                  running: sync.running, trust: trust, watchFailures: sync.watchFailuresForReview)
+        let approvals = chat?.sessions.compactMap { session -> WorkspaceEntry? in
+            guard let approval = session.approval else { return nil }
+            return WorkspaceEntry(id: .approval(approval.id), title: session.info.title,
+                                  subtitle: approval.preview == nil ? "AI 对话 · 待确认操作" : "AI 对话 · 待确认分享")
+        } ?? []
+        ZStack {
+            Color.clear.preference(key: WorkspaceActivityItems.self, value: approvals + failures)
+            TransferIssues(manager: remote.transfers)
+            ForEach(remote.tabs) { tab in EditIssues(editor: tab.editor) }
+        }.allowsHitTesting(false).accessibilityHidden(true)
+    }
+
+    private struct TransferIssues: View {
+        @ObservedObject var manager: TransferManager
+        var body: some View {
+            Color.clear.preference(key: WorkspaceActivityItems.self, value: WorkspaceActivity.transfers(manager.transfers))
+        }
+    }
+
+    private struct EditIssues: View {
+        @ObservedObject var editor: RemoteFileEditor
+        var body: some View {
+            let issues = editor.documents.compactMap { document -> WorkspaceEntry? in
+                guard document.pending && document.task == nil else { return nil }
+                return WorkspaceEntry(id: .document(document.id), title: document.item.name,
+                                      subtitle: document.disconnected ? "已断开 · 检查本地副本" : "远程编辑 · 等待回传")
+            }
+            Color.clear.preference(key: WorkspaceActivityItems.self, value: issues)
+        }
+    }
+}
+
+struct WorkspaceActivityMenu: View {
+    let items: [WorkspaceEntry]
+    let review: (WorkspaceEntry.Target) -> Void
+    @Binding var showing: Bool
+
+    var body: some View {
+        Button { showing.toggle() } label: {
+            HStack(spacing: 4) {
+                Image(systemName: items.isEmpty ? "tray" : "tray.full.fill")
+                if !items.isEmpty { Text("\(items.count)").font(.callout.weight(.semibold)).monospacedDigit() }
+            }
+        }
+        .accessibilityIdentifier("workspace.activity")
+        .accessibilityLabel("待处理事项，\(items.count) 项").help("待处理事项（\(items.count)）")
+        .popover(isPresented: $showing, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: AppTokens.inlineGap) {
+                Text("待处理事项").font(.headline).accessibilityAddTraits(.isHeader).padding(.horizontal, 8)
+                if items.isEmpty {
+                    Text("暂无待处理事项").foregroundStyle(.secondary).padding(8)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(items) { item in
+                                Button {
+                                    showing = false
+                                    review(item.id)
+                                } label: {
+                                    HStack(spacing: AppTokens.rowGap) {
+                                        OverviewToolIcon(item.id.page, size: 32)
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(item.title).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                                            Text(item.subtitle).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                                        }
+                                        Spacer(minLength: 0)
+                                        Image(systemName: "chevron.forward").foregroundStyle(.secondary)
+                                    }.padding(8).frame(height: 56).contentShape(Rectangle())
+                                }.buttonStyle(AppCardButtonStyle()).help("\(item.title) · \(item.subtitle)")
+                            }
+                        }
+                    }.frame(height: min(336, CGFloat(items.count) * 56))
+                }
+            }.padding(AppTokens.rowGap).frame(width: 350)
+        }
+    }
+}

@@ -20,12 +20,14 @@ struct AIChatSidebar<Actions: View>: View {
     let store: AIChatStore
     @Binding var query: String
     let searchRequest: Int
+    let previewID: UUID?
     let newChat: () -> Void
-    let select: (AIChatSession) -> Void
+    let select: (AIChatSession, AIChatSearchMatch?) -> Void
     @ViewBuilder let actions: (AIChatSession) -> Actions
     @State private var groups: [AIChatGroup: [AIChatSession]] = [:]
-    @State private var matches: Set<UUID> = []
+    @State private var matches: [UUID: AIChatSearchMatch] = [:]
     @State private var completed: Search?
+    @State private var pendingSubmit: String?
     @State private var searchError: String?
 
     private struct Search: Equatable {
@@ -42,7 +44,7 @@ struct AIChatSidebar<Actions: View>: View {
         let search = search
         let searching = !search.text.isEmpty && completed != search
         let visible = search.text.isEmpty ? groups : groups.mapValues { items in
-            items.filter { !searching && matches.contains($0.id) }
+            items.filter { !searching && matches[$0.id] != nil }
         }
         let first = AIChatGroup.allCases.lazy.compactMap { visible[$0]?.first }.first
         VStack(alignment: .leading, spacing: 0) {
@@ -62,7 +64,14 @@ struct AIChatSidebar<Actions: View>: View {
             .help("新建对话（⌘N）").accessibilityIdentifier("aiChat.new")
             LocalToolSearchField(prompt: "搜索历史对话", text: $query, focusRequest: searchRequest,
                                  onCancel: { query = "" }, onSubmit: {
-                if !search.text.isEmpty, search == self.search, let first { select(first) }
+                let current = self.search
+                guard !current.text.isEmpty else { return }
+                if completed != current {
+                    // Return can arrive before the debounce interval has elapsed.
+                    pendingSubmit = current.text
+                } else if search == current, let first, let match = matches[first.id] {
+                    select(first, match)
+                }
             })
                 .padding(.horizontal, AppTokens.rowGap).padding(.bottom, 8)
             if let searchError {
@@ -75,6 +84,9 @@ struct AIChatSidebar<Actions: View>: View {
                             .font(.title2).foregroundStyle(.tertiary).accessibilityHidden(true)
                         Text(search.text.isEmpty ? "发送消息后，对话记录\n会保存在这台 Mac 上" : "没有匹配的对话")
                             .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center).lineSpacing(3)
+                        if !search.text.isEmpty {
+                            Button("清除搜索") { query = "" }.buttonStyle(.link)
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity).padding(.top, 44)
@@ -88,7 +100,10 @@ struct AIChatSidebar<Actions: View>: View {
                                         .padding(.leading, 10).padding(.top, 12).padding(.bottom, 3)
                                         .accessibilityAddTraits(.isHeader)
                                     ForEach(items) { chat in
-                                        AIChatRow(info: chat.info, approval: chat.approval, selected: store.selected === chat) { select(chat) }
+                                        let match = search.text.isEmpty ? nil : matches[chat.id]
+                                        let selected = match == nil ? store.selected === chat : previewID == chat.id
+                                        AIChatRow(info: chat.info, approval: chat.approval, selected: selected,
+                                                  database: store.database, match: match) { select(chat, match) }
                                             .contextMenu { actions(chat) }.accessibilityActions { actions(chat) }
                                             .id(chat.id)
                                     }
@@ -97,7 +112,7 @@ struct AIChatSidebar<Actions: View>: View {
                         }
                         .padding(.horizontal, 9).padding(.bottom, AppTokens.rowGap)
                     }
-                    .onChange(of: store.selected?.id, initial: true) { _, id in
+                    .onChange(of: search.text.isEmpty ? store.selected?.id : previewID, initial: true) { _, id in
                         if let id { reader.scrollTo(id) }
                     }
                 }
@@ -109,13 +124,19 @@ struct AIChatSidebar<Actions: View>: View {
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in regroup() }
         .task(id: search) {
             searchError = nil
-            guard !search.text.isEmpty else { completed = nil; matches = []; return }
+            if pendingSubmit != search.text { pendingSubmit = nil }
+            guard !search.text.isEmpty else { completed = nil; matches = [:]; return }
             do {
                 try await Task.sleep(for: .milliseconds(160))
-                let hits = try await store.search(search.text)
+                let hits = try await store.searchHistory(search.text)
                 try Task.checkCancellation()
                 matches = hits
                 completed = search
+                if pendingSubmit == search.text, self.search == search {
+                    pendingSubmit = nil
+                    if let first = store.sortedSessions.first(where: { !$0.info.isBlank && hits[$0.id] != nil }),
+                       let match = hits[first.id] { select(first, match) }
+                }
             } catch {
                 if Task.isCancelled { return }
                 searchError = error.localizedDescription
@@ -134,6 +155,8 @@ private struct AIChatRow: View {
     let info: AIChatConversation
     let approval: AIChatApproval?
     let selected: Bool
+    let database: AIChatPersistence
+    let match: AIChatSearchMatch?
     let select: () -> Void
     @State private var hovered = false
 
@@ -150,7 +173,9 @@ private struct AIChatRow: View {
                     else if info.isPinned { Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.secondary) }
                 }
                 HStack(spacing: 4) {
-                    if let approval { Text(approval.action.title) }
+                    if let match {
+                        AIChatSearchSummary(database: database, match: match, title: info.title)
+                    } else if let approval { Text(approval.action.title) }
                     else {
                         if !info.draft.isEmpty { Text("草稿").foregroundStyle(Color.accentColor).fixedSize() }
                         Text(info.draft.isEmpty ? info.preview : AIChatConversation.preview(from: info.draft))
@@ -165,5 +190,32 @@ private struct AIChatRow: View {
         }
         .buttonStyle(.plain).onHover { hovered = $0 }.help(info.title)
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+private struct AIChatSearchSummary: View {
+    let database: AIChatPersistence
+    let match: AIChatSearchMatch
+    let title: String
+    @State private var excerpt: AIChatSearchExcerpt?
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if let excerpt {
+                Text(excerpt.highlighted).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            Text(match.sequences.isEmpty ? "标题匹配" : "\(match.sequences.count) 条")
+                .font(.caption.monospacedDigit()).fixedSize()
+        }
+        .task(id: match) {
+            excerpt = nil
+            if match.sequences.isEmpty {
+                excerpt = AIChatSearchExcerpt(text: title, query: match.query)
+            } else {
+                let result = try? await database.searchExcerpt(for: match)
+                if !Task.isCancelled { excerpt = result }
+            }
+        }
     }
 }

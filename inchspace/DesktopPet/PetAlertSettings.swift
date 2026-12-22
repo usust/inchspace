@@ -5,6 +5,81 @@ nonisolated enum PetSettingsTab: String, CaseIterable {
     case alerts = "提醒", shortcuts = "快捷操作", focus = "专注与休息", appearance = "外观与声音", general = "通用"
 }
 
+/// The global settings and the pet page use the same terms. Match all typed words
+/// within one setting, including its group title and nested controls.
+struct PetSettingsQuery {
+    let words: [String]
+
+    init(_ value: String) {
+        let tokens = value.split(whereSeparator: \.isWhitespace).map(String.init)
+        words = tokens.count > 1 ? tokens.filter { !["桌宠", "桌面宠物", "宠物"].contains($0) } : tokens
+    }
+
+    func matches(_ fields: [String]) -> Bool {
+        !words.isEmpty && words.allSatisfy { word in fields.contains { $0.localizedCaseInsensitiveContains(word) } }
+    }
+
+    func matchingLabel(in labels: [String]) -> String? {
+        labels.first { label in words.contains { label.localizedCaseInsensitiveContains($0) } }
+    }
+}
+
+enum PetSettingsSection: CaseIterable {
+    case preview, appearance, credits, audio, shortcuts, preset, general
+
+    private var terms: [String] {
+        switch self {
+        case .preview: ["桌面宠物姿势", "预览装饰", "跟随设备", "试戴耳机", "预览音箱", "打招呼"] + PetPosture.allCases.map(\.title)
+        case .appearance: ["外观与声音", "选择宠物", "宠物类别", "桌面大小", "重置位置", "重置宠物位置", "放到桌面", "收起宠物", "全部", PetCharacter.searchNames] + PetCategory.allCases.map(\.rawValue) + PetSize.allCases.map(\.title)
+        case .credits: ["宠物素材", "素材许可", "自定义角色"]
+        case .audio: ["外观与声音", "系统默认输出", "显示耳机与音箱装饰", "此设备的装饰", "自动识别", "扬声器"]
+        case .shortcuts: ["快捷操作", "鼠标操作", "单击", "双击", "拖动调整宠物位置", "悬停显示设备和任务状态", "右键菜单"] + PetShortcut.allCases.map(\.rawValue)
+        case .preset: ["通用", "快速配置", "预设"] + PetPreset.allCases.map(\.rawValue)
+        case .general: ["通用", "气泡与免打扰", "气泡停留时间", "优先显示会议、到期事项和重要故障", "合并下载完成提醒", "合并截图提醒", "按账户合并同时到达的邮件", "在宠物旁标记错过的提醒", "清空错过的提醒", "隐私模式 · 只显示图标", "临时静音", "静音时长", "取消静音", "全屏时暂停提醒", "定时免打扰", "开始", "结束", "全天", "次日"] + PetMuteDuration.allCases.map(\.rawValue)
+        }
+    }
+
+    static func matches(_ key: String) -> Set<Self> {
+        guard !key.isEmpty else { return [] }
+        let query = PetSettingsQuery(key)
+        return Set(allCases.filter { query.matches($0.terms) })
+    }
+}
+
+extension PetAlertKind {
+    /// Discover controls even when their parent is switched off. No monitor or permission is activated by search.
+    var settingsLabels: [String] {
+        var labels: [String] = []
+        if let source = petFolder, source != .desktopClutter { labels += ["选择文件夹…", "恢复默认"] }
+        if [.clipboard, .qr, .code, .multiline, .manual].contains(self) { labels += ["排除应用…", "添加应用…", "从排除名单移除"] }
+        switch self {
+        case .drop: labels += ["拖放操作"] + PetDropAction.groups.map(\.0) + PetDropAction.allCases.map(\.rawValue)
+        case .clipboard: labels += ["识别内容"] + PetClipboardType.allCases.map(\.rawValue)
+        case .screenshotClutter, .desktopClutter, .downloadBacklog, .largeDownloads:
+            labels += ["达到 \(folderLimit.initial) \(folderLimit.unit)时提醒", "提醒阈值"]
+        case .dock: labels += ["跟随前台窗口边缘（需辅助功能权限）", "打开辅助功能设置"]
+        case .servers: labels += ["打开服务器"]
+        case .serviceReady, .portConflict, .dependencyInstall: labels += ["打开运行中心", "本机任务"]
+        case .pythonReady: labels += ["打开 Python 环境"]
+        case .git: labels += ["选择项目…", "Git 仓库根目录", "清除"]
+        case .githubActions: labels += ["owner/repo", "GitHub 仓库", "保存", "清除"]
+        case .docker: labels += ["容器名称", "保存", "清除"]
+        case .nickname: labels += ["宠物昵称", "昵称，最多 20 个字"]
+        case .personality: labels += ["性格"] + PetPersonality.allCases.map(\.rawValue)
+        case .dailyPet: labels += ["每日随机", "选择收藏…", "清空收藏"]
+        case .customPet: labels += ["导入图片或图集…", "自定义角色", "移除…", "PNG", "WebP", "Codex 图集"]
+        case .weatherSun, .weatherRain: labels += ["选择城市…", "更改…", "清除", "选择天气城市", "城市名或拼音", "联网搜索", "Open-Meteo"]
+        case .birthday: labels += ["设置生日", "月", "日", "清除"]
+        case .focus: labels += ["开始专注", "结束计时", "专注时只显示重要提醒", "休息时长", "分钟"]
+        case .countdown: labels += ["时长", "开始倒计时", "结束计时", "分钟"]
+        case .eyes, .water, .stretch, .breakTime: labels += ["每隔几分钟", "提醒间隔"]
+        case .wechat, .qq, .feishu, .messages: labels += ["打开快捷指令", "让桌面宠物显示消息"]
+        default: break
+        }
+        return labels
+    }
+}
+
 nonisolated enum PetAlertGroup: String, CaseIterable {
     case schedule = "日历与提醒事项", files = "文件与整理", clipboard = "更多剪贴板识别"
     case system = "系统状态", devices = "设备与连接", tasks = "寸空间工具", developer = "开发与服务"
@@ -70,22 +145,30 @@ struct PetAlertSettings: View {
     @State private var expanded = Set<PetAlertGroup>()
     @State private var showsExclusions = false
     @State private var error: String?
-    @State private var query = ""
+    var query = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: AppTokens.sectionGap) {
-            switch tab {
-            case .alerts: alertSections
-            case .shortcuts:
-                groupCard(.shortcuts)
-                PetShortcutSettings(sink: sink)
-            case .focus:
-                groupCard(.focus)
-                groupCard(.wellness)
-            case .appearance: groupsCard("个性与互动")
-            case .general:
-                PetPresetSettings(sink: sink, mail: mail)
-                AppSection("气泡与免打扰") { preferences }
+            if !query.isEmpty {
+                let matches = PetSettingsSection.matches(query)
+                alertSections
+                if matches.contains(.shortcuts) { PetShortcutSettings(sink: sink) }
+                if matches.contains(.preset) { PetPresetSettings(sink: sink, mail: mail) }
+                if matches.contains(.general) { AppSection("气泡与免打扰") { preferences } }
+            } else {
+                switch tab {
+                case .alerts: alertSections
+                case .shortcuts:
+                    groupCard(.shortcuts)
+                    PetShortcutSettings(sink: sink)
+                case .focus:
+                    groupCard(.focus)
+                    groupCard(.wellness)
+                case .appearance: groupsCard("个性与互动")
+                case .general:
+                    PetPresetSettings(sink: sink, mail: mail)
+                    AppSection("气泡与免打扰") { preferences }
+                }
             }
         }
         .sheet(isPresented: $showsExclusions) { PetExcludedApps(sink: sink) }
@@ -96,16 +179,15 @@ struct PetAlertSettings: View {
 
     static func search(_ key: String) -> (kinds: [PetAlertKind], mail: Bool) {
         guard !key.isEmpty else { return (PetAlertGroup.frequent, true) }
-        let mail = [PetMailSettings.title, "Apple Mail", "iCloud", "Outlook", "邮箱"].contains {
-            $0.localizedCaseInsensitiveContains(key)
+        let query = PetSettingsQuery(key)
+        let mail = query.matches([PetMailSettings.title, "Apple Mail", "iCloud", "Outlook", "邮箱", "打开自动化设置", "发件人和主题", "收件箱"])
+        var groups: [PetAlertKind: [String]] = [:]
+        for group in PetAlertGroup.allCases {
+            for kind in group.kinds { groups[kind] = [group.rawValue, group.tab.rawValue] }
         }
         let kinds = PetAlertKind.allCases.filter { kind in
-            if kind.title.localizedCaseInsensitiveContains(key) || kind.hint.localizedCaseInsensitiveContains(key) { return true }
-            switch kind {
-            case .drop: return PetDropAction.allCases.contains { $0.rawValue.localizedCaseInsensitiveContains(key) }
-            case .clipboard: return PetClipboardType.allCases.contains { $0.rawValue.localizedCaseInsensitiveContains(key) }
-            default: return false
-            }
+            let group = groups[kind] ?? ["常用提醒"]
+            return query.matches([kind.title, kind.hint] + group + kind.settingsLabels)
         }
         return (kinds, mail)
     }
@@ -113,24 +195,23 @@ struct PetAlertSettings: View {
     @ViewBuilder private var alertSections: some View {
         let key = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let (found, mailMatch) = Self.search(key)
-        AppSection(key.isEmpty ? "常用提醒" : "搜索结果", action: {
-            HStack {
+        if !found.isEmpty || mailMatch {
+            AppSection(key.isEmpty ? "常用提醒" : "相关功能", action: {
                 if key.isEmpty { Text(stateText).font(.callout).foregroundStyle(.secondary).lineLimit(1) }
-                TextField("搜索全部功能", text: $query).textFieldStyle(.roundedBorder).frame(width: 136)
-                if !query.isEmpty { Button("清除", systemImage: "xmark.circle.fill") { query = "" }.labelStyle(.iconOnly).buttonStyle(.plain) }
-            }
-        }) {
-            AppCard {
-                VStack(alignment: .leading, spacing: AppTokens.rowGap) {
-                    rows(found)
-                    if mailMatch {
-                        if !found.isEmpty { Divider() }
-                        PetMailSettings(alerts: mail, quiet: sink.quiet || sink.focused)
-                    } else if found.isEmpty {
-                        Text("没有匹配的功能").foregroundStyle(.secondary).frame(maxWidth: .infinity)
+            }) {
+                AppCard {
+                    VStack(alignment: .leading, spacing: AppTokens.rowGap) {
+                        if !key.isEmpty, found.contains(where: PetAlertGroup.messages.kinds.contains) { shortcutInstructions }
+                        rows(found)
+                        if mailMatch {
+                            if !found.isEmpty { Divider() }
+                            PetMailSettings(alerts: mail, quiet: sink.quiet || sink.focused)
+                        }
                     }
                 }
             }
+        } else if PetSettingsSection.matches(key).isEmpty {
+            Text("没有匹配的设置").foregroundStyle(.secondary).frame(maxWidth: .infinity)
         }
         if key.isEmpty { groupsCard("更多提醒") }
     }
@@ -180,18 +261,18 @@ struct PetAlertSettings: View {
                 }.frame(minHeight: AppTokens.minRowHeight).contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityValue(expanded.contains(group) ? "已展开" : "已收起")
             if expanded.contains(group) {
-                if group == .messages {
-                    Text("在「快捷指令」中添加「让桌面宠物显示消息」，指定来源和摘要。需要由你已有的自动化传入消息，寸空间无法读取其他应用的系统通知。")
-                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    Button("打开快捷指令") {
-                        if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.shortcuts") {
-                            NSWorkspace.shared.open(app)
-                        }
-                    }
-                }
+                if group == .messages { shortcutInstructions }
                 VStack(alignment: .leading, spacing: AppTokens.rowGap) { rows(group.kinds) }
                     .padding(.leading, AppTokens.cardPadding).padding(.vertical, AppTokens.inlineGap)
             }
+        }
+    }
+
+    @ViewBuilder private var shortcutInstructions: some View {
+        Text("在「快捷指令」中添加「让桌面宠物显示消息」，指定来源和摘要。需要由你已有的自动化传入消息，寸空间无法读取其他应用的系统通知。")
+            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        Button("打开快捷指令") {
+            if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.shortcuts") { NSWorkspace.shared.open(app) }
         }
     }
 
@@ -215,6 +296,9 @@ struct PetAlertSettings: View {
                         }
                     }
                     if sink.enabled.contains(kind) { options(kind) }
+                    else if !query.isEmpty, let label = PetSettingsQuery(query).matchingLabel(in: kind.settingsLabels) {
+                        Text("开启后可设置「\(label)」").font(.callout).foregroundStyle(.secondary)
+                    }
                 }
                 Spacer(minLength: 4)
                 Toggle(kind.title, isOn: Binding(get: { sink.enabled.contains(kind) }, set: { sink.setEnabled(kind, $0) }))

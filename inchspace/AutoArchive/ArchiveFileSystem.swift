@@ -4,6 +4,13 @@ import Foundation
 
 /// All mutations use directory descriptors and the macOS exclusive-rename primitive.
 nonisolated enum ArchiveFileSystem {
+    /// Foundation may shorten /private/var to /var. Keep the physical path for O_NOFOLLOW traversal.
+    static func physicalFolder(_ url: URL) throws -> URL {
+        guard url.isFileURL, let path = realpath(url.path, nil) else { throw ArchiveError("文件夹已移动或不可访问，请重新选择。") }
+        defer { free(path) }
+        return URL(fileURLWithPath: String(cString: path), isDirectory: true)
+    }
+
     static func contains(_ child: URL, in root: URL) -> Bool {
         guard !child.pathComponents.contains(".."), !root.pathComponents.contains("..") else { return false }
         let path = child.path
@@ -56,14 +63,17 @@ nonisolated enum ArchiveFileSystem {
     static func check(_ url: URL, role: ArchiveFolderRole, config: ArchiveConfiguration) throws {
         let roots = role == .inbox ? config.inboxes : config.libraries
         guard roots.contains(where: { contains(url, in: $0) }),
-              !config.exclusions.contains(where: { contains(url, in: $0) }) else {
+              !config.excludesLocation(url) else {
             throw ArchiveError("路径已超出配置范围或被排除：\(url.path)")
         }
         let parent = try openDirectory(url.deletingLastPathComponent())
         defer { close(parent) }
         var info = stat()
-        if fstatat(parent, url.lastPathComponent, &info, AT_SYMLINK_NOFOLLOW) == 0,
-           info.st_mode & S_IFMT == S_IFLNK { throw ArchiveError("不处理符号链接：\(url.path)") }
+        let present = fstatat(parent, url.lastPathComponent, &info, AT_SYMLINK_NOFOLLOW) == 0
+        if present && info.st_mode & S_IFMT == S_IFLNK { throw ArchiveError("不处理符号链接：\(url.path)") }
+        if (!present || info.st_mode & S_IFMT == S_IFREG), config.exclusionRules?.excludes(url, size: info.st_size) == true {
+            throw ArchiveError("文件符合排除规则，已跳过。")
+        }
         try checkProtectedAncestors(url)
     }
 
@@ -84,6 +94,23 @@ nonisolated enum ArchiveFileSystem {
     static func exists(_ url: URL) -> Bool {
         var info = stat()
         return lstat(url.path, &info) == 0
+    }
+
+    /// Recovery can infer a completed move only from a confirmed missing entry.
+    static func entryExists(_ url: URL) throws -> Bool {
+        let parent = try openDirectory(url.deletingLastPathComponent())
+        defer { close(parent) }
+        var info = stat()
+        if fstatat(parent, url.lastPathComponent, &info, AT_SYMLINK_NOFOLLOW) == 0 { return true }
+        if errno == ENOENT { return false }
+        throw posixError("无法检查文件“\(url.lastPathComponent)”")
+    }
+
+    static func matchesIfPresent(_ url: URL, expected: ArchiveFingerprint) throws -> Bool {
+        guard try entryExists(url) else { return false }
+        do { return try fingerprint(url) == expected }
+        catch is CancellationError { throw CancellationError() }
+        catch { throw ArchiveError("无法核对“\(url.lastPathComponent)”。\(error.localizedDescription)") }
     }
 
     static func read(_ url: URL, maxBytes: Int) throws -> (ArchiveFingerprint, Data) {
@@ -223,12 +250,17 @@ nonisolated enum ArchiveFileSystem {
                 at: root, includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .isPackageKey],
                 options: [.skipsHiddenFiles, .skipsPackageDescendants],
                 errorHandler: { url, _ in
-                    if enumerationWarnings.count < 20 { enumerationWarnings.append("无法读取：\(url.path)") }
+                    if enumerationWarnings.count < 20, !config.excludesFile(url) { enumerationWarnings.append("无法读取：\(url.path)") }
                     return true
                 }
             ) else { throw ArchiveError("无法扫描目录：\(root.path)") }
             for case let url as URL in enumerator {
                 try Task.checkCancellation()
+                if config.excludesLocation(url) {
+                    if !result.warnings.contains(exclusionNotice) { result.warnings.append(exclusionNotice) }
+                    enumerator.skipDescendants()
+                    continue
+                }
                 visited += 1
                 if visited > 10_000 {
                     result.warnings.append("单次扫描上限为 10,000 个目录项；请缩小范围或添加排除目录。")
@@ -236,7 +268,8 @@ nonisolated enum ArchiveFileSystem {
                     return result
                 }
                 do {
-                    let values = try url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .isPackageKey])
+                    let values = try url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .isPackageKey, .fileSizeKey])
+                    if values.isRegularFile == true, config.exclusionRules?.excludes(url, size: values.fileSize.map(Int64.init)) == true { continue }
                     try check(url, role: role, config: config)
                     if values.isSymbolicLink == true || values.isPackage == true {
                         enumerator.skipDescendants()
@@ -246,10 +279,11 @@ nonisolated enum ArchiveFileSystem {
                     guard values.isRegularFile == true,
                           !["part", "crdownload", "download", "tmp", "swp"].contains(url.pathExtension.lowercased()) else { continue }
                     let fp = hashing ? try fingerprint(url) : try quickFingerprint(url)
+                    if config.exclusionRules?.excludes(url, size: fp.size) == true { continue }
                     result.files.append(ArchiveEvidence(url: url, fingerprint: fp, words: [], extractionNote: nil))
                 } catch {
                     enumerator.skipDescendants()
-                    if result.warnings.count < 20 { result.warnings.append("跳过 \(url.lastPathComponent)：\(error.localizedDescription)") }
+                    if result.warnings.count < 20, !config.excludesFile(url) { result.warnings.append("跳过 \(url.lastPathComponent)：\(error.localizedDescription)") }
                 }
             }
             result.warnings += enumerationWarnings
@@ -261,6 +295,7 @@ nonisolated enum ArchiveFileSystem {
     static func nameKey(_ name: String) -> String {
         name.decomposedStringWithCanonicalMapping.folding(options: [.caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
     }
+    static let exclusionNotice = "已跳过排除目录。"
 
     static func normalizedName(_ input: String) throws -> String {
         let replaced = input.precomposedStringWithCanonicalMapping.unicodeScalars.map { scalar -> String in

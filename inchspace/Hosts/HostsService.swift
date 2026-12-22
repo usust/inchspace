@@ -27,6 +27,7 @@ nonisolated struct HostsService: Sendable {
     }
 
     func update(_ entry: HostEntry, address: String, hostnames: [String], comment: String, in document: inout HostsDocument) throws {
+        guard !entry.isSystem else { throw HostsError.protectedSystemEntry }
         try parser.validate(address: address, hostnames: hostnames)
         guard let index = document.lines.firstIndex(where: { $0.id == entry.id }) else { throw HostsError.entryNotFound }
         var updated = entry; updated.address = address; updated.hostnames = hostnames; updated.comment = comment; updated.lineIndex = index
@@ -80,11 +81,11 @@ nonisolated struct HostsService: Sendable {
     }
 
     func save(_ document: HostsDocument, replacing expected: String? = nil) throws {
-        if let expected, try load().rendered != expected { throw HostsError.changedOnDisk }
+        if let expected, try !load().rendered.utf8.elementsEqual(expected.utf8) { throw HostsError.changedOnDisk }
         let content = document.rendered
         try validateGenerated(content)
         let original = try backupCurrent()
-        if let expected, try String(contentsOf: original, encoding: .utf8) != expected { throw HostsError.changedOnDisk }
+        if let expected, try !Data(contentsOf: original).elementsEqual(expected.utf8) { throw HostsError.changedOnDisk }
         let stagingDirectory = FileManager.default.temporaryDirectory.appending(path: "inchspace-hosts-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: stagingDirectory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: stagingDirectory) }
@@ -114,11 +115,24 @@ nonisolated struct HostsService: Sendable {
             .filter { $0.pathExtension == "backup" }.sorted { $0.lastPathComponent > $1.lastPathComponent }
     }
 
-    func restore(_ backup: URL) throws {
+    private func readBackup(_ backup: URL) throws -> HostsDocument {
         let allowed = try backups().contains { $0.standardizedFileURL == backup.standardizedFileURL }
         guard allowed else { throw HostsError.backupNotFound }
-        let data = try Data(contentsOf: backup); guard let content = String(data: data, encoding: .utf8) else { throw HostsError.invalidContent }
-        try save(parser.parse(content))
+        let info = try backup.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        guard info.isRegularFile == true, info.isSymbolicLink != true, (info.fileSize ?? .max) <= maximumBytes else { throw HostsError.invalidContent }
+        let data = try Data(contentsOf: backup)
+        guard let content = String(data: data, encoding: .utf8) else { throw HostsError.invalidContent }
+        return try parser.validatedBackup(content)
+    }
+
+    func previewRestore(_ backup: URL) throws -> HostsRestorePreview {
+        try HostsRestorePreview(backup: backup, current: load(), replacement: readBackup(backup))
+    }
+
+    func restore(_ preview: HostsRestorePreview) throws {
+        let target = try readBackup(preview.backup)
+        try preview.verify(current: load().rendered, backup: target.rendered)
+        try save(target, replacing: preview.current)
     }
 
     func flushDNS() -> Bool {

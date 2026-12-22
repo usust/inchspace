@@ -62,14 +62,20 @@ struct ArchiveBrowserPanel: View {
                 case .skipped: break
                 }
             }
-            HStack(spacing: AppTokens.inlineGap) {
-                count("文件", files.count, "doc", .secondary)
-                    .help("当前文件夹或筛选结果中的文件数量，不含目录")
-                count("待整理", counts.waiting, "clock", counts.waiting > 0 ? .orange : .secondary)
-                count("已完成", counts.completed, "checkmark.circle", counts.completed > 0 ? .green : .secondary)
-                count("失败", counts.failed, "exclamationmark.circle", counts.failed > 0 ? .red : .secondary)
+            let description = "文件 \(files.count)，待整理 \(counts.waiting)，已完成 \(counts.completed)，失败 \(counts.failed)"
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: AppTokens.inlineGap) {
+                    count("文件", files.count, "doc", .secondary)
+                    count("待整理", counts.waiting, "clock", counts.waiting > 0 ? .orange : .secondary)
+                    count("已完成", counts.completed, "checkmark.circle", counts.completed > 0 ? .green : .secondary)
+                    count("失败", counts.failed, "exclamationmark.circle", counts.failed > 0 ? .red : .secondary)
+                }.fixedSize()
+                Text("文件 \(files.count) · 待整理 \(counts.waiting) · 失败 \(counts.failed)").fixedSize()
+                Text("文件 \(files.count)").lineLimit(1)
             }
-            .fixedSize()
+            .font(.caption).monospacedDigit()
+            .accessibilityElement(children: .ignore).accessibilityLabel(description)
+            .help("\(description)（不含目录）")
             Spacer(minLength: 0)
             Menu {
                 Picker("筛选", selection: $model.filter) {
@@ -107,8 +113,14 @@ struct ArchiveBrowserPanel: View {
         }
         .overlay {
             if rows.isEmpty {
-                if model.isBrowsing {
-                    AppEmptyState(emptyText, symbol: "folder", description: "将文件放入此文件夹后即可整理。")
+                if model.workspaceScope == nil {
+                    AppEmptyState("无法访问此目录", symbol: "folder.badge.questionmark", description: "重新选择文件夹后即可浏览。")
+                } else if model.isBrowsing && !model.listingReady {
+                    ProgressView("正在读取文件夹…").controlSize(.small)
+                } else if model.isBrowsingExcludedFolder {
+                    AppEmptyState("此文件夹已排除", symbol: "folder.badge.minus", description: "内容仅供浏览，新放入的文件也不会自动整理。")
+                } else if model.isBrowsing {
+                    AppEmptyState(emptyText, symbol: "folder", description: model.canOrganize ? "将文件放入此文件夹后即可整理。" : "当前仅浏览，确认模型和目录授权后即可整理。")
                 } else {
                     AppEmptyState(emptyText, symbol: "doc.text.magnifyingglass", description: "更改筛选或搜索条件。", actionTitle: "显示全部文件") {
                         model.searchText = ""
@@ -178,7 +190,7 @@ struct ArchiveBrowserTable: View {
                 .help(item.path)
             }
             .width(min: ArchiveWorkbenchLayout.tableColumnMinimums[0], ideal: 160).customizationID("name")
-            TableColumn("整理状态", value: \.sortStatus) { item in ArchiveStatusCell(item: item) }
+            TableColumn("整理状态", value: \.sortStatus) { item in ArchiveStatusCell(item: item, selected: model.selectedPaths.contains(item.path)) }
                 .width(min: ArchiveWorkbenchLayout.tableColumnMinimums[1], ideal: 128).customizationID("status")
             TableColumn("主题", value: \.sortTopic) { item in
                 Text(item.entry?.topic ?? "—").foregroundStyle(.secondary).lineLimit(1).help(item.entry?.topic ?? "")
@@ -388,6 +400,10 @@ struct ArchiveItemStatus {
     var badge: String
 
     init(_ item: ArchiveBrowserItem) {
+        if item.excluded {
+            self.init("已排除", "保留原位置", .secondary, "minus.circle")
+            return
+        }
         if item.isDirectory {
             let stats = item.stats ?? ArchiveFolderStats()
             switch stats.headline {
@@ -437,11 +453,14 @@ struct ArchiveItemStatus {
 
 private struct ArchiveStatusCell: View {
     let item: ArchiveBrowserItem
+    let selected: Bool
 
     var body: some View {
         let status = ArchiveItemStatus(item)
         VStack(alignment: .leading, spacing: 1) {
-            Label(status.title, systemImage: status.badge).foregroundStyle(status.color).lineLimit(1)
+            Label { Text(status.title) } icon: {
+                Image(systemName: status.badge).foregroundStyle(selected ? Color.primary : status.color)
+            }.lineLimit(1)
             if let detail = status.detail, !detail.isEmpty {
                 Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
@@ -459,6 +478,7 @@ struct ArchiveBadgeLegend: View {
             AppStatusBadge("移动 · 已更改位置", severity: .success)
             AppStatusBadge("改名 · 已更改名称", severity: .success)
             AppStatusBadge("跳过 · 保留原处", severity: .neutral)
+            AppStatusBadge("排除 · 不参与整理", severity: .neutral)
             AppStatusBadge("失败 · 查看详情", severity: .error)
         }
     }

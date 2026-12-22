@@ -15,7 +15,8 @@ final class RemoteFileWorkspaceTests: XCTestCase {
         for folder in [local, remote] { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
         let persistence = ServerPersistence(fileURL: root.appending(path: "servers.json"))
         try persistence.save(ServerLibrary(servers: servers))
-        let manager = ServerManager(persistence: persistence)
+        let manager = ServerManager(persistence: persistence, credentialStore: SSHCredentialStore(
+            storedPassword: { _ in nil }, savePassword: { _, _ in XCTFail() }, deletePassword: { _ in XCTFail() }))
         let defaults = try XCTUnwrap(UserDefaults(suiteName: root.lastPathComponent))
         defaults.set(local.path, forKey: "remoteFiles.lastLocalPath")
         if trusted {
@@ -33,7 +34,9 @@ final class RemoteFileWorkspaceTests: XCTestCase {
             return ProcessResult(status: 0, output: "")
         })
         let home = remote.path
-        let workspace = RemoteFileWorkspace(defaults: defaults) { suffix, jump in
+        let workspace = RemoteFileWorkspace(defaults: defaults, recoveryDirectory: root.appending(path: "recovery"), makeEditor: { [root] in
+            RemoteFileEditor(root: root.appending(path: "edits")) { _ in }
+        }) { suffix, jump in
             RemoteFileService(controlSuffix: suffix, jumpHost: jump, transport: transport) { commands, token in
                 if commands == "pwd\n" { return ProcessResult(status: 0, output: "Remote working directory: \(home)\n") }
                 return try await OpenSSHProcess.run(executable: "/usr/bin/sftp", arguments: ["-q", "-b", "-", "-D", "/usr/libexec/sftp-server"],
@@ -53,6 +56,99 @@ final class RemoteFileWorkspaceTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(10))
         }
         throw RemoteFileError.timeout
+    }
+
+    func testImmediateCloseAndDisconnectDetectTheLastAtomicSaveWithoutPublishing() async throws {
+        let (workspace, manager) = try makeWorkspace([first])
+        defer { workspace.disconnectAll() }
+        let file = remote.appending(path: "notes.txt")
+        try Data("server".utf8).write(to: file)
+        workspace.open(first, in: manager)
+        let tab = workspace.active
+        try await wait { tab.remoteItems.count == 1 }
+        tab.edit(try XCTUnwrap(tab.remoteItems.first), in: manager)
+        let document = try XCTUnwrap(tab.editor.selected)
+        await document.task?.value
+        try Data("local".utf8).write(to: document.url, options: .atomic)
+        workspace.requestClose(tab)
+        try await wait { workspace.pendingClose === tab }
+        XCTAssertTrue(document.pending && workspace.active === tab)
+        workspace.pendingClose = nil
+        try Data("server".utf8).write(to: document.url, options: .atomic)
+        await tab.editor.checkForChanges()
+        XCTAssertFalse(document.pending)
+        try Data("local again".utf8).write(to: document.url, options: .atomic)
+        tab.requestConnection(to: nil, credential: nil)
+        try await wait { tab.pendingConnectionChange != nil }
+        XCTAssertEqual(tab.connectionState, .connected)
+        XCTAssertEqual(try Data(contentsOf: file), Data("server".utf8))
+        tab.pendingConnectionChange = nil
+        workspace.requestClose(tab)
+        try await wait { workspace.pendingClose === tab }
+        workspace.close(tab)
+        XCTAssertEqual(try Data(contentsOf: document.url), Data("local again".utf8))
+        XCTAssertEqual(try Data(contentsOf: file), Data("server".utf8))
+    }
+
+    func testLaterSaveNeedsNewApprovalBeforeFinishingDisconnectingOrClosing() async throws {
+        let (workspace, manager) = try makeWorkspace([first])
+        defer { workspace.disconnectAll() }
+        let file = remote.appending(path: "document.txt")
+        try Data("server".utf8).write(to: file)
+        workspace.open(first, in: manager)
+        let tab = workspace.active
+        try await wait { tab.remoteItems.count == 1 }
+        tab.edit(try XCTUnwrap(tab.remoteItems.first), in: manager)
+        let document = try XCTUnwrap(tab.editor.selected)
+        await document.task?.value
+        try Data("first".utf8).write(to: document.url, options: .atomic)
+        tab.editor.requestFinish(document)
+        try await wait { tab.editor.pendingFinish === document }
+        tab.editor.pendingFinish = nil
+        tab.requestConnection(to: nil, credential: nil)
+        try await wait { tab.pendingConnectionChange != nil }
+        let initial = try XCTUnwrap(tab.pendingConnectionChange)
+        try Data("second".utf8).write(to: document.url, options: .atomic)
+        tab.confirmConnectionChange(initial)
+        try await wait { tab.pendingConnectionChange != nil }
+        XCTAssertNotEqual(tab.pendingConnectionChange?.edits, initial.edits)
+        XCTAssertEqual(tab.connectionState, .connected)
+        tab.pendingConnectionChange = nil
+        workspace.requestClose(tab)
+        try await wait { workspace.pendingClose === tab }
+        let firstClose = try XCTUnwrap(workspace.closeReview)
+        try Data("third".utf8).write(to: document.url, options: .atomic)
+        workspace.confirmClose(firstClose)
+        try await wait { workspace.pendingClose === tab }
+        let secondClose = try XCTUnwrap(workspace.closeReview)
+        XCTAssertNotEqual(secondClose.edits, firstClose.edits)
+        XCTAssertEqual(tab.connectionState, .connected)
+        workspace.confirmClose(secondClose)
+        try await wait { workspace.active !== tab }
+        XCTAssertEqual(try Data(contentsOf: document.url), Data("third".utf8))
+        XCTAssertEqual(try Data(contentsOf: file), Data("server".utf8))
+    }
+
+    func testServerReviewIncludesALocalEditMadeImmediatelyBeforeConfirmation() async throws {
+        let (workspace, manager) = try makeWorkspace([first])
+        defer { workspace.disconnectAll() }
+        let file = remote.appending(path: "server.txt")
+        try Data("server".utf8).write(to: file)
+        workspace.open(first, in: manager)
+        let tab = workspace.active
+        try await wait { tab.remoteItems.count == 1 }
+        tab.edit(try XCTUnwrap(tab.remoteItems.first), in: manager)
+        let document = try XCTUnwrap(tab.editor.selected)
+        await document.task?.value
+        let dependencies = ServerDependencies(files: workspace)
+        let before = await dependencies.checkedImpact(of: [first], in: manager.servers)
+        XCTAssertFalse(before.items.contains { $0.id == .document(document.id) })
+        try Data("not uploaded".utf8).write(to: document.url, options: .atomic)
+        let after = await dependencies.checkedImpact(of: [first], in: manager.servers)
+        XCTAssertTrue(after.items.contains { $0.id == .document(document.id) && $0.canLocate })
+        XCTAssertNotEqual(before, after)
+        XCTAssertTrue(document.pending && document.canUpload)
+        XCTAssertEqual(try Data(contentsOf: file), Data("server".utf8))
     }
 
     func testReusingAndNavigatingSavedConnectionsPreservesEachTabsSelections() async throws {
@@ -125,6 +221,29 @@ final class RemoteFileWorkspaceTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: file), data)
     }
 
+    func testQuitChecksAreNonDestructiveUntilConfirmedAndNoNewTransfersStartAfterwards() async throws {
+        let (workspace, manager) = try makeWorkspace([first])
+        try Data("content".utf8).write(to: remote.appending(path: "file"))
+        workspace.open(first, in: manager)
+        let tab = workspace.active
+        try await wait { tab.remoteItems.count == 1 }
+        let queue = workspace.transfers
+        let id = queue.enqueue(direction: .download, source: "file", destination: "local", totalBytes: 7,
+                               connectionGeneration: tab.connectionGeneration, progressSize: { 0 }) { _ in
+            try await Task.sleep(for: .seconds(15))
+        }
+        let warnings = await workspace.pendingOperations()
+        XCTAssertEqual(warnings, ["1 项文件传输尚未完成。"])
+        XCTAssertEqual(tab.connectionState, .connected)
+        XCTAssertEqual(queue.transfers.first?.state, .transferring)
+        await workspace.prepareForTermination()
+        XCTAssertFalse(workspace.hasPendingShutdownWork)
+        XCTAssertEqual(tab.connectionState, .disconnected)
+        XCTAssertEqual(queue.transfers.first?.state, .cancelled)
+        queue.enqueue(direction: .download, source: "late", destination: "late", totalBytes: 1, progressSize: { 0 }) { _ in XCTFail() }
+        XCTAssertEqual(queue.transfers.map(\.id), [id])
+    }
+
     func testClosingAPausedTabRequiresConfirmationAndCannotCancelAnotherTabsTransfer() async throws {
         let (workspace, manager) = try makeWorkspace([first, second])
         defer { workspace.disconnectAll() }
@@ -139,6 +258,8 @@ final class RemoteFileWorkspaceTests: XCTestCase {
         let transfer = try XCTUnwrap(queue.transfers.first)
         queue.pause(transfer.id)
         XCTAssertEqual(queue.transfers.first?.state, .paused)
+        let warnings = await workspace.pendingOperations()
+        XCTAssertTrue(warnings.isEmpty)
         let tools = AIChatRemoteTools(model: workspace)
         XCTAssertTrue(try tools.targets(for: .cancelTransfer).isEmpty)
         workspace.select(original)

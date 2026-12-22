@@ -5,6 +5,28 @@ import XCTest
 
 @MainActor
 final class AppWindowPreferencesTests: XCTestCase {
+    func testShiftAloneNeverCapturesOrdinaryTypingEvenAfterUpgrade() throws {
+        func shortcut(_ flags: NSEvent.ModifierFlags) throws -> AppGlobalShortcut? {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+                timestamp: 0, windowNumber: 0, context: nil, characters: "A", charactersIgnoringModifiers: "a",
+                isARepeat: false, keyCode: UInt16(kVK_ANSI_A)))
+            return AppGlobalShortcut.from(event)
+        }
+        XCTAssertNil(try shortcut([]))
+        XCTAssertNil(try shortcut([.shift, .capsLock]))
+        XCTAssertEqual(try shortcut([.option, .shift])?.displayName, "⌥⇧ A")
+        let (defaults, name) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let controller = AppVisibilityController(preferences: AppWindowPreferences(defaults: defaults))
+        let stored = AppGlobalShortcut(keyCode: UInt32(kVK_ANSI_A), modifiers: UInt32(shiftKey), keyLabel: "A")
+        XCTAssertFalse(controller.setGlobalShortcut(stored))
+        XCTAssertEqual(controller.preferences.shortcut, .defaultShortcut)
+        controller.preferences.setShortcut(stored)
+        controller.registerStoredShortcut()
+        XCTAssertTrue(controller.requiresVisibleIcon)
+        XCTAssertTrue(controller.shortcutRegistrationError?.contains("正常输入") == true)
+    }
+
     func testNewPreferencesUseLauncherFriendlyDefaults() {
         let (defaults, suiteName) = makeDefaults()
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -108,6 +130,19 @@ final class AppWindowPreferencesTests: XCTestCase {
         controller.setShowsDockIcon(false)
         XCTAssertTrue(preferences.showsDockIcon)
         XCTAssertEqual(AppWindowPreferences(defaults: defaults).shortcut, shortcut)
+    }
+
+    func testUpgradeDoesNotRegisterAStoredToolCommandAsAGlobalKey() {
+        let (defaults, suiteName) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let preferences = AppWindowPreferences(defaults: defaults)
+        let key = AppGlobalShortcut(keyCode: UInt32(kVK_ANSI_D), modifiers: UInt32(cmdKey), keyLabel: "D")
+        preferences.setShortcut(key)
+        let controller = AppVisibilityController(preferences: preferences)
+        controller.registerStoredShortcut()
+        XCTAssertTrue(controller.requiresVisibleIcon)
+        XCTAssertTrue(controller.shortcutRegistrationError?.contains("已用于") == true)
+        XCTAssertEqual(AppWindowPreferences(defaults: defaults).shortcut, key)
     }
 
     func testRecreatingWindowFromLaunchpadPreservesCustomShortcutAndSavedCategory() {

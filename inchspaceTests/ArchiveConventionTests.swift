@@ -210,10 +210,9 @@ final class ArchiveConventionTests: XCTestCase {
         try f.write("Research/a.txt")
         let service = try await f.service()
         var audits = 0
-        var fails = true
         let planner = f.planner(audit: { _ in
             audits += 1
-            if fails { throw ArchiveAIUnavailable("模型没有响应") }
+            if audits <= 2 { throw ArchiveAIUnavailable("模型没有响应") }
             return ArchiveAuditResponse(folders: [.init(path: "Research", category: "项目")])
         })
         let first = try await f.autopilot(service, planner: planner).run()
@@ -222,7 +221,6 @@ final class ArchiveConventionTests: XCTestCase {
         XCTAssertEqual(failedStatus, .failed)
         _ = try await f.autopilot(service, planner: planner).run()
         XCTAssertEqual(audits, 2, "Nothing changed, but a failed audit is asked again.")
-        fails = false
         _ = try await f.autopilot(service, planner: planner).run()
         XCTAssertEqual(audits, 3)
         let completeStatus = await service.snapshot().audit?.status

@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import Synchronization
 
 struct WebsiteMetadata: Sendable, Equatable {
     let title: String?
@@ -13,28 +14,60 @@ struct WebsiteMetadata: Sendable, Equatable {
 }
 
 enum WebsiteMetadataService {
-    nonisolated static func metadata(for url: URL) async -> WebsiteMetadata? {
+    private nonisolated static let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForResource = 8
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
+        return URLSession(configuration: configuration)
+    }()
+
+    @concurrent static func metadata(for url: URL) async -> WebsiteMetadata? {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 8
+        request.cachePolicy = .returnCacheDataElseLoad
+        request.setValue(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X) AppleWebKit/605.1.15 Safari/605.1.15",
+            forHTTPHeaderField: "User-Agent"
+        )
+        request.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
+        guard let (data, response) = await download(request),
+              let html = decodeHTML(data, charset: response.textEncodingName),
+              !Task.isCancelled else { return nil }
+        return parse(html: html, baseURL: response.url ?? url)
+    }
+
+    @concurrent static func download(_ request: URLRequest) async -> (Data, HTTPURLResponse)? {
+        let limit = 4 * 1_024 * 1_024
+        guard !Task.isCancelled, let url = request.url, WebsiteRedirectPolicy.allows(url) else { return nil }
         do {
-            var request = URLRequest(url: url)
-            request.timeoutInterval = 8
-            request.cachePolicy = .returnCacheDataElseLoad
-            request.setValue(
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X) AppleWebKit/605.1.15 Safari/605.1.15",
-                forHTTPHeaderField: "User-Agent"
-            )
-            request.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
-
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard data.count <= 4 * 1_024 * 1_024,
-                  let response = response as? HTTPURLResponse,
-                  (200..<300).contains(response.statusCode),
-                  let html = String(data: data, encoding: .utf8)
-                    ?? String(data: data, encoding: .isoLatin1) else { return nil }
-
-            return parse(html: html, baseURL: response.url ?? url)
+            let (bytes, response) = try await session.bytes(for: request, delegate: WebsiteRedirectPolicy())
+            defer { bytes.task.cancel() }
+            guard let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode),
+                  response.expectedContentLength <= limit else { return nil }
+            var data = Data()
+            for try await byte in bytes {
+                guard data.count < limit else { return nil }
+                data.append(byte)
+            }
+            try Task.checkCancellation()
+            return (data, response)
         } catch {
             return nil
         }
+    }
+
+    nonisolated static func decodeHTML(_ data: Data, charset: String?) -> String? {
+        let encoding = charset ?? firstMatch(
+            pattern: #"<meta\b[^>]*\bcharset\s*=\s*["']?([a-z0-9_-]+)"#,
+            in: String(decoding: data.prefix(4096), as: UTF8.self), options: [.caseInsensitive]
+        )
+        if let encoding, ["gbk", "gb2312", "gb18030"].contains(encoding.lowercased()) {
+            let cfEncoding = CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+            let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(cfEncoding))
+            if let html = String(data: data, encoding: gb18030) { return html }
+        }
+        return String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1)
     }
 
     nonisolated static func parse(html: String, baseURL: URL) -> WebsiteMetadata {
@@ -56,7 +89,7 @@ enum WebsiteMetadataService {
             guard relationships.contains(where: { $0 == "icon" || $0 == "apple-touch-icon" }),
                   let href = attributes["href"],
                   let resolved = URL(string: decodeHTMLEntities(href), relativeTo: baseURL)?.absoluteURL,
-                  ["http", "https"].contains(resolved.scheme?.lowercased() ?? "") else { return nil }
+                  WebsiteRedirectPolicy.allows(resolved) else { return nil }
 
             let declaredSize = attributes["sizes"]?
                 .lowercased()
@@ -153,5 +186,25 @@ enum WebsiteMetadataService {
             }
         }
         return result
+    }
+}
+
+/// Each metadata or icon request owns a separate redirect budget.
+nonisolated final class WebsiteRedirectPolicy: NSObject, URLSessionTaskDelegate {
+    private let remaining = Mutex(3)
+
+    static func allows(_ url: URL) -> Bool {
+        ["http", "https"].contains(url.scheme?.lowercased() ?? "") &&
+            url.host()?.isEmpty == false && url.user == nil && url.password == nil
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        let allowed = remaining.withLock { count in
+            guard count > 0, let url = request.url, Self.allows(url) else { return false }
+            count -= 1
+            return true
+        }
+        completionHandler(allowed ? request : nil)
     }
 }

@@ -22,8 +22,9 @@ struct LaunchpadPersistenceService {
     }
 
     func load() throws -> LaunchpadLibrary? {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
-        let data = try Data(contentsOf: fileURL)
+        let data: Data
+        do { data = try Data(contentsOf: fileURL) }
+        catch CocoaError.fileReadNoSuchFile { return nil }
         if let library = try? LaunchpadJSONCodec.decode(LaunchpadLibrary.self, from: data) {
             return library
         }
@@ -36,9 +37,10 @@ struct LaunchpadPersistenceService {
 
     func save(_ library: LaunchpadLibrary) throws {
         let directoryURL = fileURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
         let data = try LaunchpadJSONCodec.encode(library)
-        try data.write(to: fileURL, options: .atomic)
+        try PrivateFile.writeAtomically(data, to: fileURL)
     }
 }
 

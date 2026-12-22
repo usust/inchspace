@@ -15,7 +15,7 @@ struct HostsView: WorkspacePage {
     @StateObject private var batch = AppBatchOperation<UUID>()
     @SceneStorage("hosts.columns") private var columns = TableColumnCustomization<HostEntry>()
     @State private var sortOrder = [KeyPathComparator(\HostEntry.lineIndex)]
-    @State private var restoreCandidate: URL?
+    @State private var confirmsRestore = false
 
     private var selected: [HostEntry] {
         let ids = selection
@@ -74,13 +74,13 @@ struct HostsView: WorkspacePage {
             Button("删除映射", role: .destructive) { apply(.delete, to: rows) }
             Button("取消", role: .cancel) {}
         } message: { rows in Text(AppBatchConfirmation.message(names: rows.map(\.hostnameText), consequence: "将从 /etc/hosts 移除所选映射并重新解析地址。系统记录会跳过，原内容可从备份恢复。")) }
-        .confirmationDialog("导入 \(model.imported.count) 条 Hosts 映射？", isPresented: Binding(get: { !model.imported.isEmpty }, set: { if !$0 { model.imported = [] } }), titleVisibility: .visible, presenting: model.imported) { rows in
-            Button("导入并应用") {
+        .sheet(isPresented: Binding(get: { !model.imported.isEmpty }, set: { if !$0 { model.imported = [] } })) {
+            HostsImportSheet(preview: HostsImportPreview(model.imported, document: model.document)) { rows in
+                model.imported = []
                 let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
                 batch.run(groups: [rows.map(\.id)], title: "导入 Hosts 映射", operation: { ids in try await model.importMappings(ids.compactMap { byID[$0] }) }, completion: { _ in })
             }
-            Button("取消", role: .cancel) {}
-        } message: { rows in Text(AppBatchConfirmation.message(names: rows.map(\.hostnameText), consequence: "将追加到 /etc/hosts，系统记录会跳过。系统会请求一次管理员授权。")) }
+        }
         .task {
             model.searchText = query; model.filter = HostsFilter(rawValue: filter) ?? .all; reload()
             if selection.isEmpty, let key = oldSelection, let row = model.entries.first(where: { "\($0.lineIndex)|\($0.address)|\($0.hostnameText)" == key }) { selection = [row.id] }
@@ -118,7 +118,7 @@ struct HostsView: WorkspacePage {
             Picker("状态", selection: $model.filter) {
                 ForEach(HostsFilter.allCases) { Text($0.title).tag($0) }
             }.pickerStyle(.menu)
-        }.padding(12)
+        }.frame(maxWidth: .infinity, alignment: .leading).padding(12)
     }
 
     private var list: some View {
@@ -146,7 +146,7 @@ struct HostsView: WorkspacePage {
         .contextMenu(forSelectionType: UUID.self) { ids in
             let rows = model.entries.filter { ids.contains($0.id) }
             if rows.count == 1, let entry = rows.first {
-                Button("编辑映射") { model.edit(entry) }.disabled(model.isSaving)
+                Button("编辑映射") { model.edit(entry) }.disabled(model.isSaving || entry.isSystem)
                 Button("复制 IP") { model.copy(entry.address) }
                 Button("复制主机名") { model.copy(entry.hostnameText) }
             }
@@ -160,7 +160,7 @@ struct HostsView: WorkspacePage {
                 Button("刷新", action: reload).disabled(model.isSaving)
             }
         } primaryAction: { ids in
-            if ids.count == 1, !model.isSaving, let entry = model.entries.first(where: { ids.contains($0.id) }) { model.edit(entry) }
+            if ids.count == 1, !model.isSaving, let entry = model.entries.first(where: { ids.contains($0.id) }), !entry.isSystem { model.edit(entry) }
         }
         .focused($listFocused)
         .onChange(of: batch.result) { _, result in if result != nil { listFocused = true } }
@@ -219,11 +219,13 @@ struct HostsView: WorkspacePage {
     }
 
     private var backupsSheet: some View {
-        AppEditorSheet("Hosts 备份", width: 640) {
+        AppEditorSheet(model.restorePreview == nil ? "Hosts 备份" : "恢复差异预览", width: 640) {
             VStack(spacing: 0) {
                 if let error = model.presentedError { AppBanner(error.message, severity: .error) }
                 if model.isSaving { ProgressView("正在恢复 Hosts…").controlSize(.small) }
-                if model.backups.isEmpty {
+                if model.previewing { ProgressView("正在比较当前 Hosts…").controlSize(.small) }
+                else if let preview = model.restorePreview { HostsRestoreComparison(preview: preview) }
+                else if model.backups.isEmpty {
                     AppEmptyState("暂无备份", symbol: "clock.arrow.circlepath", description: "下次写入 Hosts 后，可在这里查看备份。")
                 } else {
                     List(model.backups, id: \.self) { backup in
@@ -234,17 +236,70 @@ struct HostsView: WorkspacePage {
                                 Text(backup.path).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                             }
                             Spacer()
-                            Button("恢复…") { restoreCandidate = backup }.disabled(model.isSaving)
-                                .help(model.isSaving ? "正在恢复 Hosts" : "使用所选备份恢复 Hosts")
+                            Button("预览差异…") { model.previewRestore(backup) }.disabled(model.isSaving)
                         }.frame(minHeight: 44)
                     }.listStyle(.inset)
                 }
-            }.frame(height: 320)
-        } footer: { Button("完成") { model.showsBackups = false }.keyboardShortcut(.cancelAction) }
-        .confirmationDialog("恢复 \(restoreCandidate?.lastPathComponent ?? "备份")？", isPresented: Binding(get: { restoreCandidate != nil }, set: { if !$0 { restoreCandidate = nil } }), titleVisibility: .visible, presenting: restoreCandidate) { backup in
-            Button("恢复备份", role: .destructive) { model.restore(backup) }
+            }.frame(height: 350)
+        } footer: {
+            if let preview = model.restorePreview {
+                Button("返回备份列表") { model.restorePreview = nil }.keyboardShortcut(.cancelAction).disabled(model.isSaving)
+                Spacer()
+                Button("恢复此备份…") { confirmsRestore = true }.disabled(!preview.hasChanges || model.isSaving)
+            } else {
+                Button("完成") { model.showsBackups = false }.keyboardShortcut(.cancelAction).disabled(model.previewing || model.isSaving)
+            }
+        }
+        .interactiveDismissDisabled(model.isSaving || model.previewing)
+        .confirmationDialog("恢复 \(model.restorePreview?.backup.lastPathComponent ?? "备份")？", isPresented: $confirmsRestore, titleVisibility: .visible, presenting: model.restorePreview) { preview in
+            Button("恢复备份", role: .destructive) { model.restore(preview) }
             Button("取消", role: .cancel) {}
-        } message: { _ in Text("当前 /etc/hosts 将被所选备份替换，系统会使用恢复后的映射解析地址。") }
+        } message: { preview in Text("\(preview.summary)\n将先备份当前 /etc/hosts，再用所选备份完整替换，包含注释和系统记录。需要管理员授权。") }
+    }
+}
+
+private struct HostsRestoreComparison: View {
+    let preview: HostsRestorePreview
+    @State private var raw = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: AppTokens.inlineGap) {
+            Text(preview.backup.lastPathComponent).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+            HStack {
+                Text(preview.summary).font(.headline).monospacedDigit()
+                Spacer()
+                if !preview.rows.isEmpty {
+                    Picker("显示方式", selection: $raw) {
+                        Text("域名变化").tag(false)
+                        Text("对照原文").tag(true)
+                    }.labelsHidden().pickerStyle(.segmented).fixedSize()
+                }
+            }
+            if preview.altersSystem { Label("涉及系统默认映射，请对照原文后再决定。", systemImage: "exclamationmark.triangle").foregroundStyle(.orange) }
+            if raw || preview.rows.isEmpty {
+                HStack(alignment: .top) {
+                    document("当前 Hosts", preview.current)
+                    Divider()
+                    document("恢复后", preview.replacement)
+                }
+            } else {
+                List(preview.rows) { row in
+                    HStack {
+                        Text(row.change.rawValue).foregroundStyle(.secondary).frame(width: 62, alignment: .leading)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(row.id).fontWeight(.medium)
+                            Text(row.detail).font(.callout.monospaced())
+                        }.textSelection(.enabled)
+                    }.padding(.vertical, 3)
+                }.listStyle(.inset)
+            }
+        }.padding(AppTokens.rowGap)
+    }
+    private func document(_ title: String, _ text: String) -> some View {
+        VStack(alignment: .leading) {
+            Text(title).font(.callout.weight(.medium))
+            ScrollView([.horizontal, .vertical]) { Text(verbatim: text).font(.callout.monospaced()).textSelection(.enabled) }
+        }.frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -269,6 +324,54 @@ private struct HostEditorSheet: View {
                 .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
                 .disabled(draft.address.trimmingCharacters(in: .whitespaces).isEmpty || draft.hostnames.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .help("填写 IP 地址与主机名后可保存")
+        }
+    }
+}
+
+private struct HostsImportSheet: View {
+    let preview: HostsImportPreview
+    let onApply: ([HostEntry]) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var includesConflicts = false
+    @State private var includesDuplicates = false
+
+    var body: some View {
+        let groups = Dictionary(grouping: preview.rows, by: \.category)
+        let selected = preview.selected(includingConflicts: includesConflicts, includingDuplicates: includesDuplicates)
+        AppEditorSheet("预览 Hosts 导入", width: AppTokens.sheetWide) {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: AppTokens.inlineGap) {
+                    ForEach(HostsImportPreview.Category.allCases, id: \.self) { category in
+                        if let rows = groups[category] {
+                            HStack {
+                                Text("\(category.rawValue) · \(rows.count)").font(.headline)
+                                Spacer()
+                                switch category {
+                                case .added: Text("将追加").foregroundStyle(.secondary)
+                                case .system: Text("跳过").foregroundStyle(.secondary)
+                                case .conflict: Toggle("保留原映射并追加冲突项", isOn: $includesConflicts)
+                                case .duplicate: Toggle("也追加重复项", isOn: $includesDuplicates)
+                                }
+                            }.padding(.top, AppTokens.inlineGap)
+                            ForEach(rows) { row in
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(HostsParser().export([row.entry])).font(.callout.monospaced()).textSelection(.enabled)
+                                    if !row.conflicts.isEmpty {
+                                        Label(row.conflicts.joined(separator: "、"), systemImage: "exclamationmark.triangle")
+                                            .font(.callout).foregroundStyle(.secondary)
+                                    }
+                                }
+                                Divider()
+                            }
+                        }
+                    }
+                }.padding(.horizontal, AppTokens.inlineGap)
+            }.frame(height: 280)
+            Text("已选 \(selected.count) 条，将按原顺序追加到 /etc/hosts。保留现有映射，应用时需要管理员授权。")
+                .font(.callout).foregroundStyle(.secondary)
+        } footer: {
+            Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+            Button("导入并应用") { onApply(selected) }.keyboardShortcut(.defaultAction).disabled(selected.isEmpty)
         }
     }
 }

@@ -9,6 +9,36 @@ nonisolated enum ArchiveCleaner {
         let removedPaths: [String]
     }
 
+    /// Only allow replacing the exact file shown in the confirmation.
+    struct Original: Sendable, Equatable {
+        private let device: dev_t
+        private let inode: ino_t
+        private let length: off_t
+        private let modified: Duration
+        private let changed: Duration
+
+        init(at source: URL) throws {
+            var info = stat()
+            guard source.isFileURL, source.pathExtension.lowercased() == "zip",
+                  lstat(source.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+                throw SystemToolError(message: "请选择可读取的 ZIP 文件。")
+            }
+            device = info.st_dev
+            inode = info.st_ino
+            length = info.st_size
+            modified = .seconds(info.st_mtimespec.tv_sec) + .nanoseconds(info.st_mtimespec.tv_nsec)
+            changed = .seconds(info.st_ctimespec.tv_sec) + .nanoseconds(info.st_ctimespec.tv_nsec)
+        }
+
+        func limits(for source: URL) -> Limits {
+            Limits(maximumEntries: 500_000, maximumOutputBytes: 64 * 1024 * 1024, deadline: .now + .seconds(300)) {
+                guard (try? Original(at: source)) == self else {
+                    throw SystemToolError(message: "预览后原包已更改，请重新预览。")
+                }
+            }
+        }
+    }
+
     /// A caller with a one-time file selection can bind each read and the final publish to that selection.
     struct Limits {
         let maximumEntries: Int
@@ -40,7 +70,7 @@ nonisolated enum ArchiveCleaner {
     }
 
     /// No matching entries means no write, even in copy mode.
-    static func clean(_ source: URL, mode: SaveMode = .inPlace) throws -> Result? {
+    static func clean(_ source: URL, mode: SaveMode = .copy) throws -> Result? {
         try clean(source, mode: mode, limits: nil)
     }
 
@@ -79,6 +109,7 @@ nonisolated enum ArchiveCleaner {
                   current[.size] as? UInt64 == original[.size] as? UInt64 else {
                 throw SystemToolError(message: "原压缩包在清理期间已更改，请重新选择。")
             }
+            try limits?.validateSource()
             _ = try manager.replaceItemAt(source, withItemAt: temporary)
             output = source
         case .copy:

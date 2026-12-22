@@ -32,7 +32,7 @@ enum LaunchpadOpenService {
             switch self {
             case .applicationUnavailable: "找不到这个应用，它可能已移动或卸载。"
             case .directoryUnavailable: "目录不存在或授权已失效，请重新选择该目录。"
-            case .invalidWebsite: "网站地址无效，请检查后重试。"
+            case .invalidWebsite: "请输入有效的 HTTP 或 HTTPS 地址，网址中不能包含空白字符。"
             case let .openFailed(message): "无法打开：\(message)"
             }
         }
@@ -62,7 +62,8 @@ enum LaunchpadOpenService {
                 to: item.bookmarkData,
                 fallbackURL: fallbackURL
             ) { url in
-                guard FileManager.default.fileExists(atPath: url.path) else {
+                var directory: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: url.path, isDirectory: &directory), directory.boolValue else {
                     throw OpenError.directoryUnavailable
                 }
                 return NSWorkspace.shared.open(url)
@@ -82,7 +83,7 @@ enum LaunchpadOpenService {
                 .flatMap(Bundle.init(url:))?
                 .bundleIdentifier
             guard NSWorkspace.shared.open(url) else {
-                throw OpenError.openFailed(url.absoluteString)
+                throw OpenError.openFailed(url.host() ?? "网站")
             }
             return OpenedDestination(
                 runningApplication: nil,
@@ -114,22 +115,32 @@ enum LaunchpadOpenService {
         }
     }
 
-    static func normalizedWebsiteURL(from input: String) -> URL? {
-        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let candidate: String
-        if trimmed.range(of: "://") == nil {
-            candidate = "https://\(trimmed)"
-        } else {
-            candidate = trimmed
-        }
-
+    nonisolated static func normalizedWebsiteURL(from input: String) -> URL? {
+        let trimmed = input.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty,
+              trimmed.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil else { return nil }
+        let hasScheme = trimmed.range(of: #"^[A-Za-z][A-Za-z0-9+.-]*://"#, options: .regularExpression) != nil
+        let candidate = hasScheme ? trimmed : "https://\(trimmed)"
         guard let components = URLComponents(string: candidate),
               let scheme = components.scheme?.lowercased(),
               ["http", "https"].contains(scheme),
-              let host = components.host,
-              !host.isEmpty,
+              components.user == nil, components.password == nil,
+              let host = components.encodedHost, !host.isEmpty,
+              !candidate.dropFirst(scheme.count + 3).prefix(while: { !"/?#".contains($0) }).hasSuffix(":"),
+              (1...65535).contains(components.port ?? 443),
               let url = components.url else { return nil }
+        if host.hasPrefix("["), host.hasSuffix("]") {
+            var address = in6_addr()
+            guard inet_pton(AF_INET6, String(host.dropFirst().dropLast()), &address) == 1 else { return nil }
+        } else {
+            // Validate the ASCII representation so internationalized domain names remain usable.
+            let domain = host.hasSuffix(".") ? host.dropLast() : host[...]
+            guard !domain.isEmpty, domain.count <= 253,
+                  domain.split(separator: ".", omittingEmptySubsequences: false).allSatisfy({ label in
+                      (1...63).contains(label.count) && label.first != "-" && label.last != "-" &&
+                      label.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+                  }) else { return nil }
+        }
         return url
     }
 

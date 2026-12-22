@@ -88,6 +88,8 @@ struct RunnerTask: Codable, Identifiable, Hashable, Sendable {
     var groupID: UUID?
     var isFavorite = false
     var createdAt = Date()
+    var pythonEnvironmentID: UUID?
+    var pythonEnvironmentPath: String?
 }
 
 struct RunnerTaskSection: Identifiable {
@@ -104,9 +106,30 @@ struct RunnerTaskSnapshot: Identifiable, Sendable {
     var cpuPercent: Double = 0
     var memoryBytes: UInt64 = 0
     var startedAt: Date?
+    var finishedAt: Date?
     var lastExitCode: Int32?
     var logs: [RunnerLogEntry] = []
+    var omittedLogCount = 0
     var detectedWebURL: URL?
+
+    mutating func markPaused() {
+        state = .paused
+        cpuPercent = 0
+    }
+
+    mutating func appendLogs(_ entries: [RunnerLogEntry]) {
+        logs.append(contentsOf: entries)
+        let overflow = logs.count - 4_000
+        if overflow > 0 {
+            logs.removeFirst(overflow)
+            omittedLogCount += overflow
+        }
+    }
+
+    mutating func clearLogs() {
+        logs.removeAll()
+        omittedLogCount = 0
+    }
 
     func webURL(for task: RunnerTask) -> URL? {
         guard state == .running else { return nil }
@@ -118,7 +141,7 @@ struct RunnerTaskSnapshot: Identifiable, Sendable {
     }
 
     var uptime: TimeInterval {
-        startedAt.map { Date().timeIntervalSince($0) } ?? 0
+        startedAt.map { max(0, (finishedAt ?? Date()).timeIntervalSince($0)) } ?? 0
     }
 }
 

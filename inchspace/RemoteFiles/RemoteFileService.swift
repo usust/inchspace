@@ -82,9 +82,17 @@ final class RemoteFileService {
     }
 
     func disconnect() {
+        _ = disconnectAndWait()
+    }
+
+    func cancelAuthentication() { connection?.cancelAuthentication() }
+
+    @discardableResult
+    func disconnectAndWait() -> Task<Void, Never>? {
         verifiedTransferHostID = nil
-        connection?.close()
-        connection = nil
+        guard let current = connection else { return nil }
+        self.connection = nil
+        return current.close()
     }
 
     /// Pull directory contents with rsync, using the same credentials and verified host key as SFTP.
@@ -96,7 +104,15 @@ final class RemoteFileService {
             cancellation: cancellation
         )
         guard result.status == 0 else { throw RemoteFileError.processFailed(String(result.output.suffix(12000))) }
-        return String(result.output.suffix(12000))
+        // FileSyncStore counts the complete result before trimming the persistent log.
+        return result.output
+    }
+
+    func previewChanges(_ task: FileSyncTask, to destination: URL) async throws -> FileSyncPreview {
+        let arguments = FileSyncTask.arguments(task, destination: destination.path, ssh: try syncSSHArguments(), preview: true)
+        let result = try await OpenSSHProcess.run(executable: "/usr/bin/rsync", arguments: arguments)
+        guard result.status == 0 else { throw RemoteFileError.processFailed(String(result.output.suffix(12000))) }
+        return try await FileSyncPreview.parse(result.output, destination: destination)
     }
 
     func watch(_ task: FileSyncTask, session: FileSyncWatchSession) throws -> AsyncThrowingStream<FileSyncWatchEvent, Error> {
@@ -217,6 +233,7 @@ final class RemoteFileService {
     @discardableResult
     func upload(localPath: String, remotePath: String, uploadID: UUID = UUID(), replacing existing: FileItem? = nil,
                 preservePermissions: Bool = false, shouldPublish: @MainActor () -> Bool = { true },
+                verifyReplacement: (@MainActor () async throws -> Void)? = nil,
                 cancellation: CancellableProcess) async throws -> String? {
         try Self.validateTransferPath(remotePath)
         let isDirectory = try URL(fileURLWithPath: localPath).resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true
@@ -231,6 +248,7 @@ final class RemoteFileService {
                 let mode = try Self.permissionMode(existing.permissions)
                 try await checked("chmod \(mode) \(quote(temporary))\n")
             }
+            try await verifyReplacement?()
             return try await publishUpload(temporary, to: remotePath, replacing: existing, isDirectory: isDirectory,
                                            shouldPublish: shouldPublish, cancellation: cancellation)
         } catch {

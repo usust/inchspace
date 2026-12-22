@@ -13,6 +13,9 @@ struct RemoteFileEditorBar: View {
                     if document.task != nil {
                         ProgressView().controlSize(.small)
                         Text(document.publishing ? "正在完成…" : (document.hasCopy ? "正在核对并回传…" : "正在下载…"))
+                    } else if let comparison = document.comparison {
+                        AppStatusBadge("服务器已更改", severity: .warning)
+                        Button("核对差异…") { editor.review = comparison }.buttonStyle(.borderedProminent)
                     } else if document.pending {
                         if document.canUpload && !hasStaleServer && !document.deferred {
                             Button("稍后") { editor.postpone(document) }
@@ -24,7 +27,9 @@ struct RemoteFileEditorBar: View {
                             }
                         }
                     } else if document.hasCopy {
-                        if document.uploaded && !document.disconnected {
+                        if document.matchedServer && !document.disconnected {
+                            AppStatusBadge("核对一致，无需回传", severity: .success)
+                        } else if document.uploaded && !document.disconnected {
                             AppStatusBadge("已回传", severity: .success)
                         } else {
                             Text(document.disconnected ? "已断开，副本留在本机" : "已打开本地副本").foregroundStyle(.secondary)
@@ -39,7 +44,7 @@ struct RemoteFileEditorBar: View {
                             Divider()
                         }
                         Button(document.hasCopy ? "结束编辑并保留副本" : "关闭", systemImage: "xmark") {
-                            editor.finish(document)
+                            editor.requestFinish(document)
                         }.disabled(document.task != nil)
                     } label: {
                         Label("编辑选项", systemImage: "ellipsis.circle").labelStyle(.iconOnly)
@@ -58,6 +63,17 @@ struct RemoteFileEditorBar: View {
             }
             .font(.callout).controlSize(.small).padding(.horizontal, 12).padding(.vertical, 8)
             .background(AppTokens.surfaceInset)
+            .sheet(item: $editor.review) { comparison in
+                RemoteFileComparisonSheet(editor: editor, comparison: comparison).id(comparison.id)
+            }
+            .confirmationDialog("结束编辑并保留副本？", isPresented: Binding(
+                get: { editor.pendingFinish != nil }, set: { if !$0 { editor.pendingFinish = nil } }
+            ), titleVisibility: .visible, presenting: editor.pendingFinish) { target in
+                Button("结束编辑", role: .destructive) { editor.finish(target) }
+                Button("继续编辑", role: .cancel) {}
+            } message: { target in
+                Text("“\(target.item.name)”有改动尚未回传。结束后将停止跟踪，副本保留在 \(target.url.path)。")
+            }
             Divider()
         }
     }

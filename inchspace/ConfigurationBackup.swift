@@ -7,19 +7,56 @@ struct ConfigurationBackup: Codable {
     nonisolated static let maximumFileSize = 10 * 1024 * 1024
     private static let maximumItems = 10_000
     private static let formatIdentifier = "inchspace.configuration-backup"
-    private static let sections = ["library", "preferences"]
+    nonisolated enum Section: String, Codable, CaseIterable, Identifiable {
+        case library, preferences, layout, tools
+        var id: Self { self }
+        var title: String {
+            switch self {
+            case .library: "启动台"
+            case .preferences: "通用设置"
+            case .layout: "导航与总览布局"
+            case .tools: "工具偏好"
+            }
+        }
+        var detail: String {
+            switch self {
+            case .library: "入口、分组、顺序和网格布局"
+            case .preferences: "打开后隐藏窗口和窗口位置"
+            case .layout: "收藏的工具、总览模块顺序和可见性"
+            case .tools: "归档浏览模式、桌宠大小和气泡时长、AI 对话侧栏"
+            }
+        }
+    }
+    nonisolated static let legacySections: Set<Section> = [.library, .preferences]
+    nonisolated static let allSections = Set(Section.allCases)
+    private let schemaVersion: Int
+    let sections: Set<Section>
+    var sectionNames: String { Section.allCases.filter(sections.contains).map(\.title).joined(separator: "、") }
 
     let exportedAt: Date
     let appVersion: String
     private let payload: Payload
 
-    var library: LaunchpadLibrary { payload.library.model }
-    var preferences: PortableAppPreferences { payload.preferences.model }
+    var library: LaunchpadLibrary { payload.library?.model ?? LaunchpadLibrary() }
+    var preferences: PortableAppPreferences { payload.preferences?.model ?? PortableAppPreferences(hidesAfterOpen: true, windowPosition: .lastPosition) }
+    var layout: Layout? { payload.layout }
+    var tools: ToolPreferences? { payload.tools }
 
     init(library: LaunchpadLibrary, preferences: PortableAppPreferences, appVersion: String, exportedAt: Date = Date()) {
         self.exportedAt = exportedAt
         self.appVersion = appVersion
-        payload = Payload(library: LibraryDTO(library), preferences: PreferencesDTO(preferences))
+        sections = Self.legacySections
+        schemaVersion = 1
+        payload = Payload(library: LibraryDTO(library), preferences: PreferencesDTO(preferences), layout: nil, tools: nil)
+    }
+
+    init(library: LaunchpadLibrary?, preferences: PortableAppPreferences?, layout: Layout?, tools: ToolPreferences?, appVersion: String) {
+        self.exportedAt = Date()
+        self.appVersion = appVersion
+        schemaVersion = 2
+        let values = Payload(library: library.map { LibraryDTO($0) }, preferences: preferences.map { PreferencesDTO($0) }, layout: layout, tools: tools)
+        sections = values.sections
+        payload = values
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -32,16 +69,21 @@ struct ConfigurationBackup: Codable {
             guard try values.decode(String.self, forKey: .format) == Self.formatIdentifier else {
                 throw BackupError.invalid("文件格式标识不正确")
             }
-            guard try values.decode(Int.self, forKey: .schemaVersion) == 1 else {
+            schemaVersion = try values.decode(Int.self, forKey: .schemaVersion)
+            guard [1, 2].contains(schemaVersion) else {
                 throw BackupError.invalid("不支持此备份版本")
             }
-            let sections = try values.decode([String].self, forKey: .includedSections)
-            guard sections.count == Self.sections.count, Set(sections) == Set(Self.sections) else {
+            let included = try values.decode([Section].self, forKey: .includedSections)
+            sections = Set(included)
+            guard included.count == sections.count, schemaVersion == 2 || sections == Self.legacySections else {
                 throw BackupError.invalid("备份包含的配置分区不正确")
             }
             exportedAt = try values.decode(Date.self, forKey: .exportedAt)
             appVersion = try values.decode(String.self, forKey: .appVersion)
-            payload = try values.decode(Payload.self, forKey: .payload)
+            let decoded = try values.decode(Payload.self, forKey: .payload)
+            // Keep re-exported data subject to the same icon allowlist as a fresh backup.
+            payload = Payload(library: decoded.library.map { LibraryDTO($0.model) }, preferences: decoded.preferences,
+                              layout: decoded.layout, tools: decoded.tools)
             try validateContents()
         } catch let error as BackupError {
             throw error
@@ -54,8 +96,8 @@ struct ConfigurationBackup: Codable {
         try validateContents()
         var values = encoder.container(keyedBy: CodingKeys.self)
         try values.encode(Self.formatIdentifier, forKey: .format)
-        try values.encode(1, forKey: .schemaVersion)
-        try values.encode(Self.sections, forKey: .includedSections)
+        try values.encode(schemaVersion, forKey: .schemaVersion)
+        try values.encode(Section.allCases.filter(sections.contains), forKey: .includedSections)
         try values.encode(exportedAt, forKey: .exportedAt)
         try values.encode(appVersion, forKey: .appVersion)
         try values.encode(payload, forKey: .payload)
@@ -120,14 +162,18 @@ struct ConfigurationBackup: Codable {
     }
 
     func write(to url: URL) throws {
+        try Self.writeData(encoded(), to: url)
+    }
+
+    nonisolated static func writeData(_ data: Data, to url: URL) throws {
         guard url.isFileURL else { throw BackupError.invalid("请选择本地备份位置") }
-        let data = try encoded()
+        guard data.count <= maximumFileSize else { throw BackupError.tooLarge }
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         do {
-            try data.write(to: url, options: .atomic)
+            try PrivateFile.writeAtomically(data, to: url)
         } catch {
-            throw BackupError.invalid("无法写入备份文件")
+            throw BackupError.invalid("无法写入备份文件，请检查存储空间和目录权限，或选择其他位置")
         }
     }
 
@@ -135,11 +181,14 @@ struct ConfigurationBackup: Codable {
         guard exportedAt.timeIntervalSince1970.isFinite else {
             throw BackupError.invalid("导出时间无效")
         }
-        guard payload.library.version == LaunchpadLibrary.currentVersion,
-              payload.preferences.version == PortableAppPreferences.currentVersion else {
+        guard !sections.isEmpty, sections == payload.sections else { throw BackupError.invalid("备份内容与所选分区不一致") }
+        guard (payload.library?.version ?? LaunchpadLibrary.currentVersion) == LaunchpadLibrary.currentVersion,
+              (payload.preferences?.version ?? PortableAppPreferences.currentVersion) == PortableAppPreferences.currentVersion else {
             throw BackupError.invalid("不支持此配置数据版本")
         }
-        try Self.validate(library: library)
+        if payload.library != nil { try Self.validate(library: library) }
+        if let layout, !layout.valid { throw BackupError.invalid("导航或总览布局不正确") }
+        if let tools, !tools.valid { throw BackupError.invalid("工具偏好超出允许范围") }
     }
 
     static func validate(library: LaunchpadLibrary) throws {
@@ -163,6 +212,7 @@ struct ConfigurationBackup: Codable {
                       let host = url.host, !host.isEmpty else {
                     throw BackupError.invalid("网站必须使用带有主机名的 HTTP 或 HTTPS 地址")
                 }
+                guard Self.portableURL(value) else { throw BackupError.invalid("网站地址含身份信息或敏感参数，请移除这些信息或取消选择启动台") }
             case let (.directory, .directory(path)):
                 try validatePath(path)
             case let (.application, .application(identifier, path)):
@@ -197,6 +247,27 @@ struct ConfigurationBackup: Codable {
         // 根项目允许稀疏或相同布局位置：布局引擎会按容量重新排列，不能拒绝合法旧布局。
     }
 
+    private static func portableURL(_ value: String) -> Bool {
+        guard let url = URLComponents(string: value), url.user == nil, url.password == nil else { return false }
+        let sensitive = ["token", "secret", "password", "passwd", "apikey", "signature", "session", "authorization", "bearer", "credential"]
+        // Browser applications may also place query parameters in a fragment, e.g. #/page?code=…
+        let fragmentKeys = (url.fragment ?? "").split(whereSeparator: { "?&;".contains($0) }).compactMap { pair in
+            pair.firstIndex(of: "=").map { String(pair[..<$0]) }
+        }
+        let fields = (url.queryItems ?? []).map(\.name) + fragmentKeys + [url.fragment ?? ""]
+        return fields.allSatisfy { field in
+            let key = field.lowercased().filter(\.isLetter)
+            return !["auth", "code", "key", "sig", "sid"].contains(key) && !sensitive.contains(where: key.contains)
+        }
+    }
+
+    static func portableIcon(_ reference: String?) -> String? {
+        guard let reference, let url = URLComponents(string: reference),
+              ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              url.host?.isEmpty == false, portableURL(reference) else { return nil }
+        return reference
+    }
+
     private static func validatePosition(page: Int, order: Int) throws {
         guard (0..<maximumItems).contains(page), (0..<maximumItems).contains(order) else {
             throw BackupError.invalid("页面或排序位置超出范围")
@@ -209,9 +280,37 @@ struct ConfigurationBackup: Codable {
         }
     }
 
+    struct Layout: Codable, Equatable {
+        let pinnedTools: String
+        let overviewModules: String
+        let showsFavorites: Bool
+        var valid: Bool {
+            pinnedTools.utf8.count < 2048 && overviewModules.utf8.count < 1024 &&
+                PinnedTools(rawValue: pinnedTools).rawValue == pinnedTools && OverviewModules(rawValue: overviewModules).rawValue == overviewModules
+        }
+    }
+
+    struct ToolPreferences: Codable, Equatable {
+        let archiveLayout: String
+        let petSize: String
+        let bubbleSeconds: Int
+        let chatSidebarVisible: Bool
+        var valid: Bool { ArchiveBrowserLayout(rawValue: archiveLayout) != nil && PetSize(rawValue: petSize) != nil && (3...60).contains(bubbleSeconds) }
+    }
+
     private struct Payload: Codable {
-        let library: LibraryDTO
-        let preferences: PreferencesDTO
+        let library: LibraryDTO?
+        let preferences: PreferencesDTO?
+        let layout: Layout?
+        let tools: ToolPreferences?
+        var sections: Set<Section> {
+            var result: Set<Section> = []
+            if library != nil { result.insert(.library) }
+            if preferences != nil { result.insert(.preferences) }
+            if layout != nil { result.insert(.layout) }
+            if tools != nil { result.insert(.tools) }
+            return result
+        }
     }
 
     private struct LibraryDTO: Codable {
@@ -248,7 +347,7 @@ struct ConfigurationBackup: Codable {
             name = item.name
             category = item.category
             target = TargetDTO(item.target)
-            iconReference = item.iconReference
+            iconReference = ConfigurationBackup.portableIcon(item.iconReference)
             pageIndex = item.pageIndex
             orderIndex = item.orderIndex
             groupID = item.groupID

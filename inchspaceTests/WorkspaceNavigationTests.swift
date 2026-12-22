@@ -3,6 +3,100 @@ import XCTest
 
 @MainActor
 final class WorkspaceNavigationTests: XCTestCase {
+    func testAmbiguousShortcutsUseOnlyShortParentSuffixOrSafeWebsiteHostBeforeNumbering() {
+        let folders = ["东区/资料", "西区/资料", "北区"].map {
+            LaunchItem(name: "发布文档", category: .directory, target: .directory(path: "/Users/private-name/company/\($0)/docs"))
+        }
+        let websites = ["docs.test/a", "help.test/b", "help.test/c"].map {
+            LaunchItem(name: "站点", category: .website, target: .website(url: "https://private-name:secret@\($0)?query=hidden#value"))
+        }
+        let library = LaunchpadLibrary(items: folders + websites)
+        let rows = WorkspaceEntry.distinguished(library.searchCatalog).map(\.subtitle)
+        XCTAssertEqual(Array(rows.prefix(3)), ["目录 · 东区/资料", "目录 · 西区/资料", "目录 · 北区"])
+        XCTAssertEqual(Array(rows.suffix(3)), ["网站 · docs.test", "网站 · help.test · 同名 1/2", "网站 · help.test · 同名 2/2"])
+        XCTAssertTrue(library.searchEntries(matching: ["secret"]).isEmpty)
+        XCTAssertFalse(WorkspaceSearchKind.global.contains(.conversation))
+    }
+
+    func testHistoryRestoresObjectsOnSamePageAndSkipsExpiredOrClosedTargets() {
+        var history = WorkspaceHistory()
+        let first = WorkspaceEntry.Target.task(UUID()), second = WorkspaceEntry.Target.task(UUID())
+        let deleted = WorkspaceEntry.Target.project(UUID())
+        history.visit(from: .overview, target: first)
+        history.visit(from: .overview, to: .runner)
+        history.visit(from: .runner, target: deleted)
+        history.visit(from: .projects, target: second)
+        XCTAssertEqual(history.moveTarget(.back) { $0 != deleted }, first)
+        XCTAssertEqual(history.moveTarget(.forward) { $0 != deleted }, second)
+        history.remove(.runner, selecting: .overview)
+        XCTAssertNil(history.moveTarget(.back) { $0 != deleted })
+    }
+
+    func testOverviewLayoutKeepsOrderHidesAndRepairsMissingOrUnknownRows() {
+        let configuration = OverviewModules(rawValue: "runner,connections,-summary,runner,unknown")
+        XCTAssertEqual(OverviewModules.rows(configuration.visible).first, [.runner, .connections])
+        XCTAssertEqual(configuration.hidden, [.summary])
+        XCTAssertEqual(configuration.order.count, OverviewModule.allCases.count)
+        XCTAssertEqual(OverviewModules(rawValue: configuration.rawValue), configuration)
+        let allHidden = OverviewModule.allCases.map { "-" + $0.rawValue }.joined(separator: ",")
+        XCTAssertEqual(OverviewModules(rawValue: allHidden).visible, OverviewModule.allCases)
+    }
+
+    func testSearchRankingFilteringAndInvalidationKeepOnlyIdentifiersInHistory() {
+        let index = WorkspaceSearchIndex()
+        let first = WorkspaceEntry(id: .server(UUID()), title: "North", subtitle: "服务器")
+        let second = WorkspaceEntry(id: .server(UUID()), title: "North", subtitle: "服务器")
+        let project = WorkspaceEntry(id: .project(UUID()), title: "North production", subtitle: "项目")
+        let entries = [project, first, second]
+        let hits = index.matches("north", entries: entries)
+        XCTAssertEqual(hits.map(\.id), [first.id, second.id, project.id])
+        XCTAssertNotEqual(hits[0].subtitle, hits[1].subtitle)
+        XCTAssertEqual(index.matches("north", entries: entries, kind: .project).map(\.id), [project.id])
+        XCTAssertEqual(index.matches("north", entries: entries, recent: [second.id]).first?.id, second.id)
+        XCTAssertTrue(index.matches("north", entries: [.init(id: first.id, title: "South", subtitle: first.subtitle)]).isEmpty)
+        var recent = WorkspaceRecentResources()
+        for _ in 0...15 { recent.record(.task(UUID())) }
+        [first.id, second.id, first.id, .tool(.fileSync), .approval(UUID())].forEach { recent.record($0) }
+        XCTAssertEqual(recent.targets.count, 12)
+        XCTAssertEqual(Array(recent.targets.prefix(2)), [first.id, second.id])
+        XCTAssertFalse(recent.rawValue.contains(first.title))
+        XCTAssertEqual(WorkspaceRecentResources(rawValue: recent.rawValue), recent)
+    }
+
+    func testTrustOutranksWatchFailureAndOnlyShortReasonsAreDisplayed() {
+        var task = FileSyncTask(serverID: UUID(), realtime: .init())
+        func items(trust: Set<UUID> = []) -> [WorkspaceEntry] {
+            WorkspaceActivity.failures(tasks: [], snapshots: [:], sync: [task], running: [], trust: trust,
+                                       watchFailures: [task.id: "timeout: hidden-host"])
+        }
+        XCTAssertEqual(items().map(\.subtitle), ["监听异常 · 连接超时"])
+        task.log = "同步失败：permission denied: /hidden-path"
+        XCTAssertEqual(items().map(\.subtitle), ["同步失败 · 权限不足"])
+        XCTAssertEqual(items(trust: [task.id]).map(\.subtitle), ["文件同步 · 待确认服务器身份"])
+        task.enabled = false
+        task.log = ""
+        XCTAssertTrue(items().isEmpty)
+    }
+
+    func testHistoryCapAndDuplicateVisitsKeepBothDirectionsConsistent() {
+        var history = WorkspaceHistory()
+        let pages: [SidebarDestination] = [.overview, .workspace, .terminal, .runner]
+        for index in 1...80 {
+            let page = pages[index % pages.count]
+            history.visit(from: pages[(index - 1) % pages.count], to: page)
+            history.visit(from: page, to: page)
+        }
+        XCTAssertNil(history.destination(.forward))
+        for index in (17..<80).reversed() {
+            XCTAssertEqual(history.move(.back), pages[index % pages.count])
+        }
+        XCTAssertNil(history.move(.back))
+        for index in 18...80 {
+            XCTAssertEqual(history.move(.forward), pages[index % pages.count])
+        }
+        XCTAssertNil(history.move(.forward))
+    }
+
     func testOnlyRunnerIsADefaultSidebarShortcut() {
         let defaults = WorkspaceSidebarItems(pins: PinnedTools())
         XCTAssertEqual(defaults.shortcuts, [.runner])
@@ -11,6 +105,17 @@ final class WorkspaceNavigationTests: XCTestCase {
         let pinned = WorkspaceSidebarItems(pins: PinnedTools(rawValue: "runner,servers,fileSync,terminal"))
         XCTAssertTrue(pinned.shortcuts.isEmpty)
         XCTAssertEqual(pinned.favorites, [.runner, .servers, .fileSync, .terminal])
+    }
+
+    func testShortSidebarReservesOpenPageRowsAndNeverAllocatesAPartialFavorite() {
+        let items = WorkspaceSidebarItems(pins: PinnedTools(rawValue: "terminal,servers,fileSync,remoteFiles"))
+        // 2 headers, 1 default shortcut, 4 open pages, and space for 3 favorites.
+        let threeRows = CGFloat(34 * 2 + 33 * 8)
+        XCTAssertEqual(items.visibleFavorites(height: threeRows, row: 33, heading: 34, opened: 8), 3)
+        XCTAssertEqual(items.visibleFavorites(height: threeRows + 32, row: 33, heading: 34, opened: 8), 3)
+        XCTAssertEqual(items.visibleFavorites(height: threeRows + 33, row: 33, heading: 34, opened: 8), 4)
+        XCTAssertEqual(items.visibleFavorites(height: threeRows, row: 33, heading: 34, opened: 1), 4)
+        XCTAssertEqual(items.visibleFavorites(height: 0, row: 33, heading: 34, opened: 8), 0)
     }
 
     func testOpenPagesIncludeEveryFeatureOnceWithoutReorderingShortcutsOrFavorites() {
@@ -139,7 +244,7 @@ final class WorkspaceNavigationTests: XCTestCase {
 
     func testSidebarContainsEveryDestinationOnce() {
         let items = SidebarDestination.workspaceItems + ToolSection.allCases.flatMap(\.destinations)
-        XCTAssertEqual(items.count, 23)
+        XCTAssertEqual(items.count, 25)
         XCTAssertEqual(Set(items), Set(SidebarDestination.allCases))
     }
 

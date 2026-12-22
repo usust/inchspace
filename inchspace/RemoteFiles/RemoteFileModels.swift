@@ -167,6 +167,26 @@ struct FileNamePrompt: Identifiable {
     let isLocal: Bool
     let item: FileItem?
     var name: String
+
+    var validationError: String? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return "名称不能为空。" }
+        if name != trimmed { return "请移除名称首尾的空白字符。" }
+        if name == "." || name == ".." { return "不能用 . 或 .. 作为名称。" }
+        if name.contains("/") || name.contains(where: \.isNewline) || name.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) {
+            return "名称不能包含 /、换行或控制字符。"
+        }
+        if isLocal, name.utf16.count > 255 { return "本地名称过长，请缩短后重试。" }
+        if !isLocal, name.utf8.count > 255 { return "远程名称过长，请缩短至 255 个 UTF-8 字节以内。" }
+        return nil
+    }
+
+    var notice: String? {
+        if name == ".DS_Store" { return "访达会使用这个隐藏文件名保存目录设置。" }
+        if name.hasPrefix(".") { return "名称以点开头。关闭“显示隐藏文件”后，这个项目会被隐藏。" }
+        if isLocal && name.contains(":") { return "访达会将名称中的冒号显示为 /。" }
+        return nil
+    }
 }
 
 enum RemoteFileError: LocalizedError {

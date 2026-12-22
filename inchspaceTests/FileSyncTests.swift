@@ -4,6 +4,254 @@ import Testing
 
 @MainActor
 struct FileSyncTests {
+    @Test func executionResultIsIndependentOfTheSchedule() {
+        var task = FileSyncTask(serverID: UUID())
+        #expect(task.resultState(running: false, awaitingTrust: false) == .waiting)
+        task.lastSuccess = .now
+        #expect(task.resultState(running: false, awaitingTrust: false) == .succeeded)
+        task.log = "同步失败：没有读取权限"
+        task.enabled = false
+        #expect(task.planLabel.contains("已暂停"))
+        #expect(task.resultState(running: false, awaitingTrust: false) == .failed)
+        #expect(task.resultState(running: false, awaitingTrust: true) == .reviewing)
+        #expect(task.resultState(running: true, awaitingTrust: false) == .running)
+        task.log = "同步已取消，下次将继续增量同步。"
+        #expect(task.resultState(running: false, awaitingTrust: false) == .cancelled)
+    }
+
+    @Test func dryRunCountsUnicodeNamesAndDeletesWithoutWritingOrApplyingExclusions() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appending(path: "source")
+        let destination = root.appending(path: "destination")
+        for dir in [source, destination] { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
+        try Data("new".utf8).write(to: source.appending(path: "中文 | sample"))
+        try Data("excluded".utf8).write(to: source.appending(path: "debug.log"))
+        try Data("updated".utf8).write(to: source.appending(path: "edit"))
+        try Data("old".utf8).write(to: destination.appending(path: "edit"))
+        try Data("keep".utf8).write(to: destination.appending(path: "delete"))
+        let task = FileSyncTask(serverID: UUID(), remotePath: source.path + "/", excludes: "*.log", deletesLocalFiles: true)
+        let args = FileSyncTask.arguments(task, destination: destination.path, ssh: [], preview: true)
+        #expect(args.contains("--dry-run"))
+        #expect(!FileSyncTask.arguments(task, destination: destination.path, ssh: []).contains("--dry-run"))
+        let result = try await OpenSSHProcess.run(executable: "/usr/bin/rsync", arguments: args)
+        #expect(result.status == 0, "\(result.output)")
+        let preview = try await FileSyncPreview.parse(result.output)
+        #expect(preview.counts[.add] == 1 && preview.counts[.replace] == 1 && preview.counts[.delete] == 1)
+        #expect(preview.totalBytes == 10)
+        #expect(preview.changes.first { $0.kind == .add }?.path == "中文 | sample")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: destination.path).sorted() == ["delete", "edit"])
+        #expect(try String(contentsOf: destination.appending(path: "edit"), encoding: .utf8) == "old")
+        #expect(try String(contentsOf: destination.appending(path: "delete"), encoding: .utf8) == "keep")
+    }
+
+    @Test func dryRunPrioritizesDeletesAndOverwritesAndSearchesEveryPage() async throws {
+        let count = 512
+        let rows = (0..<count).map { "INCH|>f+++++++++|10|item \($0)" }.joined(separator: "\n")
+        let result = try await FileSyncPreview.parse(rows + "\nINCH|cd+++++++++|128|new/\nINCH|*deleting  |0|old\n*deleting other\nINCH|>f.s.....|20|EDIT\n")
+        #expect(result.counts[.delete] == 2)
+        #expect(result.counts[.add] == count + 1)
+        #expect(result.count == count + 4)
+        #expect(result.totalBytes == Int64(count * 10 + 20))
+        #expect(result.changes.count == result.count)
+        #expect(result.changes.prefix(3).map(\.kind) == [.delete, .delete, .replace])
+        #expect(result.page(0, matching: "", kind: nil).pages == 6)
+        #expect(result.page(8, matching: "", kind: nil).rows.count == 16)
+        #expect(result.page(0, matching: "edit", kind: .replace).rows.first?.path == "EDIT")
+        #expect(result.page(0, matching: "item 511", kind: .add).count == 1)
+        await #expect(throws: (any Error).self) { try await FileSyncPreview.parse("INCH|>f+++++++++|-1|broken") }
+        await #expect(throws: (any Error).self) { try await FileSyncPreview.parse("*deleting") }
+        await #expect(throws: (any Error).self) { try await FileSyncPreview.parse("*deleting ") }
+    }
+
+    @Test func dryRunTreatsTypeChangesAsOverwritesEvenWithoutDeletionEnabled() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appending(path: "source")
+        let destination = root.appending(path: "destination")
+        let fm = FileManager.default
+        try fm.createDirectory(at: source.appending(path: "原文件"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: destination.appending(path: "原目录"), withIntermediateDirectories: true)
+        try Data("server".utf8).write(to: source.appending(path: "原目录"))
+        try Data("child".utf8).write(to: source.appending(path: "原文件/child"))
+        try Data("local".utf8).write(to: destination.appending(path: "原文件"))
+        let task = FileSyncTask(serverID: UUID(), remotePath: source.path + "/")
+        let args = FileSyncTask.arguments(task, destination: destination.path, ssh: [], preview: true)
+        let result = try await OpenSSHProcess.run(executable: "/usr/bin/rsync", arguments: args)
+        #expect(result.status == 0, "\(result.output)")
+        let report = try await FileSyncPreview.parse(result.output, destination: destination)
+        #expect(Set(report.changes.filter { $0.kind == .replace }.map(\.path)) == ["原目录", "原文件/"])
+        #expect(report.changes.last?.kind == .add && report.changes.last?.path == "原文件/child")
+        #expect(try Data(contentsOf: destination.appending(path: "原文件")) == Data("local".utf8))
+        #expect(try fm.contentsOfDirectory(atPath: destination.appending(path: "原目录").path).isEmpty)
+
+        try Data().write(to: destination.appending(path: "line\nbreak"))
+        let escaped = try await FileSyncPreview.parse("INCH|cd+++++++|0|line\\#012break/", destination: destination)
+        #expect(escaped.counts[.replace] == 1)
+        for invalid in ["../outside", "\\#056\\#056/outside", "/absolute"] {
+            await #expect(throws: (any Error).self) {
+                try await FileSyncPreview.parse("INCH|>f+++++++|0|" + invalid, destination: destination)
+            }
+        }
+    }
+
+    @Test func previewUsesIsolatedTrustAndNeverStartsARealTransfer() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appending(path: "destination", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let server = Server(name: "演示", host: "fixture.invalid", user: "demo", credentialID: UUID())
+        let persistence = ServerPersistence(fileURL: root.appending(path: "servers.json"))
+        try persistence.save(ServerLibrary(servers: [server]))
+        let manager = ServerManager(persistence: persistence, credentialStore: SSHCredentialStore(
+            storedPassword: { _ in nil }, savePassword: { _, _ in }, deletePassword: { _ in }))
+        let transport = ManualSyncTransport()
+        let file = root.appending(path: "sync.json")
+        let store = FileSyncStore(fileURL: file) { _ in transport }
+        var task = FileSyncTask(name: "同步", serverID: server.id, remotePath: "/test data", localPath: folder.path,
+                                localBookmark: try SecurityScopedBookmarkService.makeWritableBookmark(for: folder),
+                                deletesLocalFiles: true, enabled: false)
+        #expect(store.save(task))
+        store.start(manager: manager)
+        let request = FileSyncPreviewRequest(task: task, server: server, saved: task)
+        let initial = try Data(contentsOf: file)
+        let trust = PendingHostTrust(host: server.host, algorithm: "test", fingerprint: "test", keyLine: "test", changed: false)
+        transport.onConnect = { throw RemoteFileError.hostNotTrusted(trust) }
+        await #expect(throws: (any Error).self) { try await store.preview(request) }
+        #expect(store.pendingTrust == nil)
+        transport.onConnect = nil
+        let report = try await store.preview(request, accepting: trust)
+        #expect(transport.accepted == [trust.id])
+        #expect(report.count == 1)
+        #expect(transport.previews == [task.source(for: server)])
+        #expect(transport.transfers.isEmpty && store.running.isEmpty && store.transferIDs.isEmpty)
+        #expect(try Data(contentsOf: file) == initial)
+        #expect(store.tasks == [task])
+        task.excludes = "*.txt"
+        #expect(store.save(task))
+        #expect(!store.isCurrent(request))
+        await #expect(throws: (any Error).self) { try await store.preview(request) }
+        #expect(transport.connections == 2)
+        #expect(transport.transfers.isEmpty)
+    }
+
+    @Test func dismissingLoadErrorCannotOverwriteUnreadableTasks() throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let file = root.appending(path: "tasks.json")
+        let damaged = Data("[{incomplete".utf8)
+        try damaged.write(to: file)
+        let store = FileSyncStore(fileURL: file)
+        let task = FileSyncTask(name: "备份", serverID: UUID(), remotePath: "/source", localPath: root.path,
+                                localBookmark: Data([1]), enabled: false)
+        #expect(store.errorMessage != nil)
+        store.errorMessage = nil
+        #expect(!store.save(task))
+        #expect(store.errorMessage != nil)
+        store.errorMessage = nil
+        #expect(!store.delete(task))
+        #expect(store.errorMessage != nil)
+        #expect(store.tasks.isEmpty)
+        #expect(try Data(contentsOf: file) == damaged)
+    }
+
+    @Test func protectedTransfersStopBeforeUnsafeWritesAndWatchErrorsClearOnPause() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appending(path: "destination", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let output = folder.appending(path: "test")
+        try Data("old".utf8).write(to: output)
+        let server = Server(name: "演示", host: "fixture.invalid", user: "demo", credentialID: UUID())
+        let persistence = ServerPersistence(fileURL: root.appending(path: "servers.json"))
+        try persistence.save(ServerLibrary(servers: [server]))
+        let manager = ServerManager(persistence: persistence, credentialStore: SSHCredentialStore(
+            storedPassword: { _ in nil }, savePassword: { _, _ in }, deletePassword: { _ in }))
+        let transport = ManualSyncTransport()
+        let store = FileSyncStore(fileURL: root.appending(path: "sync.json")) { _ in transport }
+        var task = FileSyncTask(name: "同步", serverID: server.id, remotePath: "/test", localPath: folder.path,
+                                localBookmark: try SecurityScopedBookmarkService.makeWritableBookmark(for: folder),
+                                enabled: false, historyPolicy: FileSyncHistoryPolicy())
+        #expect(store.save(task))
+        store.start(manager: manager)
+        transport.onTransfer = { try Data("changed".utf8).write(to: output) }
+        try await store.perform(.sync, id: task.id)
+        #expect(try await store.history.list().first?.entries.first?.path == "test")
+        #expect(store.tasks.first?.lastDuration != nil && store.tasks.first?.lastChangeCount == 0)
+        try FileManager.default.createSymbolicLink(at: folder.appending(path: "unsafe"), withDestinationURL: output)
+        await #expect(throws: (any Error).self) { try await store.perform(.sync, id: task.id) }
+        #expect(transport.transfers.count == 1)
+        task.enabled = true; task.mode = .realtime
+        #expect(store.save(task))
+        for _ in 0..<50 where !store.isWatchUnavailable(task.id) { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(store.isWatchUnavailable(task.id))
+        #expect(store.watchFailuresForReview.isEmpty)
+        try await store.perform(.pause, id: task.id)
+        #expect(!store.isWatchUnavailable(task.id))
+        #expect(try await store.history.list().count == 1)
+    }
+
+    @Test func privatePermissionsApplyToBothNewAndReplacedSyncFiles() throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "tasks.json")
+        let store = FileSyncStore(fileURL: file)
+        let task = FileSyncTask(name: "备份", serverID: UUID(), remotePath: "/source", localPath: root.path,
+                                localBookmark: Data([1]), enabled: false)
+        #expect(store.save(task))
+        #expect(try FileManager.default.attributesOfItem(atPath: root.path)[.posixPermissions] as? Int == 0o700)
+        #expect(try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int == 0o600)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+        #expect(store.delete(task))
+        #expect(try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int == 0o600)
+    }
+
+    @Test(arguments: [false, true]) func pullChecksServerAndDirectoryBeforeWritingEvenWithDeletionEnabled(automatic: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let destination = root.appending(path: "local", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        var server = Server(name: "测试", host: "source.invalid", user: "test", credentialID: UUID())
+        let credential = SSHCredential(id: server.credentialID, serverID: server.id, authentication: .agent)
+        let persistence = ServerPersistence(fileURL: root.appending(path: "servers.json"))
+        try persistence.save(ServerLibrary(servers: [server], credentials: [credential]))
+        let manager = ServerManager(persistence: persistence, credentialStore: SSHCredentialStore(
+            storedPassword: { _ in nil }, savePassword: { _, _ in }, deletePassword: { _ in }))
+        let transport = ManualSyncTransport()
+        let store = FileSyncStore(fileURL: root.appending(path: "sync.json")) { _ in transport }
+        let task = FileSyncTask(name: "备份", serverID: server.id, remotePath: "/source", localPath: destination.path,
+                                localBookmark: try SecurityScopedBookmarkService.makeWritableBookmark(for: destination),
+                                deletesLocalFiles: true, enabled: false)
+        #expect(store.save(task))
+        store.start(manager: manager)
+        func pull() async throws {
+            let transfer = try #require(store.run(task.id, automatic: automatic))
+            try await transfer.value
+        }
+        try await pull()
+        #expect(transport.transfers == [task.id])
+        #expect(store.tasks.first?.approvedTarget == nil)
+
+        server.port += 1
+        let changed = server
+        transport.onConnect = { manager.update(changed, credential: credential, password: nil) }
+        await #expect(throws: (any Error).self) { try await pull() }
+        #expect(manager.servers.first?.port == changed.port)
+        #expect(store.tasks.first?.lastFailure != nil)
+        #expect(transport.transfers == [task.id])
+
+        transport.onConnect = {
+            try FileManager.default.moveItem(at: destination, to: root.appending(path: "original"))
+            try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+        }
+        await #expect(throws: (any Error).self) { try await pull() }
+        #expect(transport.connections == 3)
+        #expect(FileManager.default.fileExists(atPath: root.appending(path: "original").path))
+        #expect(store.tasks.first?.lastFailure != nil)
+        #expect(transport.transfers == [task.id])
+    }
+
     @Test func duplicatePreservesRemoteConfigurationAndRequiresDistinctLocalFolder() {
         let task = FileSyncTask(name: "备份", serverID: UUID(), remotePath: "/srv/source", localPath: "/tmp/source", localBookmark: Data([1]), excludes: "*.tmp", lastSuccess: Date(), log: "同步失败：示例")
         let copy = task.duplicateDraft
@@ -85,6 +333,102 @@ struct FileSyncTests {
             _ = try await OpenSSHProcess.run(executable: "/bin/sh", arguments: ["-c", "exit 0"], cancellation: cancellation)
             Issue.record("Canceled transfer should not launch a process")
         } catch { #expect(error is CancellationError) }
+    }
+
+    private func terminationFixture(at root: URL, realtime: Bool) throws -> (FileSyncStore, ServerManager, FileSyncTask, ManualSyncTransport) {
+        let folder = root.appending(path: "local", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let server = Server(name: "演示", host: "fixture.invalid", user: "demo", credentialID: UUID())
+        let persistence = ServerPersistence(fileURL: root.appending(path: "servers.json"))
+        try persistence.save(ServerLibrary(servers: [server]))
+        let manager = ServerManager(persistence: persistence, credentialStore: SSHCredentialStore(
+            storedPassword: { _ in nil }, savePassword: { _, _ in }, deletePassword: { _ in }))
+        let transport = ManualSyncTransport()
+        let store = FileSyncStore(fileURL: root.appending(path: "sync.json")) { _ in transport }
+        var task = FileSyncTask(name: "退出检查", serverID: server.id, remotePath: "/source", localPath: folder.path,
+                                localBookmark: try SecurityScopedBookmarkService.makeWritableBookmark(for: folder))
+        if realtime {
+            task.mode = .realtime
+            task.lastAttempt = .now // Only the watch signal can schedule a pull during this test.
+        }
+        try #require(store.save(task))
+        return (store, manager, task, transport)
+    }
+
+    private func waitForSyncState(_ predicate: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !predicate() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(predicate())
+    }
+
+    @Test(arguments: [false, true]) func cancellingQuitResumesDueTimersAndDeferredWatchChangesExactlyOnce(realtime: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (store, manager, task, transport) = try terminationFixture(at: root, realtime: realtime)
+        let events = AsyncThrowingStream<FileSyncWatchEvent, Error>.makeStream()
+        transport.watchStream = events.stream
+        if realtime { store.start(manager: manager) }
+        store.beginTerminationCheck()
+        if realtime {
+            events.continuation.yield(FileSyncWatchEvent(protocol: 1, type: "ready", message: nil))
+            try await waitForSyncState { store.watchStatus[task.id]?.contains("实时监听中") == true }
+        } else {
+            store.start(manager: manager)
+        }
+        #expect(store.running.isEmpty && transport.transfers.isEmpty)
+        #expect(store.run(task.id) == nil)
+        store.cancelTerminationCheck()
+        store.cancelTerminationCheck()
+        #expect(store.running == [task.id])
+        try await waitForSyncState { store.running.isEmpty }
+        #expect(transport.transfers == [task.id])
+        #expect(await store.prepareForTermination())
+    }
+
+    @Test func confirmedQuitCancelsTransferAndWatchWithoutLaunchingQueuedFollowup() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (store, manager, task, transport) = try terminationFixture(at: root, realtime: true)
+        let events = AsyncThrowingStream<FileSyncWatchEvent, Error>.makeStream()
+        transport.watchStream = events.stream
+        transport.onTransfer = { try await Task.sleep(for: .seconds(30)) }
+        store.start(manager: manager)
+        let worker = try #require(store.run(task.id))
+        try await waitForSyncState { transport.transfers.count == 1 }
+        events.continuation.yield(FileSyncWatchEvent(protocol: 1, type: "ready", message: nil))
+        try await waitForSyncState { store.watchStatus[task.id]?.contains("实时监听中") == true }
+        store.beginTerminationCheck()
+        #expect(!worker.isCancelled)
+        #expect(await store.prepareForTermination())
+        #expect(worker.isCancelled)
+        let cancellation = try #require(transport.lastCancellation)
+        #expect(throws: CancellationError.self) { try cancellation.checkCancellation() }
+        #expect(store.running.isEmpty && store.transferIDs.isEmpty && store.watchStatus.isEmpty)
+        #expect(transport.disconnects == 2)
+        #expect(store.tasks.first?.resultState(running: false, awaitingTrust: false) == .cancelled)
+        store.cancelTerminationCheck()
+        store.start(manager: manager)
+        #expect(!store.isReady(for: manager))
+        #expect(!store.save(task) && !store.delete(task))
+        #expect(store.run(task.id) == nil)
+        #expect(transport.transfers == [task.id])
+    }
+
+    @Test func quitTimesOutOnUnresponsiveTransferAndLateCompletionCannotRestartSync() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (store, manager, task, transport) = try terminationFixture(at: root, realtime: false)
+        var release: CheckedContinuation<Void, Never>?
+        transport.onTransfer = { await withCheckedContinuation { release = $0 } }
+        store.start(manager: manager)
+        try await waitForSyncState { release != nil }
+        store.beginTerminationCheck()
+        #expect(await !store.prepareForTermination(timeout: .milliseconds(30)))
+        #expect(store.running == [task.id])
+        release?.resume()
+        #expect(await store.prepareForTermination())
+        #expect(store.tasks.first?.lastSuccess == nil)
+        #expect(store.running.isEmpty && transport.transfers == [task.id])
     }
 
     @Test func shellQuotingPreservesSpecialCharacters() async throws {
@@ -220,4 +564,41 @@ struct FileSyncTests {
         task.interval = 60
         #expect(task.validationError == nil)
     }
+}
+
+@MainActor
+private final class ManualSyncTransport: FileSyncTransport {
+    var onConnect: (() throws -> Void)?
+    var onTransfer: (() async throws -> Void)?
+    var watchStream: AsyncThrowingStream<FileSyncWatchEvent, Error>?
+    var lastCancellation: CancellableProcess?
+    var disconnects = 0
+    var connections = 0
+    var transfers: [UUID] = []
+    var previews: [FileSyncTask] = []
+    var accepted: [UUID] = []
+
+    func connect(server: Server, credential: SSHCredential?) async throws -> String {
+        connections += 1
+        try onConnect?()
+        return "/"
+    }
+
+    func synchronize(_ task: FileSyncTask, to destination: URL, cancellation: CancellableProcess) async throws -> String {
+        transfers.append(task.id)
+        lastCancellation = cancellation
+        try await onTransfer?()
+        return ""
+    }
+
+    func previewChanges(_ task: FileSyncTask, to destination: URL) async throws -> FileSyncPreview {
+        previews.append(task)
+        return try await FileSyncPreview.parse("*deleting old")
+    }
+    func trust(_ request: PendingHostTrust) throws { accepted.append(request.id) }
+    func watch(_ task: FileSyncTask, session: FileSyncWatchSession) throws -> AsyncThrowingStream<FileSyncWatchEvent, Error> {
+        if let watchStream { return watchStream }
+        throw CancellationError()
+    }
+    func disconnect() { disconnects += 1 }
 }

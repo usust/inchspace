@@ -11,12 +11,14 @@ final class RemoteFileViewModel: ObservableObject, Identifiable {
         let credential: SSHCredential?
         let jumpHost: SFTPJumpHost?
         let directory: String?
+        let generation: UUID
+        var edits: Set<RemoteFileEditor.PendingEdit>
     }
 
     let id = UUID()
     weak var workspace: RemoteFileWorkspace?
     weak var serverManager: ServerManager?
-    let editor = RemoteFileEditor()
+    let editor: RemoteFileEditor
     let deletion = AppBatchOperation<String>()
     let transfers: TransferManager
     @Published var localSort: [KeyPathComparator<FileItem>] = []
@@ -44,6 +46,9 @@ final class RemoteFileViewModel: ObservableObject, Identifiable {
     @Published var pendingConflict: PendingTransferConflict?
     @Published var fileNamePrompt: FileNamePrompt?
     @Published var showsTransfers = true
+    @Published var requestedTransferID: UUID? {
+        didSet { if requestedTransferID != nil { showsTransfers = true } }
+    }
     @Published private(set) var isRemoteLoading = false
     @Published private(set) var checkingUploads = 0
     private let localService = LocalFileService()
@@ -84,15 +89,19 @@ final class RemoteFileViewModel: ObservableObject, Identifiable {
         let pending = transfers.invalidate(connectionGeneration: connectionGeneration, preservingTransfers: true) + editor.disconnect()
         let service = remoteService
         remoteService = RemoteFileService()
-        // Keep the old connection alive only for in-flight cleanup and final renames.
-        if pending.isEmpty { service.disconnect() }
-        else {
-            let generation = connectionGeneration
+        let generation = connectionGeneration
+        // A cancelled transfer may be awaiting a shared login. Never interrupt a final rename.
+        if !pending.isEmpty, !transfers.transfers.contains(where: { $0.connectionGeneration == generation && $0.isPublishing }),
+           !editor.documents.contains(where: \.publishing) {
+            service.cancelAuthentication()
+        }
+        let cleanup = pending.isEmpty ? service.disconnectAndWait() : nil
+        if cleanup != nil || !pending.isEmpty {
             workspace?.drainingConnections.insert(generation)
             Task { [weak workspace] in
                 defer { workspace?.drainingConnections.remove(generation) }
                 for task in pending { await task.value }
-                service.disconnect()
+                await (cleanup ?? service.disconnectAndWait())?.value
             }
         }
         connectionGeneration = UUID()
@@ -125,7 +134,9 @@ final class RemoteFileViewModel: ObservableObject, Identifiable {
     }
 
     init(defaults: UserDefaults = .standard, remoteService: RemoteFileService? = nil, transfers: TransferManager? = nil,
+         editor: RemoteFileEditor? = nil,
          serviceFactory: @escaping ServiceFactory = { RemoteFileService(controlSuffix: $0, jumpHost: $1) }) {
+        self.editor = editor ?? RemoteFileEditor()
         self.defaults = defaults
         self.remoteService = remoteService ?? RemoteFileService()
         self.serviceFactory = serviceFactory
@@ -151,6 +162,8 @@ final class RemoteFileViewModel: ObservableObject, Identifiable {
             || editor.documents.contains { $0.pending && !$0.disconnected }
             || transfers.transfers.contains { $0.connectionGeneration == connectionGeneration && ($0.canCancel || $0.hasPartialData) }
     }
+
+    var pendingTransferChecks: Int { checkingUploads + conflictQueue.count + (pendingConflict == nil ? 0 : 1) }
 
     func currentServer(in manager: ServerManager) -> Server? {
         guard let server = selectedServer?.savedConnection(in: manager.servers), server.jumpHostID == selectedJumpHost?.server.id else { return nil }
@@ -183,6 +196,7 @@ final class RemoteFileViewModel: ObservableObject, Identifiable {
     }
 
     func requestConnection(to server: Server?, credential: SSHCredential?, jumpHost: SFTPJumpHost? = nil, directory: String? = nil) {
+        guard !transfers.isTerminating else { return }
         if let server {
             do { try SFTPJumpHost.validate(jumpHost, for: server) }
             catch { presentedError = ServerPresentedError(error); return }
@@ -204,17 +218,33 @@ final class RemoteFileViewModel: ObservableObject, Identifiable {
                 }
             }
         }
-        if hasPendingWork {
-            showsTransfers = true
-            pendingConnectionChange = ConnectionChange(server: server, credential: credential, jumpHost: jumpHost, directory: directory)
-            return
+        let generation = connectionGeneration
+        editor.checkBeforeLeaving { [weak self] in
+            guard let self, generation == self.connectionGeneration, !self.transfers.isTerminating else { return }
+            if self.hasPendingWork {
+                self.showsTransfers = true
+                self.pendingConnectionChange = ConnectionChange(server: server, credential: credential, jumpHost: jumpHost, directory: directory,
+                                                                generation: generation, edits: self.editor.pendingEdits(connectedOnly: true))
+                return
+            }
+            self.selectServer(server, credential: credential, jumpHost: jumpHost, directory: directory)
         }
-        selectServer(server, credential: credential, jumpHost: jumpHost, directory: directory)
     }
 
     func confirmConnectionChange(_ request: ConnectionChange) {
+        guard connectionGeneration == request.generation, !transfers.isTerminating else { return }
         pendingConnectionChange = nil
-        selectServer(request.server, credential: request.credential, jumpHost: request.jumpHost, directory: request.directory)
+        editor.checkBeforeLeaving { [weak self] in
+            guard let self, self.connectionGeneration == request.generation, !self.transfers.isTerminating else { return }
+            let edits = self.editor.pendingEdits(connectedOnly: true)
+            guard edits.isSubset(of: request.edits) else {
+                var updated = request
+                updated.edits = edits
+                self.pendingConnectionChange = updated
+                return
+            }
+            self.selectServer(request.server, credential: request.credential, jumpHost: request.jumpHost, directory: request.directory)
+        }
     }
 
     private func selectServer(_ server: Server?, credential: SSHCredential?, jumpHost: SFTPJumpHost?, directory: String?) {
@@ -509,7 +539,7 @@ final class RemoteFileViewModel: ObservableObject, Identifiable {
                         let paths = Set(items.map(\.path))
                         var reserved = reservedDestinations(for: .upload)
                         for conflict in conflicts {
-                            let destination = availablePath(for: conflict, reserving: &reserved, exists: paths.contains)
+                            let destination = try availablePath(for: conflict, reserving: &reserved, exists: paths.contains)
                             enqueueUpload(conflict.item, destination: destination, contents: conflict.uploadContents)
                         }
                     } catch { if generation == connectionGeneration { presentedError = ServerPresentedError(error) } }
@@ -548,12 +578,8 @@ final class RemoteFileViewModel: ObservableObject, Identifiable {
     func promptForNewDirectory(isLocal: Bool) { fileNamePrompt = FileNamePrompt(kind: .createDirectory, isLocal: isLocal, item: nil, name: "新建文件夹") }
     func promptForRename(_ item: FileItem, isLocal: Bool) { fileNamePrompt = FileNamePrompt(kind: .rename, isLocal: isLocal, item: item, name: item.name) }
     func applyFileNamePrompt(_ prompt: FileNamePrompt) {
-        guard fileNamePrompt?.id == prompt.id else { return }
-        let name = prompt.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.utf8.contains(0), !name.contains(where: \.isNewline) else {
-            presentedError = ServerPresentedError("请输入有效的文件名，名称中不能包含 / 或换行符。")
-            return
-        }
+        guard fileNamePrompt?.id == prompt.id, prompt.validationError == nil else { return }
+        let name = prompt.name
         fileNamePrompt = nil
         if prompt.isLocal {
             do {
@@ -669,20 +695,19 @@ final class RemoteFileViewModel: ObservableObject, Identifiable {
     }
 
     private func availablePath(for conflict: PendingTransferConflict, reserving reserved: inout Set<String>,
-                               exists: (String) throws -> Bool) rethrows -> String {
+                               exists: (String) throws -> Bool) throws -> String {
         let original = conflict.destination as NSString
         let ext = conflict.item.kind == .directory ? "" : original.pathExtension
         let stem = ext.isEmpty ? original.lastPathComponent : (original.deletingPathExtension as NSString).lastPathComponent
-        var number = 2
-        while true {
+        for number in 2...9999 {
             let name = ext.isEmpty ? "\(stem) \(number)" : "\(stem) \(number).\(ext)"
             let candidate = join(original.deletingLastPathComponent, name)
             if !reserved.contains(candidate), try !exists(candidate) {
                 reserved.insert(candidate)
                 return candidate
             }
-            number += 1
         }
+        throw RemoteFileError.processFailed("无法为“\(conflict.item.name)”找到可用名称。请先重命名文件，再重试传输。")
     }
 
     private func beginRemoteRequest() -> UUID {

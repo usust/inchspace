@@ -307,6 +307,28 @@ extension AIChatToolWorkspaceTests {
         XCTAssertEqual(local.phase, .locked)
         XCTAssertEqual(vault.searches, ["GitHub", "github", "gitlab"])
         XCTAssertEqual(chat.info.messageCount, 4)
+
+        // The actual composer must keep explicit password questions off the network even while locked.
+        chat.bitwardenLookup = nil
+        try await wait { local.window == nil && window.firstResponder is AIChatTextEditor.Editor }
+        let lockedEditor = try XCTUnwrap(window.firstResponder as? AIChatTextEditor.Editor)
+        lockedEditor.insertText("GitHub 的密码是什么？", replacementRange: NSRange(location: 0, length: lockedEditor.string.utf16.count))
+        lockedEditor.keyDown(with: try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
+            isARepeat: false, keyCode: 36)))
+        try await wait { local.window === window && !lockedEditor.isEditable }
+        XCTAssertEqual(chat.bitwardenLookup?.query, "GitHub")
+        XCTAssertTrue(chat.messages.last?.isLocalBitwardenReply == true)
+        XCTAssertNil(chat.generation)
+        XCTAssertNil(chat.approval)
+        XCTAssertEqual(vault.searches.count, 3)
+        local.masterPassword = "test-master"
+        local.unlock()
+        try await wait { local.results == vault.matches }
+        XCTAssertEqual(vault.searches, ["GitHub", "github", "gitlab", "GitHub"])
+        XCTAssertEqual(authentications, 2)
+        XCTAssertNil(local.revealed)
+        XCTAssertTrue(board.string(forType: .string) == nil)
     }
 
     func testDirectLookupWithoutModelCannotReplayAcrossUnlocks() async throws {
@@ -400,9 +422,12 @@ extension AIChatToolWorkspaceTests {
         defer { local.lock() }
         let page = AIChatView(store: store, settings: settings, bitwarden: local).defaultAppStorage(defaults)
         let host = NSHostingController(rootView: page)
+        func searchField(_ view: NSView) -> NSSearchField? {
+            if let field = view as? NSSearchField, field.placeholderString == "在本机搜索网站、名称或用户名" { return field }
+            return view.subviews.lazy.compactMap(searchField).first
+        }
         func hasSearchField(_ view: NSView) -> Bool {
-            if let field = view as? NSTextField, field.placeholderString == "在本机搜索网站、名称或用户名" { return true }
-            return view.subviews.contains { hasSearchField($0) }
+            searchField(view) != nil
         }
         let window = NSWindow(contentViewController: host)
         window.isRestorable = false
@@ -464,13 +489,21 @@ extension AIChatToolWorkspaceTests {
         try await wait { window.firstResponder is AIChatTextEditor.Editor }
         let emptyEditor = try XCTUnwrap(window.firstResponder as? AIChatTextEditor.Editor)
         empty.bitwardenLookup = BitwardenChatLookup()
-        try await wait { local.window === window && window.firstResponder is NSTextView && window.firstResponder !== emptyEditor }
-        XCTAssertTrue(hasSearchField(host.view))
+        try await wait { local.window === window && searchField(host.view)?.currentEditor() != nil }
+        let field = try XCTUnwrap(searchField(host.view))
+        let lookupEditor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        XCTAssertTrue(window.firstResponder === lookupEditor)
+        XCTAssertFalse(lookupEditor === emptyEditor)
+        XCTAssertTrue(field.isEditable && lookupEditor.isFieldEditor)
+        XCTAssertFalse(lookupEditor.isAutomaticDataDetectionEnabled)
+        XCTAssertFalse(lookupEditor.isAutomaticLinkDetectionEnabled)
+        XCTAssertEqual(field.maximumRecents, 0)
         XCTAssertTrue(local.query.isEmpty)
         XCTAssertNil(window.attachedSheet)
         XCTAssertEqual(vault.searches, ["github"])
-        local.query = "local-search-only"
-        local.search()
+        lookupEditor.insertText("local-search-only", replacementRange: lookupEditor.selectedRange())
+        try await wait { local.query == "local-search-only" }
+        lookupEditor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
         try await wait { local.results == [] }
         XCTAssertEqual(vault.unlocks, 1)
         XCTAssertEqual(empty.info.messageCount, 0)

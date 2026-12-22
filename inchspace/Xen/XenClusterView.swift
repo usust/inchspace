@@ -42,8 +42,9 @@ struct XenClusterView: View {
             HStack(spacing: 12) {
                 Button("返回服务器", systemImage: "chevron.left", action: back).labelStyle(.iconOnly).help("返回服务器列表")
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(cluster.name).font(.headline)
-                    Text(cluster.address).font(.caption).foregroundStyle(.secondary)
+                    Text(cluster.name).font(AppTokens.sectionTitle).lineLimit(1).truncationMode(.middle).help(cluster.name)
+                    Text("Xen 集群 · \(cluster.address)").font(.callout).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle).help(cluster.address)
                 }
                 Spacer()
                 toolbarActions
@@ -83,6 +84,13 @@ struct XenClusterView: View {
                     resourceHistory.append(selected)
                     self.selected = resource
                 }).id(selected.id)
+            }
+        }
+        .navigationTitle(cluster.name)
+        .appCommands {
+            AppCommand("返回服务器列表", action: back)
+            if state.connected && !refreshing {
+                AppCommand("刷新\(cluster.name)的\(section.title)", key: "r", action: refreshCurrentSection)
             }
         }
         .confirmationDialog(batchRequest.map { "\($0.action.title) \($0.targets.count) 台虚拟机？" } ?? "虚拟机操作", isPresented: Binding(get: { batchRequest != nil }, set: { if !$0 { batchRequest = nil } }), titleVisibility: .visible, presenting: batchRequest) { request in
@@ -130,12 +138,30 @@ struct XenClusterView: View {
             }
         }
     }
+    private var refreshKinds: [XenResourceKind] { section == .pool ? [.pool, .host, .vm, .storage] : [section] }
+    private var refreshing: Bool { refreshKinds.contains(where: state.loading.contains) }
+
+    private func refreshCurrentSection() {
+        guard state.connected, !refreshing else { return }
+        let current = section
+        let kinds = refreshKinds
+        Task {
+            for kind in kinds {
+                guard state.connected else { return }
+                await store.refresh(cluster.id, kind: kind)
+            }
+            if current == .vm, section == current, state.connected {
+                guestMetrics = (try? await store.relatedRecords(cluster.id, api: "VM_guest_metrics")) ?? [:]
+            }
+        }
+    }
+
     @ViewBuilder
     private var toolbarActions: some View {
-        if state.loading.contains(section) { ProgressView().controlSize(.small) }
+        if refreshing { ProgressView().controlSize(.small) }
         if state.connected {
-            Button { Task { await store.refresh(cluster.id, kind: section) } } label: { Image(systemName: "arrow.clockwise") }
-                .buttonStyle(.bordered).accessibilityLabel("刷新当前栏目").help("刷新当前栏目").disabled(state.loading.contains(section))
+            Button(action: refreshCurrentSection) { Image(systemName: "arrow.clockwise") }
+                .buttonStyle(.bordered).accessibilityLabel("刷新当前栏目").help("刷新当前栏目（⌘R）").disabled(refreshing)
         }
         Menu {
             if state.connected {
@@ -205,7 +231,7 @@ struct XenClusterView: View {
                     Text("主机").font(.headline)
                     if let error = state.errors[.host] { AppBanner(error, severity: .error) }
                     ForEach(state.records[.host] ?? []) { host in
-                        Button { selected = host } label: {
+                        Button { resourceHistory = []; selected = host; compactInspector = true } label: {
                             HStack {
                                 Label(host.name, systemImage: "server.rack")
                                 Spacer()

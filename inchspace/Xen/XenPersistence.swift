@@ -3,13 +3,19 @@ import Security
 
 nonisolated struct XenPersistence {
     let url: URL
-    init(url: URL? = nil) {
+    typealias Write = @Sendable (Data, URL, Data.WritingOptions) throws -> Void
+    private let write: Write
+
+    init(url: URL? = nil, write: @escaping Write = { try $0.write(to: $1, options: $2) }) {
         self.url = url ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("vip.lylab.inchspace/xen-clusters.json")
+        self.write = write
     }
     func load() throws -> [XenCluster] {
-        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
-        let clusters = try JSONDecoder().decode([XenCluster].self, from: Data(contentsOf: url))
+        let data: Data
+        do { data = try Data(contentsOf: url) }
+        catch CocoaError.fileReadNoSuchFile { return [] }
+        let clusters = try JSONDecoder().decode([XenCluster].self, from: data)
         guard Set(clusters.map(\.id)).count == clusters.count else { throw XenError.invalid("集群配置存在重复标识。") }
         for cluster in clusters { _ = try cluster.endpoint() }
         return clusters
@@ -17,7 +23,7 @@ nonisolated struct XenPersistence {
     func save(_ clusters: [XenCluster]) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let data = try JSONEncoder().encode(clusters)
-        try data.write(to: url, options: [.atomic, .completeFileProtectionUnlessOpen])
+        try write(data, url, [.atomic, .completeFileProtectionUnlessOpen])
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 }

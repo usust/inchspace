@@ -1,17 +1,20 @@
 import SwiftUI
 
 struct AppStatusBadge: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let text: String
     let severity: AppSeverity
     let symbol: String?
+    @Environment(\.backgroundProminence) private var prominence
     init(_ text: String, severity: AppSeverity, symbol: String? = nil) { self.text = text; self.severity = severity; self.symbol = symbol }
 
     var body: some View {
         Label { Text(text).contentTransition(.numericText()) } icon: {
-            Image(systemName: symbol ?? severity.symbol).foregroundStyle(severity.color).contentTransition(.symbolEffect(.replace))
-        }.animation(.easeOut(duration: 0.2), value: text)
-            .font(.caption2.weight(.semibold)).padding(.horizontal, 8).padding(.vertical, 4)
-            .background(severity.color.opacity(0.12), in: Capsule()).accessibilityElement(children: .combine)
+            Image(systemName: symbol ?? severity.symbol).foregroundStyle(prominence == .increased ? Color.primary : severity.color).contentTransition(.symbolEffect(.replace))
+        }.animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: text)
+            .font(.callout.weight(.medium)).padding(.horizontal, 8).padding(.vertical, 3)
+            .background((prominence == .increased ? Color.primary : severity.color).opacity(0.12), in: Capsule())
+            .accessibilityElement(children: .combine)
     }
 }
 

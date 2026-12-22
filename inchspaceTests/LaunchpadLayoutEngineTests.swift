@@ -4,6 +4,7 @@
 //
 
 import AppKit
+import Combine
 import CoreGraphics
 import SwiftUI
 import XCTest
@@ -181,6 +182,18 @@ final class LaunchpadLayoutEngineTests: XCTestCase {
         XCTAssertEqual(LaunchpadLayoutEngine.moving([0, 1, 2], value: 1, to: 1), [0, 1, 2])
     }
 
+    func testEmptySlotsAndDegenerateLayoutParameters() {
+        XCTAssertEqual(LaunchpadLayoutEngine.moving([], value: 1, to: 0), [])
+        XCTAssertEqual(LaunchpadLayoutEngine.moving([1], value: 1, to: .max), [1])
+        XCTAssertEqual(LaunchpadLayoutEngine.pages(from: [1, 2], capacity: 0), [[1], [2]])
+        XCTAssertNil(LaunchpadLayoutEngine.proposedSlotIndex(at: .zero, in: [], currentIndex: 0, hysteresis: -1))
+        let slots = [CGRect(x: -10, y: -10, width: 20, height: 20), CGRect(x: 90, y: -10, width: 20, height: 20)]
+        XCTAssertEqual(LaunchpadLayoutEngine.proposedSlotIndex(at: CGPoint(x: 51, y: 0), in: slots,
+                                                              currentIndex: 0, hysteresis: -20), 1)
+        XCTAssertEqual(LaunchpadLayoutEngine.proposedSlotIndex(at: CGPoint(x: 55, y: 0), in: slots,
+                                                              currentIndex: 0, hysteresis: 10, commitFraction: 0.1), 0)
+    }
+
     func testStableSlotHysteresisPreventsBoundaryOscillation() {
         let slots = [
             CGRect(x: -20, y: -20, width: 40, height: 40),
@@ -330,6 +343,14 @@ final class LaunchpadLayoutEngineTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(20))
         XCTAssertEqual(coordinator.state.phase, .hoveringForFolder)
         XCTAssertNil(coordinator.committedGroupTarget)
+    }
+
+    func testReleasedDragCannotTriggerPendingEdgeTurn() async throws {
+        let (coordinator, _, _) = try await makeDraggingCoordinator(folderHoverDelay: 0.02)
+        coordinator.scheduleEdgeTurn(direction: 1) { _ in XCTFail("Released drag turned a page") }
+        coordinator.finishDrag()
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(coordinator.state.phase, .editing)
     }
 
     func testHoverArmsFolderThenLeavingCancelsIt() async throws {
@@ -640,6 +661,18 @@ final class LaunchpadLayoutEngineTests: XCTestCase {
         XCTAssertNil(repository.persistenceError)
     }
 
+    func testNewLaunchpadLibraryUsesPrivatePermissionsEvenAfterReplacement() throws {
+        let file = temporaryLibraryURL()
+        let folder = file.deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let persistence = LaunchpadPersistenceService(fileURL: file)
+        try persistence.save(LaunchpadLibrary())
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: folder.path)[.posixPermissions] as? Int, 0o700)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+        try persistence.save(LaunchpadLibrary())
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int, 0o600)
+    }
+
     func testUnreadableLibraryShowsEmptyLaunchpadInsteadOfDefaultIcons() throws {
         let fileURL = temporaryLibraryURL()
         try FileManager.default.createDirectory(
@@ -655,6 +688,54 @@ final class LaunchpadLayoutEngineTests: XCTestCase {
         XCTAssertTrue(repository.library.items.isEmpty)
         XCTAssertTrue(repository.library.groups.isEmpty)
         XCTAssertNotNil(repository.persistenceError)
+        XCTAssertThrowsError(try repository.add(makeItem(index: 0, category: .application), capacity: 12))
+        repository.saveImmediately()
+        XCTAssertEqual(try Data(contentsOf: fileURL), Data("not valid launchpad data".utf8))
+    }
+
+    func testFutureLibraryIsNotSilentlyDowngraded() throws {
+        let future = LaunchpadLibrary(version: LaunchpadLibrary.currentVersion + 1,
+                                      items: [makeItem(index: 1, category: .website)])
+        let (repository, persistence) = try makeRepository(library: future)
+        XCTAssertNotNil(repository.persistenceError)
+        XCTAssertThrowsError(try repository.configurationSnapshot())
+        repository.saveImmediately()
+        XCTAssertEqual(try persistence.load(), future)
+    }
+
+    func testUnknownObjectsAndNullItemsAreNotMigratedIntoEmptyLibraries() throws {
+        let file = temporaryLibraryURL()
+        let folder = file.deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let persistence = LaunchpadPersistenceService(fileURL: file)
+        for json in [#"{"entries":["saved"]}"#, #"{"version":1,"shortcuts":[1]}"#, #"{"items":null}"#] {
+            let original = Data(json.utf8)
+            try original.write(to: file)
+            let repository = LaunchpadRepository(persistence: persistence)
+            XCTAssertNotNil(repository.persistenceError, json)
+            XCTAssertThrowsError(try repository.configurationSnapshot(), json)
+            repository.saveImmediately()
+            XCTAssertEqual(try Data(contentsOf: file), original, json)
+        }
+        for json in ["{}", #"{"items":[]}"#] {
+            try Data(json.utf8).write(to: file)
+            let repository = LaunchpadRepository(persistence: persistence)
+            XCTAssertNil(repository.persistenceError, json)
+            XCTAssertEqual(try repository.configurationSnapshot(), LaunchpadLibrary(), json)
+            XCTAssertEqual(try persistence.load(), LaunchpadLibrary(), json)
+        }
+    }
+
+    func testRepairReportsDuplicatesAndPreservesCaseSensitivePathsAndQueries() throws {
+        let urls = ["https://example.org/Doc", "https://EXAMPLE.ORG/Doc/", "https://example.org/doc",
+                    "https://example.org/?id=A", "https://example.org/?id=a"]
+        let items = urls.map { LaunchItem(name: $0, category: .website, target: .website(url: $0)) }
+        let (repository, persistence) = try makeRepository(library: LaunchpadLibrary(items: items))
+        XCTAssertEqual(repository.removedDuplicateCount, 1)
+        XCTAssertEqual(repository.library.items, [items[0], items[2], items[3], items[4]])
+        XCTAssertEqual(try persistence.load(), repository.library)
+        XCTAssertEqual(LaunchpadRepository(persistence: persistence).removedDuplicateCount, 0)
     }
 
     func testPreviouslyPersistedDefaultIconsMigrateToEmptyLibrary() throws {
@@ -751,6 +832,38 @@ final class LaunchpadLayoutEngineTests: XCTestCase {
         XCTAssertThrowsError(try repository.add(duplicate, capacity: 8))
     }
 
+    func testWhitespaceNamesAreRejectedForShortcutsAndGroups() throws {
+        let (repository, _) = try makeRepository(itemCount: 2)
+        let items = repository.library.items
+        try repository.completeGroupDrop(draggedID: items[0].id, targetID: items[1].id, category: .application, capacity: 6)
+        let before = repository.library
+        let groupID = try XCTUnwrap(before.groups.first?.id)
+        let blank = " 　\t\n"
+        XCTAssertNil(LaunchpadRepository.normalizedName(blank))
+        repository.renameItem(id: items[0].id, to: blank)
+        repository.renameGroup(id: groupID, to: blank)
+        XCTAssertEqual(repository.library, before)
+        repository.renameGroup(id: groupID, to: " 新分组 ")
+        XCTAssertEqual(repository.group(withID: groupID)?.name, "新分组")
+    }
+
+    func testBatchPublishesOnceAndSkipsDuplicatesWithinAndAcrossSelections() throws {
+        let (repository, persistence) = try makeRepository(itemCount: 2)
+        let original = repository.library
+        let additions = [2, 3, 4].map { makeItem(index: $0, category: .application) }
+        let duplicates = [makeItem(index: 1, category: .application), makeItem(index: 2, category: .application)]
+        var published = [LaunchpadLibrary]()
+        let observation = repository.$library.dropFirst().sink { published.append($0) }
+        defer { observation.cancel() }
+        XCTAssertEqual(try repository.addBatch(additions + duplicates, capacity: 2), duplicates)
+        XCTAssertEqual(published, [repository.library])
+        XCTAssertEqual(repository.rootEntries(in: .application).map(\.id), (original.items + additions).map(\.id))
+        XCTAssertEqual(repository.selectedPage(for: .application, capacity: 2), 1)
+        XCTAssertEqual(try persistence.load(), original)
+        repository.saveImmediately()
+        XCTAssertEqual(try persistence.load(), repository.library)
+    }
+
     func testNewItemIsAppendedToEndOfEachCategory() throws {
         for category in LaunchItemCategory.allCases {
             let existingItems = makeItems(count: 5, category: category)
@@ -805,6 +918,8 @@ final class LaunchpadLayoutEngineTests: XCTestCase {
           <link rel="icon" sizes="32x32" href="/favicon-32.png">
           <link href='/touch.png' rel='apple-touch-icon' sizes='180x180'>
           <link rel="icon" type="image/svg+xml" href="icons/mark.svg">
+          <link rel="icon" href="file:///tmp/local.png">
+          <link rel="icon" href="https://user@example.org/private.png">
         </head></html>
         """
 
@@ -829,6 +944,118 @@ final class LaunchpadLayoutEngineTests: XCTestCase {
             LaunchpadOpenService.normalizedWebsiteURL(from: "example.com")?.absoluteString,
             "https://example.com"
         )
+        for invalid in ["http:/example.com", "mailto:user@example.com", "https://example.com/a b", "https://x/\nq",
+                        "https://%20.com", "https://a..b", "http://-host", "https://[invalid]", "https://host:65536"] {
+            XCTAssertNil(LaunchpadOpenService.normalizedWebsiteURL(from: invalid), invalid)
+        }
+        for valid in ["localhost:8080/path", "http://[::1]:8080", "中文.中国/文档", "example.com/a%20b?to=https://x"] {
+            XCTAssertNotNil(LaunchpadOpenService.normalizedWebsiteURL(from: valid), valid)
+        }
+    }
+
+    func testCancelledMetadataLookupCannotCommitWebsite() async throws {
+        let (repository, _) = try makeRepository(itemCount: 0)
+        let operation = Task {
+            try await repository.saveWebsite(replacing: nil, name: "", address: "example.org", iconAddress: "") { _ in
+                withUnsafeCurrentTask { $0?.cancel() }
+                return nil // The metadata service converts URLSession cancellation into a missing page.
+            }
+        }
+        do {
+            try await operation.value
+            XCTFail("A cancelled sheet committed its changes")
+        } catch is CancellationError {}
+        XCTAssertTrue(repository.library.items.isEmpty)
+    }
+
+    func testPendingWebsiteEditCannotOverwriteAReplacementWithTheSameID() async throws {
+        let original = makeItem(index: 0, category: .website)
+        let (repository, persistence) = try makeRepository(library: LaunchpadLibrary(items: [original]))
+        defer { try? FileManager.default.removeItem(at: persistence.fileURL.deletingLastPathComponent()) }
+        var renamed = original
+        renamed.name = "导入的名称"
+        var redirected = original
+        redirected.target = .website(url: "https://replacement.test")
+        var updatedIcon = original
+        updatedIcon.iconReference = "https://example.com/new-icon.png"
+        let directory = LaunchItem(id: original.id, name: original.name, category: .directory, target: .directory(path: "/tmp"))
+        for replacement in [renamed, redirected, updatedIcon, directory] {
+            try repository.replaceConfiguration(LaunchpadLibrary(items: [original]))
+            let imported = LaunchpadLibrary(items: [replacement])
+            do {
+                try await repository.saveWebsite(replacing: original, name: "旧编辑", address: "edited.test", iconAddress: "") { _ in
+                    do { try repository.replaceConfiguration(imported) }
+                    catch { XCTFail(error.localizedDescription) }
+                    return nil
+                }
+                XCTFail("旧网站编辑覆盖了新导入的入口")
+            } catch LaunchpadRepository.RepositoryError.websiteChanged {}
+            XCTAssertEqual(repository.library, imported)
+            repository.saveImmediately()
+            XCTAssertEqual(try persistence.load(), imported)
+        }
+    }
+
+    func testWebsiteEditKeepsAnUnrelatedAvailabilityChange() async throws {
+        let original = makeItem(index: 0, category: .website)
+        let (repository, persistence) = try makeRepository(library: LaunchpadLibrary(items: [original]))
+        defer { try? FileManager.default.removeItem(at: persistence.fileURL.deletingLastPathComponent()) }
+        try await repository.saveWebsite(replacing: original, name: "新名称", address: "example.com/0", iconAddress: "") { _ in
+            repository.markUnavailable(itemID: original.id)
+            return nil
+        }
+        repository.saveImmediately()
+        let saved = try XCTUnwrap(persistence.load()?.items.first)
+        XCTAssertEqual(saved.name, "新名称")
+        XCTAssertFalse(saved.isAvailable)
+    }
+
+    func testWebsiteDuplicateIsNamedBeforeLookupAndEditingSameItemIsAllowed() async throws {
+        let (repository, _) = try makeRepository(itemCount: 0)
+        try await repository.saveWebsite(replacing: nil, name: " 原名 ", address: "example.org", iconAddress: "") { _ in
+            WebsiteMetadata(title: "网页标题", iconURLs: [])
+        }
+        let item = try XCTUnwrap(repository.library.items.first)
+        XCTAssertEqual(item.name, "原名")
+        do {
+            try await repository.saveWebsite(replacing: nil, name: "", address: "https://EXAMPLE.ORG/", iconAddress: "") { _ in
+                XCTFail("The duplicate should be detected locally")
+                return nil
+            }
+            XCTFail("Added a duplicate website")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains(item.name))
+        }
+        try await repository.saveWebsite(replacing: item, name: "新名", address: "example.org", iconAddress: "example.org/i.png") { _ in
+            XCTFail("Explicit fields should not require a network request")
+            return nil
+        }
+        XCTAssertEqual(repository.library.items.map(\.name), ["新名"])
+        XCTAssertEqual(repository.item(withID: item.id)?.iconReference, "https://example.org/i.png")
+    }
+
+    func testWebsiteMetadataRecognizesGBKFromHeaderOrMarkup() {
+        let title = Data("<title>".utf8) + Data([0xD6, 0xD0, 0xCE, 0xC4]) + Data("</title>".utf8)
+        XCTAssertEqual(WebsiteMetadataService.decodeHTML(title, charset: "GBK"), "<title>中文</title>")
+        let meta = "<meta charset='GB18030'>"
+        XCTAssertEqual(WebsiteMetadataService.decodeHTML(Data(meta.utf8) + title, charset: nil), meta + "<title>中文</title>")
+    }
+
+    func testWebsiteRedirectsAreHTTPOnlyAndLimitedPerRequest() async throws {
+        let url = try XCTUnwrap(URL(string: "https://example.org"))
+        let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 302, httpVersion: nil, headerFields: nil))
+        let policy = WebsiteRedirectPolicy()
+        let task = URLSession.shared.dataTask(with: url)
+        defer { task.cancel() }
+        for (target, allowed) in [(URL(filePath: "/tmp"), false), (url, true), (url, true), (url, true), (url, false)] {
+            let followed = await withCheckedContinuation { continuation in
+                policy.urlSession(.shared, task: task, willPerformHTTPRedirection: response,
+                                  newRequest: URLRequest(url: target)) { received in
+                    continuation.resume(returning: received != nil)
+                }
+            }
+            XCTAssertEqual(followed, allowed)
+        }
     }
 
     func testRapidMovesNeverDuplicateOrLoseEntries() throws {

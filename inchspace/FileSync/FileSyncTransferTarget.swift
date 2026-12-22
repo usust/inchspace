@@ -4,7 +4,7 @@ import Foundation
 
 /// Carry the confirmed route through connection, manual host review and later automatic
 /// runs. Persist only a digest and the approved local directory identity with the schedule.
-nonisolated struct FileSyncTransferTarget: Sendable, Codable {
+nonisolated struct FileSyncTransferTarget: Sendable, Codable, Equatable {
     private let digest: Data
     private let device: dev_t
     private let inode: ino_t
@@ -23,6 +23,8 @@ nonisolated struct FileSyncTransferTarget: Sendable, Codable {
         configuration.enabled = false
         configuration.lastAttempt = nil
         configuration.lastSuccess = nil
+        configuration.lastDuration = nil
+        configuration.lastChangeCount = nil
         configuration.log = ""
         configuration.approvedTarget = nil
         let route = Route(task: configuration, host: server.host, user: server.user, port: server.port,
@@ -42,10 +44,8 @@ nonisolated struct FileSyncTransferTarget: Sendable, Codable {
         let url = try SecurityScopedBookmarkService.resolve(bookmark)
         let granted = url.startAccessingSecurityScopedResource()
         defer { if granted { url.stopAccessingSecurityScopedResource() } }
-        let path = normalized(localPath)
-        guard path == normalized(url.path) else { throw changed }
-        let identity = try directory(at: path)
-        return Self(digest: digest, device: identity.st_dev, inode: identity.st_ino)
+        let identity = try directoryIdentity(path: localPath, destination: url)
+        return Self(digest: digest, device: identity.device, inode: identity.inode)
     }
 
     @MainActor func validate(task: FileSyncTask, server: Server?, destination: URL? = nil) throws {
@@ -62,24 +62,23 @@ nonisolated struct FileSyncTransferTarget: Sendable, Codable {
     }
 
     private func validate(path: String, destination: URL) throws {
-        let path = Self.normalized(path)
-        guard path == Self.normalized(destination.path) else { throw Self.changed }
-        let identity = try Self.directory(at: path)
-        guard device == identity.st_dev, inode == identity.st_ino else { throw Self.changed }
+        guard try (device, inode) == Self.directoryIdentity(path: path, destination: destination) else { throw Self.changed }
     }
 
-    private static var changed: RemoteFileError { .processFailed("同步目标已变更或不可用，请核实后重新保存任务。") }
+    static var changed: RemoteFileError { .processFailed("同步目标已变更或不可用，请核实后重新保存任务。") }
 
     // macOS may persist a bookmark using the canonical path of either temporary directory.
     private static func normalized(_ path: String) -> String {
         path.hasPrefix("/var/") || path.hasPrefix("/tmp/") ? "/private" + path : path
     }
 
-    private static func directory(at path: String) throws -> stat {
+    static func directoryIdentity(path: String, destination: URL) throws -> (device: dev_t, inode: ino_t) {
+        let path = normalized(path)
         var info = stat()
-        guard path != "/", path.hasPrefix("/"), !path.utf8.contains(0), !path.split(separator: "/").contains(".."),
+        guard path == normalized(destination.path), path != "/", path.hasPrefix("/"), !path.utf8.contains(0),
+              !path.split(separator: "/").contains(".."),
               fstatat(AT_FDCWD, path, &info, AT_SYMLINK_NOFOLLOW_ANY) == 0, info.st_mode & S_IFMT == S_IFDIR
         else { throw changed }
-        return info
+        return (info.st_dev, info.st_ino)
     }
 }

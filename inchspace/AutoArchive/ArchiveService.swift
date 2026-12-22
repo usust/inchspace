@@ -54,6 +54,8 @@ actor ArchiveService {
                 next.suggestions[index].status = .stale
             }
             try commit(next)
+            aiContext = nil
+            aiPreview = nil
         }
     }
 
@@ -254,10 +256,18 @@ actor ArchiveService {
                                            maxBytes: config.maxFileBytes)
             } catch {
                 var failed = state
-                let unchanged = (try? ArchiveFileSystem.fingerprint(operation.destination, maxBytes: config.maxFileBytes)) == operation.fingerprint
-                failed.operations[index].status = unchanged && !ArchiveFileSystem.exists(operation.undoStaging) ? .complete : .needsReview
-                if failed.operations[index].status == .complete { failed.operations[index].undoRequested = false }
-                failed.operations[index].error = error.localizedDescription
+                failed.operations[index].status = .needsReview
+                let reason = error.localizedDescription
+                failed.operations[index].error = reason
+                do {
+                    if try ArchiveFileSystem.matchesIfPresent(operation.destination, expected: operation.fingerprint),
+                       try !ArchiveFileSystem.entryExists(operation.undoStaging) {
+                        failed.operations[index].status = .complete
+                        failed.operations[index].undoRequested = false
+                    }
+                } catch {
+                    failed.operations[index].error = reason + "\n" + error.localizedDescription
+                }
                 try commit(failed)
                 throw error
             }
@@ -279,17 +289,17 @@ actor ArchiveService {
                 let operation = next.operations[index]
                 do {
                     try checkOperationScope(operation, config: config)
-                    let staged = [operation.staging, operation.undoStaging].filter(ArchiveFileSystem.exists)
+                    let staged = try [operation.staging, operation.undoStaging].filter(ArchiveFileSystem.entryExists)
                     if !staged.isEmpty {
                         throw ArchiveError("暂存文件已保留，请在 Finder 中人工检查：\(staged.map(\.path).joined(separator: "；"))")
                     }
-                    let sourceMatches = (try? ArchiveFileSystem.fingerprint(operation.source, maxBytes: config.maxFileBytes)) == operation.fingerprint
-                    let targetMatches = (try? ArchiveFileSystem.fingerprint(operation.destination, maxBytes: config.maxFileBytes)) == operation.fingerprint
-                    if targetMatches && !ArchiveFileSystem.exists(operation.source) {
+                    let sourceMatches = try ArchiveFileSystem.matchesIfPresent(operation.source, expected: operation.fingerprint)
+                    let targetMatches = try ArchiveFileSystem.matchesIfPresent(operation.destination, expected: operation.fingerprint)
+                    if targetMatches, try !ArchiveFileSystem.entryExists(operation.source) {
                         next.operations[index].status = .complete
                         next.operations[index].undoRequested = false
                         if let suggestion = next.suggestions.firstIndex(where: { $0.id == operation.suggestionID }) { next.suggestions[suggestion].status = .applied }
-                    } else if sourceMatches && !ArchiveFileSystem.exists(operation.destination) {
+                    } else if sourceMatches, try !ArchiveFileSystem.entryExists(operation.destination) {
                         let undone = operation.undoRequested || operation.status == .undoPlanned
                         next.operations[index].status = undone ? .undone : .notExecuted
                         if undone, let suggestion = next.suggestions.firstIndex(where: { $0.id == operation.suggestionID }) {
@@ -297,6 +307,8 @@ actor ArchiveService {
                         }
                     } else { throw ArchiveError("无法确定文件状态，请核对原位置、目标位置及内容。") }
                     next.operations[index].error = nil
+                } catch is CancellationError {
+                    throw CancellationError()
                 } catch {
                     next.operations[index].status = .needsReview
                     next.operations[index].error = error.localizedDescription

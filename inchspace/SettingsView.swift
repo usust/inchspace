@@ -13,9 +13,14 @@ struct SettingsView: View {
     @ObservedObject var updateManager: UpdateManager
     @ObservedObject var terminalManager: TerminalManager
     @AppStorage("settings.category") private var selectedCategory: SettingsTab = .general
+    @State private var query = ""
+    @State private var jump: SettingsSearchEntry?
+    @State private var searchSelection = SettingsSearchSelection()
 
     private var generalSettings: some View {
         Group {
+            GlobalShortcutSection(preferences: visibilityController.preferences)
+
             Section("窗口与驻留") {
                 Toggle(isOn: Binding(
                     get: { visibilityController.preferences.hidesAfterOpen },
@@ -70,9 +75,7 @@ struct SettingsView: View {
                         systemImage: "macwindow.on.rectangle"
                     )
                 }
-            }
-
-            GlobalShortcutSection(preferences: visibilityController.preferences)
+            }.id("window")
 
             Section("启动台分页布局") {
                 Picker("每页行数", selection: Binding(
@@ -90,30 +93,81 @@ struct SettingsView: View {
                 Text("每个分类每页最多显示 \(repository.library.layout.capacity) 个快捷入口。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-            }
+            }.id("layout")
         }
     }
 
     var body: some View {
+        let searching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let results = SettingsSearchEntry.matches(query)
         TabView(selection: $selectedCategory) {
             ForEach(SettingsTab.allCases) { category in
                 Tab(category.title, systemImage: category.symbol, value: category) {
-                    Form {
-                        switch category {
-                        case .general: generalSettings
-                        case .terminal: TerminalSettingsSection(manager: terminalManager)
-                        case .ai: TerminalAISettingsSection(settings: terminalManager.aiSettings)
-                        case .backup: ConfigurationBackupSettingsSection(repository: repository, preferences: visibilityController.preferences)
-                        case .updates: UpdateSettingsSection(updateManager: updateManager)
+                    VStack(spacing: 0) {
+                        LocalToolSearchField(prompt: "搜索设置和工具…", text: $query, findTitle: "搜索设置",
+                                             onCancel: { query = "" }, onSubmit: {
+                            if let result = searchSelection.selected(in: SettingsSearchEntry.matches(query)) { open(result) }
+                        }, onMove: { searchSelection.move($0, in: results) })
+                            .frame(maxWidth: .infinity).padding(.horizontal, 20).padding(.vertical, 8)
+                        Divider()
+                        ScrollViewReader { proxy in
+                            Form {
+                                switch category {
+                                case .general: generalSettings
+                                case .terminal:
+                                    TerminalSettingsSection(manager: terminalManager)
+                                    Text("终端助手与 AI 对话共用模型服务，可在「AI」中管理。")
+                                        .font(.callout).foregroundStyle(.secondary)
+                                case .ai:
+                                    Text("这里的模型服务供 AI 对话、终端助手和自动归档使用。")
+                                        .font(.callout).foregroundStyle(.secondary).id("providers")
+                                    TerminalAISettingsSection(settings: terminalManager.aiSettings)
+                                case .backup: ConfigurationBackupSettingsSection(repository: repository, preferences: visibilityController.preferences).id("backup")
+                                case .updates: UpdateSettingsSection(updateManager: updateManager).id("updates")
+                                }
+                            }
+                            .formStyle(.grouped).frame(maxWidth: 600)
+                            .disabled(searching)
+                            .allowsHitTesting(!searching)
+                            .accessibilityHidden(searching)
+                            .task(id: category == selectedCategory && !searching ? jump?.id : nil) {
+                                guard category == selectedCategory, !searching, let jump, jump.tab == category else { return }
+                                await Task.yield()
+                                guard !Task.isCancelled, self.jump?.id == jump.id, category == selectedCategory else { return }
+                                proxy.scrollTo(jump.anchor, anchor: .top)
+                                self.jump = nil
+                            }
+                        }
+                        .overlay {
+                            if searching {
+                                SettingsSearchResults(results: results, selectedID: searchSelection.selected(in: results)?.id, open: open)
+                            }
                         }
                     }
-                    .formStyle(.grouped)
-                    .frame(maxWidth: 600)
                 }
             }
         }
         // Native Settings adds 88 pt for its title and category toolbar.
         .frame(width: 620, height: 472)
+        .onChange(of: query) {
+            searchSelection = SettingsSearchSelection()
+            if searching { jump = nil }
+        }
+        .onChange(of: selectedCategory) {
+            query = ""
+            if jump?.tab != selectedCategory { jump = nil }
+        }
+        .onDisappear { query = ""; jump = nil }
+    }
+
+    private func open(_ result: SettingsSearchEntry) {
+        query = ""
+        if let tab = result.tab {
+            selectedCategory = tab
+            jump = result
+        } else if let page = result.page {
+            visibilityController.review(.tool(page), petQuery: result.petQuery, settingsAction: result.action)
+        }
     }
 }
 
@@ -140,11 +194,15 @@ struct SettingsPreferenceLabel: View {
 private struct GlobalShortcutSection: View {
     @EnvironmentObject private var visibilityController: AppVisibilityController
     @ObservedObject var preferences: AppWindowPreferences
+    @ObservedObject private var translation = ScreenTranslationController.shared
+    @State private var recording: String?
+    @ObservedObject private var tools = ToolShortcuts.shared
+    @State private var trigger = ToolTrigger.vault
 
     var body: some View {
         Section("全局快捷键") {
             LabeledContent {
-                GlobalShortcutRecorder()
+                GlobalShortcutRecorder(recording: $recording, shortcut: preferences.shortcut)
             } label: {
                 SettingsPreferenceLabel(
                     title: "全局快捷键",
@@ -159,6 +217,17 @@ private struct GlobalShortcutSection: View {
                     .foregroundStyle(.orange)
             }
 
+            ForEach(TranslationShortcuts.Action.allCases, id: \.self) { action in
+                let available = action == .capture ? translation.captureKeyAvailable : translation.selectionKeyAvailable
+                LabeledContent {
+                    GlobalShortcutRecorder(recording: $recording, shortcut: translation.shortcuts[action], translationAction: action)
+                } label: {
+                    SettingsPreferenceLabel(title: action.rawValue,
+                                            description: available ? (action == .capture ? "框选屏幕上的英文" : "翻译选中的英文") : "快捷键已被占用，请修改",
+                                            systemImage: action == .capture ? "camera.viewfinder" : "text.cursor")
+                }
+            }
+
             Toggle(isOn: Binding(
                 get: { preferences.shortcutOpensLaunchpad },
                 set: preferences.setShortcutOpensLaunchpad
@@ -171,13 +240,43 @@ private struct GlobalShortcutSection: View {
                     systemImage: "square.grid.3x3"
                 )
             }
-        }
+        }.id("shortcuts")
+        Section("工具快捷键") {
+            Picker("打开目标", selection: $trigger) {
+                ForEach(ToolTrigger.choices) { Text($0.title).tag($0) }
+            }.disabled(recording != nil)
+            LabeledContent("全局按键") {
+                GlobalShortcutRecorder(recording: $recording, shortcut: tools.keys[trigger.id], tool: trigger).id(trigger)
+                if tools.keys[trigger.id] != nil {
+                    Button("移除") { tools.clear(trigger) }.disabled(recording != nil)
+                }
+            }
+            if tools.unavailable.contains(trigger.id) { Text("此组合当前不可用，请重新录制。").foregroundStyle(.orange) }
+            Text("密码库快速查询会弹出本机窗口。其他工具只打开页面，快捷键默认留空。")
+                .font(.callout).foregroundStyle(.secondary)
+            ForEach(ToolTrigger.choices.filter { tools.keys[$0.id] != nil && $0 != trigger }) { action in
+                Button { trigger = action } label: {
+                    HStack {
+                        Text(action.title)
+                        Spacer()
+                        if tools.unavailable.contains(action.id) { Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange) }
+                        Text(tools.keys[action.id]?.displayName ?? "").foregroundStyle(.secondary)
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain).disabled(recording != nil)
+            }
+        }.id("tools")
     }
 }
 
 private struct GlobalShortcutRecorder: View {
     @EnvironmentObject private var visibilityController: AppVisibilityController
-    @State private var isRecording = false
+    @Environment(\.isEnabled) private var isEnabled
+    @Binding var recording: String?
+    let shortcut: AppGlobalShortcut?
+    var translationAction: TranslationShortcuts.Action? = nil
+    var tool: ToolTrigger? = nil
+    private var id: String { tool?.id ?? translationAction?.rawValue ?? "window" }
+    private var isRecording: Bool { recording == id }
     @State private var eventMonitor: Any?
     @State private var recordingWindow: NSWindow?
     @State private var validationMessage: String?
@@ -185,7 +284,7 @@ private struct GlobalShortcutRecorder: View {
     var body: some View {
         VStack(alignment: .trailing, spacing: 8) {
             HStack(spacing: 8) {
-                Text(visibilityController.preferences.shortcut.displayName)
+                Text(shortcut?.displayName ?? "未设置")
                     .font(.body)
                     .padding(.horizontal, 12)
                     .frame(height: 28)
@@ -195,13 +294,13 @@ private struct GlobalShortcutRecorder: View {
                             .strokeBorder(Color.primary.opacity(0.10))
                     }
 
-                Button(isRecording ? "请按新的快捷键组合" : "修改快捷键") {
+                Button(isRecording ? "请按新的快捷键组合" : shortcut == nil ? "录制快捷键" : "修改快捷键") {
                     if isRecording {
                         stopRecording()
                     } else {
                         startRecording()
                     }
-                }
+                }.disabled(recording != nil && !isRecording)
             }
 
             if let validationMessage {
@@ -209,7 +308,7 @@ private struct GlobalShortcutRecorder: View {
                     .font(.caption)
                     .foregroundStyle(.orange)
             } else if isRecording {
-                Text("按 Esc 取消；快捷键需包含 Command、Option、Control 或 Shift")
+                Text("按 Esc 取消。请同时按下 ⌘、⌥ 或 ⌃ 中的至少一个键。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -218,16 +317,22 @@ private struct GlobalShortcutRecorder: View {
             if let recordingWindow, notification.object as? NSWindow === recordingWindow { stopRecording() }
         }
         .onDisappear(perform: stopRecording)
+        .onChange(of: isEnabled) { if !isEnabled { stopRecording() } }
     }
 
     private func startRecording() {
         guard let window = NSApp.keyWindow else { return }
+        guard window.makeFirstResponder(nil) else { return }
         recordingWindow = window
         validationMessage = nil
-        isRecording = true
+        recording = id
         visibilityController.beginShortcutRecording()
         eventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             guard let recordingWindow, event.window === recordingWindow, recordingWindow.isKeyWindow else { return event }
+            if (recordingWindow.firstResponder as? NSTextView)?.delegate is NSSearchField {
+                stopRecording()
+                return event
+            }
             guard !event.isARepeat else { return nil }
             if event.keyCode == UInt16(kVK_Escape) {
                 DispatchQueue.main.async { stopRecording() }
@@ -235,18 +340,22 @@ private struct GlobalShortcutRecorder: View {
             }
             guard let shortcut = AppGlobalShortcut.from(event) else {
                 DispatchQueue.main.async {
-                    validationMessage = "请同时按下至少一个修饰键"
+                    validationMessage = "请同时按下 ⌘、⌥ 或 ⌃ 中的至少一个键。"
                 }
                 return nil
             }
             DispatchQueue.main.async {
                 guard isRecording, recordingWindow.isKeyWindow else { return }
-                if visibilityController.setGlobalShortcut(shortcut) {
-                    validationMessage = nil
-                    stopRecording()
-                } else {
+                if let tool {
+                    validationMessage = ToolShortcuts.shared.assign(shortcut, to: tool, global: visibilityController.preferences.shortcut,
+                                                                    translation: ScreenTranslationController.shared.shortcuts)
+                } else if let translationAction {
+                    validationMessage = ScreenTranslationController.shared.setShortcut(shortcut, for: translationAction,
+                                                                                      global: visibilityController.preferences.shortcut)
+                } else if !visibilityController.setGlobalShortcut(shortcut) {
                     validationMessage = visibilityController.shortcutRegistrationError
-                }
+                } else { validationMessage = nil }
+                if validationMessage == nil { stopRecording() }
             }
             return nil
         }
@@ -259,7 +368,8 @@ private struct GlobalShortcutRecorder: View {
             self.eventMonitor = nil
         }
         recordingWindow = nil
-        isRecording = false
+        recording = nil
+        validationMessage = nil
         visibilityController.endShortcutRecording()
     }
 }

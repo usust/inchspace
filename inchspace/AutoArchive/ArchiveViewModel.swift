@@ -131,12 +131,13 @@ struct ArchiveBrowserItem: Identifiable, Equatable {
     var kind: String
     var entry: ArchiveFileEntry?
     var stats: ArchiveFolderStats?
+    var excluded = false
     /// Folder relative to the workspace, shown in search results where files come from many folders.
     var folder: String
 
     var url: URL { URL(fileURLWithPath: path, isDirectory: isDirectory) }
     /// The status the icon badge shows; nil for a file autopilot has not looked at yet.
-    var status: ArchiveFileActivity.Status? { isDirectory ? stats?.headline : entry?.status }
+    var status: ArchiveFileActivity.Status? { excluded ? .skipped : isDirectory ? stats?.headline : entry?.status }
 
     // Sort keys for the table columns.
     var sortSize: Int64 { isDirectory ? -1 : size ?? 0 }
@@ -165,6 +166,8 @@ final class ArchiveViewModel: ObservableObject {
 
     private enum Keys {
         static let consent = "archive.autopilot.aiConsent"
+        static let consentWorkspace = "archive.autopilot.consentWorkspace"
+        static let consentProvider = "archive.autopilot.consentProvider"
         static let onboarded = "archive.autopilot.onboarded"
         static let watching = "archive.autopilot.watching"
         static let layout = "archive.browser.layout"
@@ -221,7 +224,7 @@ final class ArchiveViewModel: ObservableObject {
     private var settings: TerminalAISettings?
     private var settingsObserver: AnyCancellable?
     private var runTask: Task<Void, Never>? { didSet { workspaceRevision = UUID() } }
-    private var changingWorkspace = false
+    @Published private(set) var changingWorkspace = false
     private(set) var workspaceScope: ArchiveWorkspaceScope?
     private(set) var workspaceRevision = UUID()
     private var rerunRequested = false
@@ -235,7 +238,13 @@ final class ArchiveViewModel: ObservableObject {
 
     var workspace: ArchiveFolder? { state.configuration.folders.first { $0.role == .workspace } }
     var workspaceStats: ArchiveFolderStats { workspace.flatMap { folderStats[$0.url.path] } ?? ArchiveFolderStats() }
-    var hasArchiveConsent: Bool { defaults.bool(forKey: Keys.consent) }
+    var hasArchiveConsent: Bool {
+        // Old builds stored a single flag. It cannot authorize today's folder or model.
+        guard defaults.bool(forKey: Keys.consent), let workspace, let disclosure = archiveModelDisclosure else { return false }
+        return defaults.string(forKey: Keys.consentWorkspace) == workspace.id.uuidString &&
+            defaults.string(forKey: Keys.consentProvider) == disclosure
+    }
+    var canOrganize: Bool { hasArchiveConsent && workspaceScope != nil && isModelConfigured }
     var canCancelRun: Bool { runTask?.isCancelled == false }
     var canInspectWorkspace: Bool {
         if case .working = activity { return false }
@@ -251,7 +260,7 @@ final class ArchiveViewModel: ObservableObject {
 
     // Keep the native onboarding page and the chat confirmation explicit about the same data and service.
     static let dataNotice = "自动归档可能把目录结构、相对路径、文件名、元数据（如作者、访达注释和下载来源）、内容关键词和整理偏好发送给默认模型。"
-    static let changesNotice = "归档会在工作区内移动或重命名文件和文件夹，也可能合并目录、新建目录或移除空目录。"
+    static let changesNotice = "归档可能移动或重命名工作区内的文件和文件夹、合并目录、新建目录或移除空目录。可从检查器的整理记录撤销，文件已更改或原位置被占用时无法自动恢复。"
     var archiveModelDisclosure: String? {
         guard let provider = archiveProvider, let url = try? ArchiveAIClient.endpoint(for: provider.configuration) else { return nil }
         return "归档服务 · \(url.absoluteString)\n归档模型 · \(provider.name) · \(provider.configuration.model)"
@@ -267,15 +276,19 @@ final class ArchiveViewModel: ObservableObject {
 
     /// Completed batches that still have something to undo, newest first.
     var batches: [ArchiveAIPlan] {
-        (state.ai?.plans ?? []).filter { plan in
-            plan.files.contains { $0.status == .complete } || plan.directories.contains { $0.status == .complete }
+        guard let workspace else { return [] }
+        return (state.ai?.plans ?? []).filter { plan in
+            plan.files.contains { $0.status == .complete && ArchiveFileSystem.contains($0.destination, in: workspace.url) } ||
+            plan.directories.contains { $0.status == .complete && $0.rootID == workspace.id.uuidString }
         }.sorted { $0.createdAt > $1.createdAt }
     }
 
     /// Organizing is done by the model only; without a working connection nothing starts.
     var isModelConfigured: Bool {
-        guard let settings, let configuration = try? settings.configuration.validated() else { return false }
-        return (try? settings.apiKey(for: configuration.baseURL)) != nil
+        // Settings already checked the selected provider. Rendering the browser and its
+        // progress should not read the keychain on each update. Local services can be keyless.
+        guard let settings else { return false }
+        return archiveModelDisclosure != nil && settings.keychainError == nil
     }
 
     var modelName: String? { try? settings?.configuration.validated().model }
@@ -284,7 +297,14 @@ final class ArchiveViewModel: ObservableObject {
         guard self.settings !== settings else { return }
         self.settings = settings
         settingsObserver = settings.objectWillChange.sink { [weak self] _ in
-            DispatchQueue.main.async { self?.objectWillChange.send() }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if !self.hasArchiveConsent, self.isWatching || self.isRunning {
+                    self.setWatching(false)
+                    self.cancelRun()
+                }
+                self.objectWillChange.send()
+            }
         }
     }
 
@@ -301,11 +321,13 @@ final class ArchiveViewModel: ObservableObject {
             try await service.recoverAIDirectories()
             if !(await service.snapshot()).operations.isEmpty { try await service.recover() }
             state = await service.snapshot()
-            if hasArchiveConsent, workspace != nil { workspaceScope = try? await service.workspaceScope() }
+            if workspace != nil { workspaceScope = try? await service.workspaceScope() }
             isReady = true
-            if screen == .dashboard, defaults.object(forKey: Keys.watching) as? Bool ?? true {
+            scheduleListing(immediately: true)
+            if workspace != nil, !isOnboarded { onboardingStep = .privacy }
+            if screen == .dashboard, canOrganize, defaults.bool(forKey: Keys.watching) {
                 startWatching()
-                organize()
+                if isWatching { organize() }
             }
         } catch { loadError = error.localizedDescription }
     }
@@ -317,7 +339,7 @@ final class ArchiveViewModel: ObservableObject {
     }
 
     func chooseFolder() {
-        guard !batch.running, !editingFiles else { return }
+        guard canInspectWorkspace else { return }
         let panel = NSOpenPanel()
         panel.title = "选择要整理的文件夹"
         panel.prompt = "选择"
@@ -325,54 +347,130 @@ final class ArchiveViewModel: ObservableObject {
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let selected = panel.url else { return }
-        Task { await adopt(selected) }
+        let disclosure = isModelConfigured ? archiveModelDisclosure : nil
+        var watching = false
+        if screen == .dashboard, let workspace {
+            let alert = NSAlert()
+            alert.messageText = "更换归档文件夹？"
+            alert.informativeText = "当前目录 · \(workspace.url.path)\n新目录 · \(selected.path)\n\n仅更换会暂停监视，保留文件类型、大小和名称规则。原目录的排除路径不会迁移。" +
+                (disclosure.map { "\n\n选择持续监视会立即整理新目录。\n\($0)\n\(Self.dataNotice)\n\(Self.changesNotice)" } ?? "")
+            alert.addButton(withTitle: "仅更换，暂停监视")
+            alert.addButton(withTitle: "取消")
+            if disclosure != nil { alert.addButton(withTitle: "同意并持续监视") }
+            let response = alert.runModal()
+            guard response == .alertFirstButtonReturn || response == .alertThirdButtonReturn else { return }
+            watching = response == .alertThirdButtonReturn
+        }
+        let approved = watching ? disclosure : nil
+        Task { await adopt(selected, monitoringWith: approved) }
     }
 
-    private func adopt(_ selected: URL) async {
-        guard !batch.running, !editingFiles, !changingWorkspace, let service else { return }
+    func adopt(_ selected: URL, monitoringWith disclosure: String? = nil) async {
+        guard canInspectWorkspace, let service else { return }
         changingWorkspace = true
-        defer { changingWorkspace = false }
-        stopWatching()
-        if let runTask {
-            runTask.cancel()
-            await runTask.value
-        }
+        var candidate: ArchiveFolderWatcher?
+        defer { candidate?.stop(); changingWorkspace = false }
         do {
             let started = selected.startAccessingSecurityScopedResource()
             defer { if started { selected.stopAccessingSecurityScopedResource() } }
-            let url = selected.resolvingSymlinksInPath().standardizedFileURL
+            let url = try ArchiveFileSystem.physicalFolder(selected)
             let bookmark = try SecurityScopedBookmarkService.makeWritableBookmark(for: url)
             // Autopilot owns the folder: it may add subfolders and clear the ones it empties.
-            let folder = ArchiveFolder(role: .workspace, url: url, bookmark: bookmark,
+            var folder = ArchiveFolder(role: .workspace, url: url, bookmark: bookmark,
                                        directoryPermission: ArchiveDirectoryPermission(canCreate: true, canRemoveEmpty: true))
-            try await service.configure(ArchiveConfiguration(folders: [folder]))
+            if let workspace, url.path == workspace.url.path,
+               let previous = workspaceScope, try ArchiveDirectoryFileSystem.identity(url) == previous.identity {
+                folder.id = workspace.id // Keep the directory undo history when refreshing the same grant.
+            }
+            var configuration = ArchiveConfiguration(folders: [folder], exclusionRules: state.configuration.exclusionRules)
+            if url.path == workspace?.url.path { configuration.folders += state.configuration.folders.filter { $0.role == .excluded } }
+            let scope = try ArchiveWorkspaceScope(configuration)
+            if let disclosure {
+                guard disclosure == archiveModelDisclosure, isModelConfigured else { throw ArchiveError("模型设置已变化，请重新确认。") }
+                candidate = ArchiveFolderWatcher { [weak self] in self?.folderChanged() }
+                guard candidate?.start(url: url) == true else { throw ArchiveError("无法监视新目录，已保留原来的设置。") }
+            }
+            // Keep the existing stream and its security scope live until the replacement is durable.
+            try await service.configure(configuration)
+            stopWatching()
+            let dashboard = isOnboarded
+            saveConsent(authorized: false, watching: false)
+            defaults.set(dashboard, forKey: Keys.onboarded)
             fileActivity = []
             selectedPath = nil
             backStack = []
             forwardStack = []
-            navigate(to: "")
+            filter = .all
+            searchText = ""
             state = await service.snapshot()
-            workspaceScope = try? await service.workspaceScope()
+            workspaceScope = scope
+            navigate(to: "")
             activity = .idle
             lastSummary = nil
-            if onboardingStep == .folder { onboardingStep = .privacy }
-            if screen == .dashboard { startWatching(); organize() }
+            lastRunAt = nil
+            if !dashboard { onboardingStep = .privacy }
+            if let replacement = candidate, disclosure == archiveModelDisclosure, isModelConfigured {
+                watcher = replacement
+                candidate = nil
+                isWatching = true
+                saveConsent(authorized: true, watching: true)
+                changingWorkspace = false
+                organize()
+            } else if disclosure != nil {
+                activity = .failed("目录已更换，模型设置在确认后发生变化。已暂停监视，请核对后重新授权。")
+            }
         } catch { activity = .failed(error.localizedDescription) }
     }
 
-    /// Finishes the guide; the model plans the folder from here on.
-    func finishOnboarding() {
-        defaults.set(true, forKey: Keys.onboarded)
-        defaults.set(true, forKey: Keys.consent)
-        defaults.set(true, forKey: Keys.watching)
+    private func saveConsent(authorized: Bool, watching: Bool) {
+        defaults.set(authorized, forKey: Keys.consent)
+        defaults.set(authorized ? workspace?.id.uuidString : nil, forKey: Keys.consentWorkspace)
+        defaults.set(authorized ? archiveModelDisclosure : nil, forKey: Keys.consentProvider)
+        defaults.set(watching, forKey: Keys.watching)
+        workspaceRevision = UUID()
         objectWillChange.send()
-        startWatching()
-        organize()
+    }
+
+    func browseOnly() {
+        stopWatching()
+        saveConsent(authorized: false, watching: false)
+        defaults.set(true, forKey: Keys.onboarded)
+    }
+
+    func finishOnboarding(watching: Bool = true) {
+        guard !isReady || canInspectWorkspace else { return }
+        guard canInspectWorkspace, workspaceScope != nil, isModelConfigured else { browseOnly(); return }
+        defaults.set(true, forKey: Keys.onboarded)
+        saveConsent(authorized: true, watching: watching)
+        if watching { startWatching() } else { stopWatching() }
+        if !watching || isWatching { organize() }
+    }
+
+    func updateExclusions(directories: [URL], rules: ArchiveExclusionRules) async throws {
+        guard canInspectWorkspace, let root = workspace?.url, let service else { throw ArchiveError("请等待当前操作完成再修改排除规则。") }
+        changingWorkspace = true
+        defer { changingWorkspace = false }
+        var configuration = state.configuration
+        configuration.folders = configuration.authorizedFolders
+        for directory in directories {
+            let url = directory
+            guard url.isFileURL, url.path != root.path, ArchiveFileSystem.contains(url, in: root),
+                  !url.pathComponents.contains(".."), !ArchiveFileSystem.exists(url) || (try? ArchiveFileSystem.physicalFolder(url).path) == url.path else { throw ArchiveError("请选择整理目录内的普通子文件夹。") }
+            configuration.folders.append(ArchiveFolder(role: .excluded, url: url))
+        }
+        configuration.exclusionRules = rules.count == 0 ? nil : rules
+        try await service.configure(configuration)
+        state = await service.snapshot()
+        workspaceScope = try? await service.workspaceScope()
+        if workspaceScope == nil { setWatching(false) }
+        fileActivity.removeAll { configuration.excludesFile(URL(fileURLWithPath: $0.record?.path ?? $0.path), size: $0.record?.size) }
+        scheduleListing(immediately: true)
     }
 
     // MARK: Running
 
     private func configuredAutopilot(_ service: ArchiveService) throws -> ArchiveAutopilot {
+        guard hasArchiveConsent, workspaceScope != nil, archiveModelDisclosure != nil else { throw ArchiveError("请先确认整理目录和 AI 授权。") }
         guard let settings, let configuration = try? settings.configuration.validated(), let key = try? settings.apiKey(for: configuration.baseURL) else {
             throw ArchiveNeedsReview("请先在模型设置中配置可用的模型。")
         }
@@ -395,14 +493,14 @@ final class ArchiveViewModel: ObservableObject {
     }
 
     func organize() {
-        guard !batch.running, !editingFiles else { return }
+        guard !batch.running, !editingFiles, !changingWorkspace, hasArchiveConsent, workspaceScope != nil else { return }
         guard runTask == nil, let service else { rerunRequested = runTask != nil; return }
         guard let autopilot = try? configuredAutopilot(service) else { objectWillChange.send(); return }
         beginRun(autopilot)
     }
 
     func previewWorkspace(_ scope: ArchiveWorkspaceScope) async throws -> ArchiveWorkspacePreview {
-        guard canInspectWorkspace, workspaceScope == scope, let service else { throw ArchiveError("归档工作区不可用。") }
+        guard canInspectWorkspace, hasArchiveConsent, workspaceScope == scope, let service else { throw ArchiveError("归档工作区不可用。") }
         return try await service.previewWorkspace(scope)
     }
 
@@ -420,6 +518,7 @@ final class ArchiveViewModel: ObservableObject {
     }
 
     private func beginRun(_ autopilot: ArchiveAutopilot, scope: ArchiveWorkspaceScope? = nil) {
+        guard let approvedScope = scope ?? workspaceScope else { return }
         progress = ArchiveRunProgress()
         runStartedAt = Date()
         activity = .working(title(for: ArchiveRunProgress()))
@@ -428,7 +527,7 @@ final class ArchiveViewModel: ObservableObject {
             var failure: String?
             var summary: ArchiveRunSummary?
             do {
-                summary = try await ArchiveWorkspaceScope.$current.withValue(scope) {
+                summary = try await ArchiveWorkspaceScope.$current.withValue(approvedScope) {
                     try Task.checkCancellation()
                     return try await autopilot.run { progress in
                         guard let self else { return }
@@ -485,6 +584,7 @@ final class ArchiveViewModel: ObservableObject {
         }
         var byPath: [String: ArchiveFileEntry] = [:]
         for (path, record) in state.files ?? [:] {
+            guard path.hasPrefix(root + "/"), !state.configuration.excludesFile(URL(fileURLWithPath: path), size: record.size) else { continue }
             let status: ArchiveFileActivity.Status = switch record.resolution ?? .organized {
             case .organized: .completed
             case .unplaced: .unplaced
@@ -584,6 +684,9 @@ final class ArchiveViewModel: ObservableObject {
 
     /// Status counts for the folder on screen.
     var browserFolderStats: ArchiveFolderStats? { browserFolderURL.flatMap { folderStats[$0.path] } }
+    var isBrowsingExcludedFolder: Bool {
+        isBrowsing && browserFolderURL.map(state.configuration.excludesLocation) == true
+    }
 
     private var browserFolderURL: URL? {
         guard let root = workspace?.url else { return nil }
@@ -650,17 +753,32 @@ final class ArchiveViewModel: ObservableObject {
         listingTask = Task { [weak self] in
             if !immediately { try? await Task.sleep(for: .milliseconds(300)) }
             guard !Task.isCancelled else { return }
-            let listing = await Task.detached(priority: .userInitiated) { Self.list(url) }.value
-            guard !Task.isCancelled, let self else { return }
+            guard let scope = self?.workspaceScope else {
+                self?.browserItems = []
+                self?.listingReady = true
+                return
+            }
+            let listing = await Task.detached(priority: .userInitiated) { Self.list(url, scope: scope) }.value
+            guard !Task.isCancelled, let self, self.workspaceScope == scope else { return }
             guard let listing else {
                 // The folder is gone (moved or merged by the run): fall back to the nearest one that exists.
                 if !self.browserFolder.isEmpty { self.navigate(to: (self.browserFolder as NSString).deletingLastPathComponent) }
+                else {
+                    self.browserItems = []
+                    self.listingReady = true
+                    self.activity = .failed("无法读取归档目录，请检查访问权限并重新选择文件夹。")
+                    self.stopWatching()
+                    self.cancelRun()
+                    self.workspaceScope = nil
+                }
                 return
             }
             let items = listing.map { raw in
                 var item = raw
                 item.folder = self.browserFolder
-                if item.isDirectory { item.stats = self.folderStats[item.path] } else { item.entry = self.entryIndex[item.path] }
+                if !item.excluded {
+                    if item.isDirectory { item.stats = self.folderStats[item.path] } else { item.entry = self.entryIndex[item.path] }
+                }
                 return item
             }
             if items != self.browserItems { self.browserItems = items }
@@ -668,16 +786,24 @@ final class ArchiveViewModel: ObservableObject {
         }
     }
 
-    nonisolated private static func list(_ url: URL) -> [ArchiveBrowserItem]? {
+    nonisolated static func list(_ url: URL, scope: ArchiveWorkspaceScope) -> [ArchiveBrowserItem]? {
+        guard let root = scope.configuration.authorizedFolders.first,
+              let bookmark = root.bookmark, let resolved = try? SecurityScopedBookmarkService.resolve(bookmark),
+              resolved.path == root.url.path, ArchiveFileSystem.contains(url, in: root.url) else { return nil }
+        let started = resolved.startAccessingSecurityScopedResource()
+        defer { if started { resolved.stopAccessingSecurityScopedResource() } }
+        guard (try? scope.checkDirectory()) != nil, (try? ArchiveDirectoryFileSystem.identity(url)) != nil else { return nil }
         let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey, .fileSizeKey, .contentModificationDateKey, .localizedTypeDescriptionKey]
         guard let contents = try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: keys,
                                                                           options: [.skipsHiddenFiles]) else { return nil }
         return contents.compactMap { child in
             guard let values = try? child.resourceValues(forKeys: Set(keys)) else { return nil }
             let isDirectory = values.isDirectory == true && values.isPackage != true
+            let size = values.fileSize.map(Int64.init)
+            let excluded = isDirectory ? scope.configuration.excludesLocation(child) : scope.configuration.excludesFile(child, size: size)
             return ArchiveBrowserItem(path: child.path, name: child.lastPathComponent, isDirectory: isDirectory,
-                                      size: values.fileSize.map(Int64.init), modified: values.contentModificationDate,
-                                      kind: values.localizedTypeDescription ?? (isDirectory ? "文件夹" : "文稿"), folder: "")
+                                      size: size, modified: values.contentModificationDate,
+                                      kind: values.localizedTypeDescription ?? (isDirectory ? "文件夹" : "文稿"), excluded: excluded, folder: "")
         }
     }
 
@@ -756,17 +882,20 @@ final class ArchiveViewModel: ObservableObject {
     }
 
     func setWatching(_ enabled: Bool) {
+        if enabled && (!canOrganize || !canInspectWorkspace) { return }
         defaults.set(enabled, forKey: Keys.watching)
-        if enabled { startWatching(); organize() } else { stopWatching() }
+        if enabled { startWatching(); if isWatching { organize() } } else { stopWatching() }
     }
 
     private func startWatching() {
-        guard let workspace else { return }
+        guard hasArchiveConsent, workspaceScope != nil, let workspace else { return }
         let resolved = workspace.bookmark.flatMap { try? SecurityScopedBookmarkService.resolve($0) }
-        isWatching = watcher.start(url: resolved ?? workspace.url)
+        isWatching = resolved.map { $0.path == workspace.url.path && watcher.start(url: $0) } ?? false
+        if !isWatching { activity = .failed("无法监视此文件夹，请重新选择目录。") }
     }
 
     private func stopWatching() {
+        rerunRequested = false
         watcher.stop()
         isWatching = false
     }
@@ -774,7 +903,7 @@ final class ArchiveViewModel: ObservableObject {
     // MARK: Undo and reset
 
     func undo(_ plan: ArchiveAIPlan) async {
-        guard let service, runTask == nil, !batch.running, !editingFiles else { return }
+        guard canInspectWorkspace, let service else { return }
         let wasWatching = isWatching
         stopWatching()
         activity = .working("正在撤销…")
@@ -812,7 +941,7 @@ final class ArchiveViewModel: ObservableObject {
     }
 
     private func changeFile(_ action: ArchiveBatchAction, path: String) async throws {
-        guard !editingFiles, !isRunning, let service else { throw ArchiveNeedsReview("归档服务忙碌，请稍后重试。") }
+        guard !editingFiles, !changingWorkspace, !isRunning, let service else { throw ArchiveNeedsReview("归档服务忙碌，请稍后重试。") }
         let wasWatching = isWatching
         editingFiles = true
         stopWatching()
@@ -826,7 +955,7 @@ final class ArchiveViewModel: ObservableObject {
             case .retry:
                 guard entryIndex[path]?.status == .failed else { throw AppBatchSkip("\((path as NSString).lastPathComponent) · 不是失败项") }
                 let autopilot = try configuredAutopilot(service)
-                try await autopilot.retryFile(path)
+                try await ArchiveWorkspaceScope.$current.withValue(workspaceScope) { try await autopilot.retryFile(path) }
                 guard let updated = fileActivity.first(where: { $0.path == path }), [.completed, .skipped, .unplaced].contains(updated.status) else {
                     throw ArchiveNeedsReview("文件发生变化，请检查后重试。")
                 }
@@ -848,7 +977,7 @@ final class ArchiveViewModel: ObservableObject {
     }
 
     func reorganizeEverything() async {
-        guard let service, runTask == nil, !batch.running, !editingFiles else { return }
+        guard canInspectWorkspace, canOrganize, let service else { return }
         do {
             try await service.clearSettled()
             fileActivity = []
@@ -881,7 +1010,7 @@ final class ArchiveViewModel: ObservableObject {
 
     /// Saves a new preference; the next run audits the whole structure under the changed convention.
     func setPreference(_ text: String) async {
-        guard let service else { return }
+        guard canInspectWorkspace, let service else { return }
         do {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             try await service.setPreference(trimmed == ArchiveConvention.defaultPreference ? nil : trimmed)

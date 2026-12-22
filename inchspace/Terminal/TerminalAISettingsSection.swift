@@ -8,7 +8,7 @@ struct TerminalAISettingsSection: View {
     var body: some View {
         Group {
             providerSettings
-            safetySettings
+            safetySettings.id("safety")
         }
         .sheet(item: $editor) { request in
             TerminalAIProviderEditor(settings: settings, provider: request.provider, isNew: request.isNew)

@@ -27,6 +27,7 @@ final class RemoteFileEditor: ObservableObject {
     @Observable final class Document: Identifiable {
         let id = UUID()
         let item: FileItem
+        let serverID: UUID
         let endpoint: String
         let url: URL
         fileprivate var connection: Connection?
@@ -40,7 +41,9 @@ final class RemoteFileEditor: ObservableObject {
         fileprivate(set) var pending = false
         fileprivate(set) var deferred = false
         fileprivate(set) var uploaded = false
+        fileprivate(set) var matchedServer = false
         fileprivate(set) var message: String?
+        fileprivate(set) var comparison: RemoteFileComparison?
 
         var hasCopy: Bool { baseline != nil }
         var disconnected: Bool { connection == nil }
@@ -48,6 +51,7 @@ final class RemoteFileEditor: ObservableObject {
 
         fileprivate init(item: FileItem, server: Server, root: URL, connection: Connection) {
             self.item = item
+            serverID = server.id
             expected = item
             endpoint = server.endpoint
             self.connection = connection
@@ -64,11 +68,26 @@ final class RemoteFileEditor: ObservableObject {
     @Published var selection: UUID?
     @Published private(set) var hasPendingChanges = false
     @Published private(set) var hasActiveTransfers = false
+    @Published var review: RemoteFileComparison?
+    @Published var pendingFinish: Document?
     var selected: Document? { documents.first { $0.id == selection } ?? documents.first }
+
+    struct PendingEdit: Hashable {
+        let id: UUID
+        let digest: SHA256.Digest?
+    }
+
+    func pendingEdits(connectedOnly: Bool) -> Set<PendingEdit> {
+        Set(documents.compactMap { document in
+            guard document.pending, !connectedOnly || !document.disconnected else { return nil }
+            return PendingEdit(id: document.id, digest: document.localDigest)
+        })
+    }
 
     private let root: URL
     private let openText: @MainActor (URL) async throws -> Void
     private var monitor: Task<Void, Never>?
+    private var leaveCheck: UUID?
 
     init(root: URL? = nil, openText: (@MainActor (URL) async throws -> Void)? = nil) {
         self.root = root ?? Self.copiesRoot
@@ -140,9 +159,19 @@ final class RemoteFileEditor: ObservableObject {
         if let next = documents.first(where: { $0.pending && !$0.deferred && !$0.disconnected }) { selection = next.id }
     }
 
+    func requestFinish(_ document: Document) {
+        checkBeforeLeaving { [weak self, weak document] in
+            guard let self, let document, self.documents.contains(where: { $0 === document }), document.task == nil else { return }
+            if document.pending { self.pendingFinish = document }
+            else { self.finish(document) }
+        }
+    }
+
     /// An external editor may save again after this tab closes. Only remove our monitoring state.
     func finish(_ document: Document) {
         guard document.task == nil else { return }
+        if pendingFinish === document { pendingFinish = nil }
+        clearReview(document)
         document.connection = nil
         documents.removeAll { $0.id == document.id }
         if selection == document.id { selection = documents.first(where: \.pending)?.id ?? documents.first?.id }
@@ -150,7 +179,70 @@ final class RemoteFileEditor: ObservableObject {
         updateFlags()
     }
 
+    private func clearReview(_ document: Document) {
+        if review?.documentID == document.id { review = nil }
+        document.comparison = nil
+    }
+
+    func canReplace(_ comparison: RemoteFileComparison) -> Bool {
+        guard let document = documents.first(where: { $0.id == comparison.documentID }) else { return false }
+        return document.comparison?.id == comparison.id && document.localDigest == comparison.localDigest && document.canUpload
+    }
+
+    func replaceAfterReview(_ comparison: RemoteFileComparison) {
+        guard canReplace(comparison), let document = documents.first(where: { $0.id == comparison.documentID }) else { return }
+        review = nil
+        upload(document, reviewed: comparison)
+    }
+
+    /// Preserve the remote snapshot beside the working copy. Never publish or replace a
+    /// user-selected file as a side effect of saving either side of a comparison.
+    func saveCopy(_ comparison: RemoteFileComparison, remote: Bool, to destination: URL) throws {
+        guard documents.contains(where: { $0.id == comparison.documentID && $0.comparison?.id == comparison.id }) else {
+            throw RemoteFileError.destinationChanged
+        }
+        let granted = destination.startAccessingSecurityScopedResource()
+        defer { if granted { destination.stopAccessingSecurityScopedResource() } }
+        guard destination.isFileURL else { throw CocoaError(.fileWriteUnsupportedScheme) }
+        let staging = try FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask,
+                                                  appropriateFor: destination, create: true)
+        defer { try? FileManager.default.removeItem(at: staging) }
+        let temporary = staging.appending(path: "snapshot")
+        let fd = Darwin.open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw RemoteFileError.processFailed("无法另存副本。请选择可写位置和未使用的文件名。") }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o777 == 0o600 else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        try file.write(contentsOf: remote ? comparison.remote : comparison.local)
+        try file.close()
+        guard renamex_np(temporary.path, destination.path, UInt32(RENAME_EXCL)) == 0 else {
+            throw RemoteFileError.processFailed("无法另存副本。请选择可写位置和未使用的文件名。")
+        }
+    }
+
+    func keepBoth(_ comparison: RemoteFileComparison) throws -> URL {
+        guard let document = documents.first(where: { $0.id == comparison.documentID }) else { throw RemoteFileError.destinationChanged }
+        let destination = document.url.deletingLastPathComponent().appending(component: "服务器版本-\(UUID().uuidString.prefix(8)).txt")
+        try saveCopy(comparison, remote: true, to: destination)
+        postpone(document)
+        return destination
+    }
+
     func upload(_ document: Document) {
+        if let comparison = document.comparison { review = comparison; return }
+        upload(document, reviewed: nil)
+    }
+
+    /// A second editor may have already published the exact approved bytes. Stop
+    /// without a rename, including when this is discovered after staging the upload.
+    private struct AlreadyCurrent: Error {
+        let item: FileItem
+        let digest: SHA256.Digest
+    }
+
+    private func upload(_ document: Document, reviewed: RemoteFileComparison?) {
         guard document.canUpload, let connection = document.connection, let confirmed = document.localDigest else { return }
         start(document, connection: connection) { token in
             // Freeze the exact version the user approved. The editor can keep saving to the working copy.
@@ -161,22 +253,45 @@ final class RemoteFileEditor: ObservableObject {
             let temporary = document.url.deletingLastPathComponent().appending(component: ".upload-\(UUID().uuidString)")
             defer { try? FileManager.default.removeItem(at: temporary) }
             try snapshot.write(to: temporary)
-            let (existing, remote) = try await self.readRemote(document, connection, token)
-            // SFTP listings only give minute precision. Equal size and date do not imply equal content.
-            guard remote.digest == document.baseline else { throw RemoteFileError.destinationChanged }
+            let (existing, remote) = try await self.readRemote(document, connection, token, allowChanged: true)
             try connection.check(token)
-            token.onPublishing = {
-                document.publishing = true
-                self.updateFlags()
+            if remote.digest == snapshot.digest { throw AlreadyCurrent(item: existing, digest: remote.digest) }
+            // SFTP listings only give minute precision. Equal size and date do not imply equal content.
+            let expected = reviewed?.item ?? document.expected
+            let expectedDigest = reviewed?.remoteDigest ?? document.baseline
+            guard remote.digest == expectedDigest && (expected == nil || existing == expected) else {
+                try await self.compare(document, connection: connection, token: token, local: snapshot, remote: remote, item: existing)
+                return
             }
+            try connection.check(token)
             let warning = try await connection.service.upload(
                 localPath: temporary.path, remotePath: existing.path, replacing: existing,
-                preservePermissions: true, shouldPublish: connection.isCurrent, cancellation: token
+                preservePermissions: true, shouldPublish: connection.isCurrent,
+                verifyReplacement: {
+                    let (item, latest) = try await self.readRemote(document, connection, token, allowChanged: true)
+                    try connection.check(token)
+                    if latest.digest == snapshot.digest { throw AlreadyCurrent(item: item, digest: latest.digest) }
+                    guard latest.digest == remote.digest, item == existing else {
+                        try await self.compare(document, connection: connection, token: token, local: snapshot, remote: latest, item: item)
+                        throw RemoteFileError.destinationChanged
+                    }
+                    // The comparison download publishes only to local scratch storage.
+                    // The next publishing phase is the remote rename that must finish.
+                    token.onPublishing = {
+                        if reviewed != nil, (try? LocalTransferVersion(document.url.path, staging: true)) != snapshot.version {
+                            throw RemoteFileError.processFailed("本地副本又有更改，请重新核对后回传。")
+                        }
+                        document.publishing = true
+                        self.updateFlags()
+                    }
+                }, cancellation: token
             )
+            self.clearReview(document)
             document.baseline = snapshot.digest
             document.pending = false
             document.deferred = false
             document.uploaded = true
+            document.matchedServer = false
             document.message = warning
             document.expected = nil
             if !document.disconnected, connection.isCurrent() {
@@ -186,10 +301,24 @@ final class RemoteFileEditor: ObservableObject {
         }
     }
 
+    private func compare(_ document: Document, connection: Connection, token: CancellableProcess,
+                         local: EditSnapshot, remote: EditSnapshot, item: FileItem) async throws {
+        try connection.check(token)
+        let difference = try await RemoteTextDifference.compare(remote: remote.bytes, local: local.bytes)
+        try connection.check(token)
+        let comparison = RemoteFileComparison(documentID: document.id, item: item, local: local.bytes, remote: remote.bytes,
+                                              localDigest: local.digest, remoteDigest: remote.digest, difference: difference)
+        document.comparison = comparison
+        document.message = "服务器文件已变化。请核对差异后再决定是否回传。"
+        if review == nil { review = comparison }
+    }
+
     @discardableResult
     func disconnect() -> [Task<Void, Never>] {
+        leaveCheck = nil
         var jobs: [Task<Void, Never>] = []
         for document in documents where !document.disconnected {
+            clearReview(document)
             document.connection = nil
             if let task = document.task {
                 if !document.publishing { document.token?.cancel(); task.cancel() }
@@ -200,10 +329,27 @@ final class RemoteFileEditor: ObservableObject {
         return jobs
     }
 
-    private func readRemote(_ document: Document, _ connection: Connection, _ token: CancellableProcess) async throws -> (FileItem, EditSnapshot) {
+    /// Most closes are synchronous. When a copy exists, do not rely on a one-second
+    /// poll to see the last atomic save. A newer request supersedes an older check.
+    func checkBeforeLeaving(_ proceed: @escaping @MainActor () -> Void) {
+        leaveCheck = nil
+        guard documents.contains(where: \.hasCopy) else { proceed(); return }
+        let request = UUID()
+        leaveCheck = request
+        Task { [weak self] in
+            guard let self else { return }
+            await checkForChanges()
+            guard leaveCheck == request else { return }
+            leaveCheck = nil
+            proceed()
+        }
+    }
+
+    private func readRemote(_ document: Document, _ connection: Connection, _ token: CancellableProcess,
+                            allowChanged: Bool = false) async throws -> (FileItem, EditSnapshot) {
         try connection.check(token)
         guard let current = try await connection.service.existingItem(at: document.item.path), Self.canEdit(current),
-              document.expected == nil || document.expected == current else { throw RemoteFileError.destinationChanged }
+              allowChanged || document.expected == nil || document.expected == current else { throw RemoteFileError.destinationChanged }
         try connection.check(token)
         let url = document.url.deletingLastPathComponent().appending(component: ".download-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: url) }
@@ -221,10 +367,19 @@ final class RemoteFileEditor: ObservableObject {
             do {
                 try connection.check(token)
                 try await operation(token)
+            } catch let match as AlreadyCurrent {
+                self.clearReview(document)
+                document.baseline = match.digest
+                document.expected = match.item
+                document.pending = false
+                document.deferred = false
+                document.uploaded = false
+                document.matchedServer = true
+                document.message = nil
             } catch is CancellationError {
                 document.message = "原连接已失效，已停止传输。"
             } catch RemoteFileError.destinationChanged {
-                document.message = "服务器上的文件已更改或移走。请结束本次编辑，重新打开并核对内容。"
+                document.message = document.comparison == nil ? "服务器上的文件已更改或移走。请重新打开并核对内容。" : "服务器文件已变化。请重新核对差异。"
             } catch {
                 document.message = error.localizedDescription
             }
@@ -269,7 +424,7 @@ final class RemoteFileEditor: ObservableObject {
                 guard document.localDigest != snapshot.digest else { continue }
                 document.localDigest = snapshot.digest
                 document.pending = snapshot.digest != document.baseline
-                document.message = nil
+                document.message = document.comparison != nil && document.pending ? "本地副本又有更改，请重新核对后回传。" : nil
             } catch {
                 guard document.version == previous, document.task == nil else { continue }
                 document.version = version
@@ -277,6 +432,7 @@ final class RemoteFileEditor: ObservableObject {
                 document.pending = true
                 document.message = error.localizedDescription
             }
+            clearReview(document)
             document.deferred = false
             if document.pending, selected?.pending != true || selected?.deferred == true { selection = document.id }
             updateFlags()

@@ -12,7 +12,17 @@ import Foundation
 final class LaunchpadIconProvider {
     static let shared = LaunchpadIconProvider()
 
-    private let cache = NSCache<NSString, NSImage>()
+    private final class CachedIcon {
+        let image: NSImage
+        let retryAfter: Date?
+
+        init(_ image: NSImage, isFallback: Bool) {
+            self.image = image
+            retryAfter = isFallback ? Date().addingTimeInterval(300) : nil
+        }
+    }
+
+    private let cache = NSCache<NSString, CachedIcon>()
 
     private init() {
         cache.countLimit = 320
@@ -21,9 +31,10 @@ final class LaunchpadIconProvider {
 
     func image(for item: LaunchItem) async -> NSImage {
         let key = item.iconCacheKey as NSString
-        if let cached = cache.object(forKey: key) { return cached }
+        if let cached = cache.object(forKey: key), cached.retryAfter ?? .distantFuture > Date() { return cached.image }
 
         let image: NSImage
+        var isFallback = false
         switch item.target {
         case let .application(bundleIdentifier, path):
             if let url = try? LaunchpadOpenService.resolveApplicationURL(
@@ -33,6 +44,7 @@ final class LaunchpadIconProvider {
             ) {
                 image = NSWorkspace.shared.icon(forFile: url.path)
             } else {
+                isFallback = true
                 image = fallbackImage(named: "app.dashed", description: "应用")
             }
 
@@ -41,13 +53,15 @@ final class LaunchpadIconProvider {
             image = NSWorkspace.shared.icon(forFile: (url ?? URL(fileURLWithPath: path)).path)
 
         case let .website(rawURL):
-            image = await websiteImage(iconReference: item.iconReference, rawURL: rawURL)
-                ?? fallbackImage(named: "globe", description: "网站")
+            let downloaded = await websiteImage(iconReference: item.iconReference, rawURL: rawURL)
+            isFallback = downloaded == nil
+            image = downloaded ?? fallbackImage(named: "globe", description: "网站")
         }
 
-        image.size = NSSize(width: 128, height: 128)
-        cache.setObject(image, forKey: key, cost: 128 * 128 * 4)
-        return image
+        guard !Task.isCancelled, let icon = image.copy() as? NSImage else { return image }
+        icon.size = NSSize(width: 128, height: 128)
+        cache.setObject(CachedIcon(icon, isFallback: isFallback), forKey: key, cost: 128 * 128 * 4)
+        return icon
     }
 
     func invalidate(_ item: LaunchItem) {
@@ -59,7 +73,7 @@ final class LaunchpadIconProvider {
             if let image = await downloadImage(from: explicitURL) { return image }
         }
 
-        guard let websiteURL = LaunchpadOpenService.normalizedWebsiteURL(from: rawURL) else { return nil }
+        guard !Task.isCancelled, let websiteURL = LaunchpadOpenService.normalizedWebsiteURL(from: rawURL) else { return nil }
         var iconURLs = await WebsiteMetadataService.metadata(for: websiteURL)?.iconURLs ?? []
         if let iconReference, let explicitURL = URL(string: iconReference) {
             iconURLs.removeAll { $0 == explicitURL }
@@ -73,25 +87,19 @@ final class LaunchpadIconProvider {
             }
         }
 
-        for iconURL in iconURLs {
+        for iconURL in iconURLs.prefix(3) {
+            guard !Task.isCancelled else { return nil }
             if let image = await downloadImage(from: iconURL) { return image }
         }
         return nil
     }
 
     private func downloadImage(from iconURL: URL) async -> NSImage? {
-        do {
-            var request = URLRequest(url: iconURL)
-            request.timeoutInterval = 5
-            request.cachePolicy = .returnCacheDataElseLoad
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard data.count <= 4 * 1_024 * 1_024,
-                  let response = response as? HTTPURLResponse,
-                  (200..<300).contains(response.statusCode) else { return nil }
-            return NSImage(data: data)
-        } catch {
-            return nil
-        }
+        var request = URLRequest(url: iconURL)
+        request.timeoutInterval = 5
+        request.cachePolicy = .returnCacheDataElseLoad
+        guard let (data, _) = await WebsiteMetadataService.download(request), !Task.isCancelled else { return nil }
+        return NSImage(data: data)
     }
 
     private func fallbackImage(named symbolName: String, description: String) -> NSImage {

@@ -74,10 +74,11 @@ actor AIChatPersistence {
             for message in messages.sorted(by: { $0.sequence < $1.sequence }) {
                 guard message.sequence > 0, message.sequence - 1 <= last else { throw StorageError.corruptMessages }
                 last = max(last, message.sequence)
+                let contentKey = message.isLocalBitwardenReply ? "" : searchKey(message.content)
                 try run("""
                     INSERT INTO messages (conversation_id, sequence, content_key, data) VALUES (?, ?, ?, ?)
                     ON CONFLICT(conversation_id, sequence) DO UPDATE SET content_key = excluded.content_key, data = excluded.data
-                    """, [key, .integer(message.sequence), .text(searchKey(message.content)), .blob(try encoder.encode(message))])
+                    """, [key, .integer(message.sequence), .text(contentKey), .blob(try encoder.encode(message))])
             }
             guard last == conversation.messageCount else { throw StorageError.corruptMessages }
             try run("COMMIT")
@@ -128,18 +129,44 @@ actor AIChatPersistence {
 
     func search(_ query: String) throws -> Set<UUID> {
         var ids: Set<UUID> = []
-        let db = try open()
-        sqlite3_progress_handler(db, 1_000, { _ in Task.isCancelled ? 1 : 0 }, nil)
-        defer { sqlite3_progress_handler(db, 0, nil, nil) }
-        try run("""
+        try cancellableSearch("""
             SELECT id FROM conversations AS c
             WHERE instr(c.title_key, ?1) > 0 OR EXISTS (
                 SELECT 1 FROM messages WHERE conversation_id = c.id AND instr(content_key, ?1) > 0
             )
-            """, [.text(searchKey(query))]) { row in
+            """, query: query) { row in
                 if let id = uuid(row) { ids.insert(id) }
             }
         return ids
+    }
+
+    /// Reverse primary-key order puts each conversation's latest match first. Read only
+    /// keys here. Visible rows request one excerpt and the reader loads a small window.
+    func searchHistory(_ query: String) throws -> [UUID: AIChatSearchMatch] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return [:] }
+        var results: [UUID: AIChatSearchMatch] = [:]
+        try cancellableSearch("SELECT id FROM conversations WHERE instr(title_key, ?1) > 0", query: term) { row in
+            if let id = uuid(row) { results[id] = AIChatSearchMatch(id: id, query: term) }
+        }
+        try cancellableSearch("""
+            SELECT conversation_id, sequence FROM messages WHERE instr(content_key, ?1) > 0
+            ORDER BY conversation_id DESC, sequence DESC
+            """, query: term) { row in
+                guard let id = uuid(row) else { return }
+                let sequence = Int(sqlite3_column_int64(row, 1))
+                guard sequence > 0, sequence < Int.max - 2 else { throw StorageError.corruptMessages }
+                results[id, default: AIChatSearchMatch(id: id, query: term)].sequences.append(sequence)
+            }
+        return results
+    }
+
+    private func cancellableSearch(_ sql: String, query: String, row: (OpaquePointer) throws -> Void) throws {
+        try Task.checkCancellation()
+        let db = try open()
+        sqlite3_progress_handler(db, 1_000, { _ in Task.isCancelled ? 1 : 0 }, nil)
+        defer { sqlite3_progress_handler(db, 0, nil, nil) }
+        try run(sql, [.text(searchKey(query))], row: row)
     }
 
     func exportMarkdown(_ id: UUID) throws -> String {

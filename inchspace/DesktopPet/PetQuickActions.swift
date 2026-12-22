@@ -33,15 +33,31 @@ struct PetDesktopOverlay: View {
 
 @MainActor
 private final class PetCommandItem: NSMenuItem {
-    private let run: () -> Void
-    init(_ title: String, symbol: String? = nil, run: @escaping () -> Void) {
+    private var run: (() -> Void)?
+
+    convenience init(_ title: String, symbol: String? = nil, run: @escaping () -> Void) {
+        self.init(title: title, action: #selector(performItem), keyEquivalent: "")
         self.run = run
-        super.init(title: title, action: #selector(performItem), keyEquivalent: "")
         target = self
         if let symbol { image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) }
     }
-    required init(coder: NSCoder) { fatalError("Programmatic menu item") }
-    @objc private func performItem() { run() }
+
+    // A live AppKit copy can retain the command. An archived item has no restorable closure.
+    override func copy(with zone: NSZone? = nil) -> Any {
+        let copy = super.copy(with: zone)
+        if let item = copy as? PetCommandItem {
+            item.run = run
+            item.target = item
+        }
+        return copy
+    }
+
+    required convenience init(coder: NSCoder) {
+        self.init(title: "", action: nil, keyEquivalent: "")
+        isEnabled = false
+    }
+
+    @objc private func performItem() { run?() }
 }
 
 private final class PetCommandMenu: NSMenu, NSMenuDelegate {

@@ -61,12 +61,23 @@ struct AppBatchSkip: LocalizedError {
     @Published private(set) var title = ""
     @Published private(set) var result: String?
     private(set) var details: [String] = []
+    private(set) var omittedDetails = 0
     private var retryAction: (() -> Void)?
     var canRetry: Bool { retryAction != nil }
 
     func cancel() { if running { cancelling = true } }
     func retry() { retryAction?() }
-    func dismiss() { guard !running else { return }; result = nil; retryAction = nil; details = [] }
+    /// Multi-step jobs can restart failed items at their preview step when the batch completes.
+    func setRetryAction(_ action: @escaping () -> Void) {
+        guard !running else { return }
+        retryAction = action
+    }
+    func dismiss() { guard !running else { return }; result = nil; retryAction = nil; details = []; omittedDetails = 0 }
+
+    private func recordDetail(_ reason: String) {
+        if details.count < 500 { details.append(reason) }
+        else { omittedDetails += 1 }
+    }
 
     func run(ids: [ID], title: String, operation: @escaping @MainActor (ID) async throws -> Void,
              completion: @escaping @MainActor (Set<ID>) -> Void = { _ in }) {
@@ -87,6 +98,7 @@ struct AppBatchSkip: LocalizedError {
         result = nil
         retryAction = nil
         details = []
+        omittedDetails = 0
         cancelling = false
         running = true
         Task { @MainActor [self] in
@@ -105,8 +117,8 @@ struct AppBatchSkip: LocalizedError {
                 for id in group {
                     switch outcomes[id] ?? .success {
                     case .success: succeeded.insert(id)
-                    case .skipped(let reason): skipped += 1; details.append(reason)
-                    case .failed(let reason): failed += 1; failures.append(id); details.append(reason)
+                    case .skipped(let reason): skipped += 1; recordDetail(reason)
+                    case .failed(let reason): failed += 1; failures.append(id); recordDetail(reason)
                     }
                 }
                 if !failures.isEmpty { failedGroups.append(failures) }
@@ -120,9 +132,9 @@ struct AppBatchSkip: LocalizedError {
                 retryAction = { [weak self] in self?.run(groups: retryGroups, title: title, operation: operation, completion: completion) }
             }
             running = false
-            cancelling = false
             result = "\(title) · \(summary)"
             completion(succeeded)
+            cancelling = false
             AccessibilityNotification.Announcement("\(title)，\(summary)").post()
         }
     }
@@ -148,7 +160,12 @@ struct AppBatchFeedback<ID: Hashable>: View {
                 if !operation.details.isEmpty {
                     Button("详情") { showsDetails.toggle() }
                         .popover(isPresented: $showsDetails) {
-                            ScrollView { Text(operation.details.joined(separator: "\n")).textSelection(.enabled).padding() }.frame(width: 360, height: 180)
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: AppTokens.inlineGap) {
+                                    Text(operation.details.joined(separator: "\n")).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                                    if operation.omittedDetails > 0 { Text("另有 \(operation.omittedDetails) 条未显示").foregroundStyle(.secondary) }
+                                }.frame(maxWidth: .infinity, alignment: .leading).padding()
+                            }.frame(width: 360, height: 180)
                         }
                 }
                 if operation.canRetry { Button("重试失败项", action: operation.retry) }

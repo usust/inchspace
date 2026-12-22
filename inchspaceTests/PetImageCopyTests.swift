@@ -5,6 +5,34 @@ import XCTest
 // Decode a real screenshot into a private pasteboard, never the system clipboard.
 @MainActor
 final class PetImageCopyTests: XCTestCase {
+    func testCopyAfterClickBeforeAsyncWorkKeepsNewerContents() async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let suite = "PetImageCopyTests.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let sink = PetAlertSink(defaults: defaults, factory: { _, _ in nil })
+        sink.setEnabled(.screenshots, true)
+        sink.setPetVisible(true)
+        defer { sink.setPetVisible(false) }
+        let completion = expectation(description: "Delayed copy completed")
+        let action = PetAlertAction("复制") {
+            let reservation = PetCopyReservation(board)
+            await Task.yield()
+            defer { completion.fulfill() }
+            try reservation.write("旧内容" as NSString, sink: sink)
+        }
+        let alert = PetAlert(kind: .screenshots, title: "截图", actions: [action])
+        sink.post(alert)
+        sink.respond(to: alert.id, action: 0)
+        board.clearContents()
+        XCTAssertTrue(board.setString("新内容", forType: .string))
+        let revision = board.changeCount
+        await fulfillment(of: [completion], timeout: 2)
+        XCTAssertEqual(board.changeCount, revision)
+        XCTAssertEqual(board.string(forType: .string), "新内容")
+    }
+
     func testNewerCopyShouldSurviveDelayedImageDecode() async throws {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }

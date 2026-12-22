@@ -27,6 +27,7 @@ final class ServerManager: ObservableObject {
     private static let periodicChecksKey = "serverManager.periodicChecksEnabled"
     private let persistence: ServerPersistence
     private let credentialStore: SSHCredentialStore
+    private var loadFailed = false
     private var periodicTask: Task<Void, Never>?
     @Published private(set) var didBootstrap = false
 
@@ -44,6 +45,7 @@ final class ServerManager: ObservableObject {
             favoriteServerIDs = Set(library.favoriteServerIDs)
             detectedSystems = library.detectedSystems
         } catch {
+            loadFailed = true
             presentedError = ServerPresentedError(error)
         }
     }
@@ -75,30 +77,54 @@ final class ServerManager: ObservableObject {
     }
 
     func add(_ server: Server, credential: SSHCredential, password: String?) {
-        do {
-            if credential.authentication == .password, let password {
-                try credentialStore.savePassword(password, server.id)
-            }
-            servers.append(server)
-            credentials.append(credential)
-            try save()
-        } catch { presentedError = ServerPresentedError(error) }
+        do { try saveServer(server, credential: credential, password: password, adding: true) }
+        catch { presentedError = ServerPresentedError(error) }
     }
 
     func update(_ server: Server, credential: SSHCredential, password: String?) {
-        do {
-            guard let serverIndex = servers.firstIndex(where: { $0.id == server.id }) else { return }
-            servers[serverIndex] = server
-            if let credentialIndex = credentials.firstIndex(where: { $0.id == credential.id }) {
-                credentials[credentialIndex] = credential
+        do { try saveServer(server, credential: credential, password: password, adding: false) }
+        catch { presentedError = ServerPresentedError(error) }
+    }
+
+    @discardableResult
+    func saveServer(_ draft: Server, credential: SSHCredential, password: String?, adding: Bool,
+                    tagNames: [String]? = nil) throws -> Server {
+        var updated = library
+        var server = draft
+        if let tagNames {
+            server.tagIDs = []
+            for rawName in tagNames {
+                let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty else { continue }
+                let existing = updated.tags.first { $0.name.localizedCaseInsensitiveCompare(name) == .orderedSame }
+                let tag = existing ?? ServerTag(name: name)
+                if existing == nil { updated.tags.append(tag) }
+                if !server.tagIDs.contains(tag.id) { server.tagIDs.append(tag.id) }
+            }
+        }
+        if adding {
+            updated.servers.append(server)
+            updated.credentials.append(credential)
+        } else {
+            guard let index = updated.servers.firstIndex(where: { $0.id == server.id }) else {
+                throw ServerPresentedError("这台服务器已移除，无法保存更改。")
+            }
+            updated.servers[index] = server
+            if let index = updated.credentials.firstIndex(where: { $0.id == credential.id }) {
+                updated.credentials[index] = credential
             } else {
-                credentials.append(credential)
+                updated.credentials.append(credential)
             }
-            if credential.authentication == .password, let password {
-                try credentialStore.savePassword(password, server.id)
-            }
-            try save()
-        } catch { presentedError = ServerPresentedError(error) }
+        }
+        if credential.authentication == .password, let password {
+            try save(updated, changingPasswordFor: server.id, to: password)
+        } else {
+            try save(updated)
+        }
+        tags = updated.tags
+        credentials = updated.credentials
+        servers = updated.servers
+        return server
     }
 
     private func persistDuplicate(of source: Server) throws {
@@ -111,19 +137,12 @@ final class ServerManager: ObservableObject {
         credential.id = UUID()
         credential.serverID = copy.id
         copy.credentialID = credential.id
-        var updated = library
-        updated.servers.append(copy)
-        updated.credentials.append(credential)
-        let password = credential.authentication == .password ? credentialStore.storedPassword(source.id) : nil
         do {
-            if let password { try credentialStore.savePassword(password, copy.id) }
-            try persistence.save(updated)
+            let password = credential.authentication == .password ? try credentialStore.storedPassword(source.id) : nil
+            try saveServer(copy, credential: credential, password: password, adding: true)
         } catch {
-            if password != nil { credentialStore.deletePassword(copy.id) }
             throw ServerPresentedError("\(source.name) · \(error.localizedDescription)")
         }
-        credentials = updated.credentials
-        servers = updated.servers
     }
 
     var configurationFileURL: URL { persistence.fileURL }
@@ -162,7 +181,10 @@ final class ServerManager: ObservableObject {
             updated.servers[index].updatedAt = Date()
         case .check: return
         }
-        do { try persistence.save(updated) }
+        do {
+            if case .delete = action { try save(updated, changingPasswordFor: server.id, to: nil) }
+            else { try save(updated) }
+        }
         catch { throw ServerPresentedError("\(server.name) · \(error.localizedDescription)") }
         servers = updated.servers
         favoriteServerIDs = Set(updated.favoriteServerIDs)
@@ -172,7 +194,6 @@ final class ServerManager: ObservableObject {
             detectedSystems = updated.detectedSystems
             statuses[server.id] = nil
             onlineEndpoints[server.id] = nil
-            credentialStore.deletePassword(server.id)
         }
     }
 
@@ -228,19 +249,6 @@ final class ServerManager: ObservableObject {
         groups.insert(moving, at: adjustedDestination)
         for index in groups.indices { groups[index].order = index }
         persist()
-    }
-
-    @discardableResult
-    func tag(named rawName: String) -> ServerTag? {
-        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return nil }
-        if let existing = tags.first(where: { $0.name.localizedCaseInsensitiveCompare(name) == .orderedSame }) {
-            return existing
-        }
-        let tag = ServerTag(name: name)
-        tags.append(tag)
-        persist()
-        return tag
     }
 
     func deleteTag(_ tag: ServerTag) {
@@ -376,7 +384,7 @@ final class ServerManager: ObservableObject {
                 servers.append(server)
                 credentials.append(credential)
             }
-            try save()
+            try save(library)
         } catch {
             presentedError = ServerPresentedError(error)
         }
@@ -620,11 +628,31 @@ final class ServerManager: ObservableObject {
     }
 
     private func persist() {
-        do { try save() }
+        do { try save(library) }
         catch { presentedError = ServerPresentedError(error) }
     }
 
-    private func save() throws { try persistence.save(library) }
+    private func save(_ updated: ServerLibrary, changingPasswordFor serverID: UUID? = nil, to password: String? = nil) throws {
+        guard !loadFailed else {
+            throw ServerPresentedError("无法读取原服务器配置，请先备份并修复配置文件后重新打开应用。")
+        }
+        guard let serverID else { return try persistence.save(updated) }
+        let previous = try credentialStore.storedPassword(serverID)
+        if let password { try credentialStore.savePassword(password, serverID) }
+        else if previous != nil { try credentialStore.deletePassword(serverID) }
+        else { return try persistence.save(updated) }
+        do {
+            try persistence.save(updated)
+        } catch {
+            do {
+                if let previous { try credentialStore.savePassword(previous, serverID) }
+                else { try credentialStore.deletePassword(serverID) }
+            } catch {
+                throw ServerPresentedError("服务器配置未保存，且未能恢复钥匙串中的凭据。请在连接前核对并重新保存密码。")
+            }
+            throw error
+        }
+    }
 
     private var library: ServerLibrary {
         ServerLibrary(

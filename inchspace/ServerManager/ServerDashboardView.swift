@@ -15,6 +15,7 @@ private struct XenHistorySheet: ViewModifier {
 struct ServerDashboardView: WorkspacePage {
     @ObservedObject var manager: ServerManager
     @ObservedObject var xenStore: XenStore
+    var dependencies = ServerDependencies()
     let openSFTP: (Server) -> Void
     @State private var openClusterID: UUID?
     @State private var showsXenEditor = false
@@ -29,7 +30,9 @@ struct ServerDashboardView: WorkspacePage {
     @State private var showsQuickConnect = false
     @State private var showsSSHImporter = false
     @State private var groupPrompt: DashboardGroupPrompt?
-    @State private var deletingServers: [Server] = []
+    @Environment(\.workspaceActivity) private var activity
+    @State private var impactReview: ServerImpactReview?
+    @State private var pendingLocation: ServerImpactItem.Location?
     @State private var pendingGroupDeletion: ServerGroup?
 
     var pageContent: some View {
@@ -41,9 +44,10 @@ struct ServerDashboardView: WorkspacePage {
                     .appInspector(isPresented: $showsInspector, storageKey: "servers.inspectorWidth", selectionKey: selection, width: 340) {
                         inspectorContent
                     }
+                    .appWindowToolbar(.servers, subtitle: serverSummary) { toolbarActions }
+                    .focusedSceneValue(\.pageCommands, serverCommands)
             }
         }
-        .appWindowToolbar(.servers, subtitle: "\(manager.servers.count) 台服务器 · \(xenStore.clusters.count) 个 Xen 集群") { toolbarActions }
         .modifier(XenHistorySheet(center: xenStore.alerts))
         .onChange(of: manager.requestedServerReview, initial: true) { _, id in
             guard let id else { return }
@@ -55,30 +59,6 @@ struct ServerDashboardView: WorkspacePage {
             showsInspector = true
         }
         .onChange(of: selection) { _, ids in if ids.isEmpty { showsInspector = false } }
-        .appCommands {
-            AppCommand("添加服务器…", key: "n") { editorPresentation = ServerEditorPresentation() }
-            AppCommand("添加 Xen 集群…") { showsXenEditor = true }
-            AppCommand("导入 SSH 配置…") { showsSSHImporter = true }
-            AppCommand("快速连接…") { showsQuickConnect = true }
-            AppCommand("定时检测服务器") { manager.periodicChecksEnabled.toggle() }
-            AppCommand("检测服务器状态", key: "r") { Task { await manager.refreshAllStatus() } }
-            if openClusterID == nil {
-                if let server = selectedServer {
-                    AppCommand("打开 SFTP 文件 · \(server.name)") { openSFTP(server) }
-                }
-                if !selectedServers.isEmpty && !batch.running {
-                    AppCommand("复制所选 \(selectedServers.count) 台服务器", key: "d") { run(.duplicate, on: selectedServers, title: "复制服务器") }
-                    AppCommand("检测所选 \(selectedServers.count) 台服务器") { run(.check, on: selectedServers, title: "检测状态") }
-                    AppCommand("收藏所选服务器") { run(.favorite(true), on: selectedServers, title: "收藏服务器") }
-                    AppCommand("取消收藏所选服务器") { run(.favorite(false), on: selectedServers, title: "取消收藏") }
-                    AppCommand("移到未分组") { run(.move(nil), on: selectedServers, title: "移动分组") }
-                    for group in manager.groups { AppCommand("移到“\(group.name)”") { run(.move(group.id), on: selectedServers, title: "移动分组") } }
-                    AppCommand("删除所选 \(selectedServers.count) 台服务器…") { deletingServers = selectedServers }
-                }
-                AppCommand("查找服务器", key: "f") { searchRequest += 1 }
-                AppCommand("显示或隐藏服务器检查器", key: "i", modifiers: [.command, .option]) { showsInspector.toggle() }
-            }
-        }
         .sheet(isPresented: $showsXenEditor) {
             XenClusterEditor(store: xenStore) { cluster in
                 selection = [cluster.id.uuidString]
@@ -90,7 +70,7 @@ struct ServerDashboardView: WorkspacePage {
             Button("好", role: .cancel) { xenStore.error = nil }
         } message: { Text(xenStore.error ?? "") }
         .sheet(item: $editorPresentation) { presentation in
-            ServerEditorView(manager: manager, server: presentation.server) { saved in
+            ServerEditorView(manager: manager, server: presentation.server, dependencies: dependencies) { saved in
                 openClusterID = nil
                 scope = "all"
                 serverSearch = ""
@@ -118,10 +98,15 @@ struct ServerDashboardView: WorkspacePage {
             defer { if access { url.stopAccessingSecurityScopedResource() } }
             manager.importSSHConfiguration(from: url)
         }
-        .confirmationDialog("删除 \(deletingServers.count) 台服务器？", isPresented: Binding(get: { !deletingServers.isEmpty }, set: { if !$0 { deletingServers = [] } }), titleVisibility: .visible, presenting: deletingServers) { targets in
-            Button("删除服务器", role: .destructive) { run(.delete, on: targets, title: "删除服务器") }
-        } message: { targets in
-            Text(AppBatchConfirmation.message(names: targets.map(\.name), consequence: "服务器资产、连接历史和关联密码将从本机永久移除。"))
+        .sheet(item: $impactReview, onDismiss: locateDependency) { review in
+            ServerImpactSheet(review: review, servers: manager.servers, dependencies: dependencies, locate: { location in
+                pendingLocation = location
+                impactReview = nil
+            }) {
+                guard case .delete = review.action else { return }
+                impactReview = nil
+                run(.delete, on: review.targets, title: "删除服务器")
+            }
         }
         .confirmationDialog(
             pendingGroupDeletion.map { "删除分组“\($0.name)”？" } ?? "删除分组？",
@@ -143,18 +128,32 @@ struct ServerDashboardView: WorkspacePage {
         .alert(item: $manager.presentedError) { error in
             Alert(title: Text(error.title), message: Text(error.message), dismissButton: .default(Text("好")))
         }
-        .task { await manager.bootstrap() }
+        .task {
+            xenStore.retryConfiguration()
+            await manager.bootstrap()
+        }
+    }
+
+    private var serverSummary: String {
+        let clusters = xenStore.configurationError == nil ? "\(xenStore.clusters.count) 个 Xen 集群" : "Xen 配置未载入"
+        return "\(manager.servers.count) 台服务器 · \(clusters)"
     }
 
     private var serverList: some View {
         VStack(spacing: 0) {
+            if let message = xenStore.configurationError {
+                AppBanner(message, severity: .warning, retry: xenStore.retryConfiguration)
+                    .padding(.top, AppTokens.rowGap)
+            }
             HStack(spacing: AppTokens.rowGap) {
                 LocalToolSearchField(prompt: "搜索服务器或集群", text: $serverSearch, focusRequest: searchRequest)
                 Picker("分组", selection: $scope) {
                     Text("全部连接").tag("all")
                     Text("收藏").tag("favorites")
                     ForEach(manager.groups.sorted { $0.order < $1.order }) { group in Text(group.name).tag(group.id.uuidString) }
-                }.labelsHidden().fixedSize()
+                }.labelsHidden().lineLimit(1).truncationMode(.middle)
+                    .frame(minWidth: 100, idealWidth: 124, maxWidth: 180)
+                    .help(manager.groups.first { $0.id.uuidString == scope }?.name ?? (scope == "favorites" ? "收藏" : "全部连接"))
                 Menu("管理分组", systemImage: "folder.badge.plus") {
                     Button("新建分组…") { groupPrompt = DashboardGroupPrompt() }
                     ForEach(manager.groups) { group in
@@ -201,7 +200,10 @@ struct ServerDashboardView: WorkspacePage {
             .focused($listFocused)
             .overlay {
                 if matchingServers.isEmpty && matchingClusters.isEmpty {
-                    if manager.servers.isEmpty && xenStore.clusters.isEmpty {
+                    if manager.servers.isEmpty && xenStore.configurationError != nil {
+                        AppEmptyState("Xen 集群列表暂不可用", symbol: "server.rack",
+                                      description: "重新载入配置后，已保存的集群会显示在这里。")
+                    } else if manager.servers.isEmpty && xenStore.clusters.isEmpty {
                         AppEmptyState("还没有服务器", symbol: "server.rack", description: "添加服务器或导入 SSH 配置，随后可检查状态、连接终端和同步文件。", actionTitle: "添加服务器") { editorPresentation = ServerEditorPresentation() }
                     } else {
                         AppEmptyState("没有匹配的连接", symbol: "magnifyingglass", description: "调整搜索条件或选择其他分组。", actionTitle: "显示全部") { serverSearch = ""; scope = "all" }
@@ -222,11 +224,14 @@ struct ServerDashboardView: WorkspacePage {
                 open(selection); return .handled
             }
             .appSelection($selection, visible: visibleIDs)
-            .onDeleteCommand { if !batch.running { deletingServers = selectedServers } }
+            .onDeleteCommand { if !batch.running { review(selectedServers, action: .delete) } }
             .appSurface(cornerRadius: AppTokens.radiusPanel)
             if !selection.isEmpty {
                 AppBatchBar(count: selection.count, clear: { selection.removeAll() }) {
                     if !selectedServers.isEmpty {
+                        if selectedServers.count < selection.count {
+                            Text("仅操作 \(selectedServers.count) 台 SSH 服务器").foregroundStyle(.secondary).font(.callout)
+                        }
                         Button("检测状态") { run(.check, on: selectedServers, title: "检测状态") }.disabled(batch.running)
                         groupMenu(selectedServers).disabled(batch.running)
                         Menu("更多") { batchActions(selectedServers) }.disabled(batch.running)
@@ -275,7 +280,8 @@ struct ServerDashboardView: WorkspacePage {
             ServerDetailPanel(server: server, credential: manager.credential(for: server), group: manager.group(for: server), tags: manager.tags(for: server),
                               status: manager.statuses[server.id] ?? ServerStatus(), lastConnectedAt: manager.lastConnection(for: server),
                               connect: { manager.connect(to: server) }, openSFTP: openSFTP, refresh: { Task { await manager.refreshStatus(for: server) } },
-                              edit: { edit(server) }, copyConfiguration: { manager.copyConfiguration(for: server) }, delete: { deletingServers = [server] })
+                              edit: { edit(server) }, copyConfiguration: { manager.copyConfiguration(for: server) },
+                              inspect: { review([server], action: .inspect) }, delete: { review([server], action: .delete) })
         } else if selection.count > 1 {
             Form { Section("已选 \(selection.count) 个连接") { LabeledContent("SSH 服务器", value: "\(selectedServers.count)"); LabeledContent("Xen 集群", value: "\(selection.count - selectedServers.count)") } }.formStyle(.grouped)
         } else if let cluster = selectedCluster {
@@ -293,11 +299,14 @@ struct ServerDashboardView: WorkspacePage {
 
     @ViewBuilder private func actions(for server: Server) -> some View {
         Button("查看详情", systemImage: "info.circle") { selection = [server.id.uuidString]; showsInspector = true }
+        Button("查看关联项…", systemImage: "point.3.connected.trianglepath.dotted") { review([server], action: .inspect) }
         Button("打开终端", systemImage: "terminal") { manager.connect(to: server) }
         ServerFilesButton(server: server, openSFTP: openSFTP)
         Button("创建同步任务", systemImage: "arrow.triangle.2.circlepath") {
             NotificationCenter.default.post(name: .inchspaceCreateFileSync, object: server.id)
         }
+        .disabled(server.jumpHostID != nil)
+        .help(server.jumpHostID == nil ? "从这台服务器同步到 Mac" : "文件同步暂不支持跳板机。请选择直连服务器。")
         Button(manager.isFavorite(server) ? "取消收藏" : "收藏", systemImage: "star") { manager.toggleFavorite(server) }
         Menu("移动到分组") {
             Button("未分组") { manager.move(server, to: nil) }
@@ -309,7 +318,33 @@ struct ServerDashboardView: WorkspacePage {
         Button("在访达中显示配置文件") { NSWorkspace.shared.activateFileViewerSelecting([manager.configurationFileURL]) }
         Button("复制 SSH 配置") { manager.copyConfiguration(for: server) }
         Button("复制服务器") { run(.duplicate, on: [server], title: "复制服务器") }.disabled(batch.running)
-        Button("删除服务器…", role: .destructive) { deletingServers = [server] }
+        Button("删除服务器…", role: .destructive) { review([server], action: .delete) }
+    }
+
+    @AppCommandBuilder private var serverCommands: [AppCommand] {
+        AppCommand("添加服务器…", key: "n") { editorPresentation = ServerEditorPresentation() }
+        if xenStore.configurationError == nil {
+            AppCommand("添加 Xen 集群…") { showsXenEditor = true }
+        }
+        AppCommand("导入 SSH 配置…") { showsSSHImporter = true }
+        AppCommand("快速连接…") { showsQuickConnect = true }
+        AppCommand("定时检测服务器") { manager.periodicChecksEnabled.toggle() }
+        AppCommand("检测服务器状态", key: "r") { Task { await manager.refreshAllStatus() } }
+        if let server = selectedServer {
+            AppCommand("打开 SFTP 文件 · \(server.name)") { openSFTP(server) }
+        }
+        if !selectedServers.isEmpty && !batch.running {
+            AppCommand("复制所选 \(selectedServers.count) 台服务器", key: "d") { run(.duplicate, on: selectedServers, title: "复制服务器") }
+            AppCommand("检测所选 \(selectedServers.count) 台服务器") { run(.check, on: selectedServers, title: "检测状态") }
+            AppCommand("收藏所选服务器") { run(.favorite(true), on: selectedServers, title: "收藏服务器") }
+            AppCommand("取消收藏所选服务器") { run(.favorite(false), on: selectedServers, title: "取消收藏") }
+            AppCommand("移到未分组") { run(.move(nil), on: selectedServers, title: "移动分组") }
+            for group in manager.groups { AppCommand("移到“\(group.name)”") { run(.move(group.id), on: selectedServers, title: "移动分组") } }
+            AppCommand("查看所选服务器的关联项…") { review(selectedServers, action: .inspect) }
+            AppCommand("删除所选 \(selectedServers.count) 台服务器…") { review(selectedServers, action: .delete) }
+        }
+        AppCommand("查找服务器", key: "f") { searchRequest += 1 }
+        AppCommand("显示或隐藏服务器检查器", key: "i", modifiers: [.command, .option]) { showsInspector.toggle() }
     }
 
     @ViewBuilder
@@ -332,6 +367,7 @@ struct ServerDashboardView: WorkspacePage {
         Menu {
             Button("添加服务器…", systemImage: "server.rack") { editorPresentation = ServerEditorPresentation() }
             Button("添加 Xen 集群…", systemImage: "square.stack.3d.up") { showsXenEditor = true }
+                .disabled(xenStore.configurationError != nil)
             Divider()
             Button("导入 SSH 配置…", systemImage: "square.and.arrow.down") { showsSSHImporter = true }
         } label: {
@@ -356,6 +392,13 @@ struct ServerDashboardView: WorkspacePage {
     }
 
     private func run(_ action: ServerManager.AssetAction, on targets: [Server], title: String) {
+        if case .delete = action {
+            let presentation = $impactReview
+            ServerImpactReview.delete(targets, manager: manager, batch: batch, review: { presentation.wrappedValue = $0 }) {
+                selection.subtract($0); listFocused = true
+            }
+            return
+        }
         let byID = Dictionary(uniqueKeysWithValues: targets.map { ($0.id.uuidString, $0) })
         batch.run(ids: targets.map { $0.id.uuidString }, title: title, operation: { id in
             guard let server = byID[id] else { return }
@@ -372,13 +415,14 @@ struct ServerDashboardView: WorkspacePage {
 
     @ViewBuilder private func batchActions(_ targets: [Server]) -> some View {
         Group {
+            Button("查看关联项…") { review(targets, action: .inspect) }
             Button("检测 \(targets.count) 台服务器") { run(.check, on: targets, title: "检测状态") }
             Button("收藏 \(targets.count) 台服务器") { run(.favorite(true), on: targets, title: "收藏服务器") }
             Button("取消收藏") { run(.favorite(false), on: targets, title: "取消收藏") }
             groupMenu(targets)
             Button("复制所选 \(targets.count) 台服务器") { run(.duplicate, on: targets, title: "复制服务器") }
             AppCopyButton("复制 SSH 命令") { targets.map { manager.sshCommand(for: $0) }.joined(separator: "\n") }
-            Button("删除 \(targets.count) 台服务器…", role: .destructive) { deletingServers = targets }
+            Button("删除 \(targets.count) 台服务器…", role: .destructive) { review(targets, action: .delete) }
         }.disabled(batch.running)
     }
     private var query: String { serverSearch.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -395,6 +439,17 @@ struct ServerDashboardView: WorkspacePage {
 
     private func edit(_ server: Server) {
         editorPresentation = ServerEditorPresentation(server: server)
+    }
+
+    private func review(_ targets: [Server], action: ServerImpactReview.Action) {
+        guard !targets.isEmpty else { return }
+        impactReview = ServerImpactReview(targets: targets, action: action)
+    }
+
+    private func locateDependency() {
+        guard let location = pendingLocation else { return }
+        pendingLocation = nil
+        dependencies.locate(location, review: activity.review)
     }
 }
 

@@ -29,15 +29,16 @@ nonisolated struct ArchiveFolderSurvey: Sendable {
     func folder(_ path: String) -> Folder? { folders.first { $0.path == path } }
 
     static func build(root: URL, folders paths: [String], records: [String: ArchiveFileRecord], convention: ArchiveConvention,
-                      limit: Int = 300) -> ArchiveFolderSurvey {
-        let result = paths.prefix(limit).map { path -> Folder in
+                      limit: Int = 300, configuration: ArchiveConfiguration = .init()) -> ArchiveFolderSurvey {
+        let result = paths.prefix(limit).compactMap { path -> Folder? in
             let url = root.appendingPathComponent(path, isDirectory: true)
+            guard !configuration.excludesLocation(url) else { return nil }
             let entries = (try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
                                                                          options: [.skipsHiddenFiles])) ?? []
             var files: [String] = []
             var categories: [String: String] = [:]
             for entry in entries {
-                guard let values = try? entry.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]), values.isRegularFile == true else { continue }
+                guard configuration.permitsSample(entry), let values = try? entry.resourceValues(forKeys: [.fileSizeKey]) else { continue }
                 let name = entry.lastPathComponent
                 files.append(name)
                 let topic = records[entry.path]?.topic ?? ""
@@ -46,19 +47,20 @@ nonisolated struct ArchiveFolderSurvey: Sendable {
                     categories[name] = category.id
                 }
             }
-            return Folder(path: path, files: files.sorted(), categories: categories, totalFiles: countFiles(url),
+            return Folder(path: path, files: files.sorted(), categories: categories, totalFiles: countFiles(url, configuration),
                           nameCategory: convention.category(forFolderName: (path as NSString).lastPathComponent)?.id,
                           problems: ArchiveFolderNaming.problems((path as NSString).lastPathComponent, convention: convention))
         }
         return ArchiveFolderSurvey(folders: result)
     }
 
-    private static func countFiles(_ url: URL) -> Int {
+    private static func countFiles(_ url: URL, _ configuration: ArchiveConfiguration) -> Int {
         guard let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey],
                                                               options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return 0 }
         var count = 0
         for case let item as URL in enumerator {
-            guard (try? item.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+            if configuration.excludesLocation(item) { enumerator.skipDescendants(); continue }
+            guard configuration.permitsSample(item) else { continue }
             count += 1
             if count >= 2_000 { break }
         }
@@ -161,7 +163,8 @@ nonisolated enum ArchiveStructureAudit {
     /// living away from its canonical path, no folder name breaking the rules, and every file named after its
     /// folder's pattern — the one in its record, else the one its files share.
     static func check(root: URL, folders: [String], records: [String: ArchiveFolderRecord], convention: ArchiveConvention,
-                      fileLimit: Int = 200) -> ArchiveConsistencyReport {
+                      fileLimit: Int = 200, configuration: ArchiveConfiguration = .init()) -> ArchiveConsistencyReport {
+        let folders = folders.filter { !configuration.excludesLocation(root.appendingPathComponent($0)) }
         var report = ArchiveConsistencyReport()
         var byCategory: [String: [String]] = [:]
         let rule = convention.naming
@@ -194,7 +197,7 @@ nonisolated enum ArchiveStructureAudit {
         var fileIssues = 0
         for path in [""] + folders.sorted() {
             let url = path.isEmpty ? root : root.appendingPathComponent(path, isDirectory: true)
-            let names = directFiles(url)
+            let names = directFiles(url, configuration: configuration)
             guard !names.isEmpty else { continue }
             let stored = records[absolute(path)]?.pattern
             let folderPattern = stored ?? rule.derivePattern(from: names, fallback: defaultPattern(for: path, record: records[absolute(path)], convention: convention))
@@ -218,10 +221,11 @@ nonisolated enum ArchiveStructureAudit {
         return category.flatMap { convention.category($0)?.defaultPattern } ?? .template
     }
 
-    static func directFiles(_ url: URL) -> [String] {
+    static func directFiles(_ url: URL, configuration: ArchiveConfiguration = .init()) -> [String] {
+        guard !configuration.excludesLocation(url) else { return [] }
         let entries = (try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: [.isRegularFileKey],
                                                                      options: [.skipsHiddenFiles])) ?? []
-        return entries.filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
+        return entries.filter(configuration.permitsSample)
             .map(\.lastPathComponent).sorted()
     }
 }

@@ -28,6 +28,18 @@ struct WorkbenchView: WorkspacePage {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.launchpadRequest) private var launchpadRequest
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.appearsActive) private var appearsActive
+    @State private var search = OverviewLibraryState()
+    @State private var searchIndex = WorkspaceSearchIndex()
+    @AppStorage(WorkspaceRecentResources.storageKey) private var viewed = WorkspaceRecentResources()
+    @State private var focusSearch = 0
+    @State private var endSearch = 0
+
+    private var results: [WorkspaceEntry] {
+        guard search.isVisible else { return [] }
+        return searchIndex.matches(search.searchTerm, entries: repository.library.searchCatalog,
+                                   kind: search.kind, from: .workspace, recent: viewed.targets)
+    }
 
     private func subtitle(count: Int) -> String {
         let summary = "已收藏 \(count) 个\(category.title)"
@@ -37,7 +49,7 @@ struct WorkbenchView: WorkspacePage {
     }
 
     private var isShowingFavorites: Bool {
-        isEnabled && category == .application && openedGroupID == nil && !dragCoordinator.state.isEditing
+        isEnabled && !search.isVisible && category == .application && openedGroupID == nil && !dragCoordinator.state.isEditing
     }
 
     var pageContent: some View {
@@ -58,6 +70,7 @@ struct WorkbenchView: WorkspacePage {
                     dragCoordinator: dragCoordinator,
                     pageCapacity: currentCapacity,
                     onOpenItem: open,
+                    onRepair: repair,
                     onRenameItem: { item in
                         renameRequest = RenameRequest(kind: .item(item.id), name: item.name)
                     },
@@ -78,16 +91,33 @@ struct WorkbenchView: WorkspacePage {
             if openedGroupID == nil {
                 AppCommand(category.addTitle, key: "n", action: addCurrentCategory)
             }
-            if count > 0 && !dragCoordinator.state.isDragging {
+            if count > 0 && !search.isVisible && !dragCoordinator.state.isDragging {
                 AppCommand(dragCoordinator.state.isEditing ? "完成整理" : "整理启动台", key: "e", action: toggleEditing)
             }
         }
         .onChange(of: launchpadRequest) {
+            guard repository.requestedReview == nil else { return }
+            cancelSearch()
             if category == .application { resetCategoryInteraction() }
             else { category = .application }
         }
+        .onChange(of: repository.requestedReview, initial: true) { _, request in
+            guard let request else { return }
+            repository.requestedReview = nil
+            guard let item = repository.item(withID: request) else { return }
+            resetCategoryInteraction()
+            category = item.category
+            search = OverviewLibraryState(query: item.name, selectedID: .shortcut(item.id, item.category))
+            focusSearch += 1
+        }
         .onChange(of: category) { resetCategoryInteraction() }
-        .onChange(of: isEnabled) { if !isEnabled { presentationID += 1 } }
+        .onChange(of: isEnabled) {
+            if !isEnabled {
+                presentationID += 1
+                dragCoordinator.cancelPress()
+            }
+        }
+        .onChange(of: appearsActive) { if !appearsActive { dragCoordinator.cancelPress() } }
         .onChange(of: isShowingFavorites, initial: true) { _, active in
             visibilityController.isLaunchpadActive = active
         }
@@ -104,11 +134,12 @@ struct WorkbenchView: WorkspacePage {
                 self.openedGroupID = nil
             }
         }
-        .onChange(of: repository.persistenceError) { _, message in
+        .onChange(of: repository.persistenceError, initial: true) { _, message in
             if let message {
                 presentedError = PresentedError(title: "持久化错误", message: message)
             }
         }
+        .preference(key: WorkspaceEditorPresented.self, value: renameRequest != nil || websiteRequest != nil)
         .sheet(item: $renameRequest) { request in
             RenameSheet(request: request) { name in
                 switch request.kind {
@@ -118,9 +149,7 @@ struct WorkbenchView: WorkspacePage {
             }
         }
         .sheet(item: $websiteRequest) { request in
-            WebsiteEditorSheet(item: request.item) { name, url, iconReference in
-                saveWebsite(request.item, name: name, url: url, iconReference: iconReference)
-            }
+            WebsiteEditorSheet(item: request.item, repository: repository)
         }
         .alert(item: $presentedError) { error in
             Alert(title: Text(error.title), message: Text(error.message), dismissButton: .default(Text("好")))
@@ -137,7 +166,9 @@ struct WorkbenchView: WorkspacePage {
             Text("\(unavailableMessage)\n重新选择会保留此入口的名称、分组和位置，不会自动打开目标。")
         }
         .onExitCommand {
-            if openedGroupID != nil {
+            if search.isVisible {
+                cancelSearch()
+            } else if openedGroupID != nil {
                 openedGroupID = nil
             } else if dragCoordinator.state.phase != .idle {
                 repository.cancelInteractiveMutation()
@@ -148,25 +179,74 @@ struct WorkbenchView: WorkspacePage {
 
     private var savedShortcuts: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Picker("启动台分类", selection: $category) {
-                ForEach(LaunchItemCategory.allCases) { kind in
-                    Text(kind.sectionTitle).tag(kind)
+            if repository.removedDuplicateCount > 0 {
+                AppBanner("已清理 \(repository.removedDuplicateCount) 个重复的收藏入口。", severity: .info, actionTitle: "知道了") {
+                    repository.removedDuplicateCount = 0
                 }
+                .padding(.horizontal, AppTokens.compactMargin)
             }
-            .pickerStyle(.segmented).labelsHidden().fixedSize()
-            .accessibilityIdentifier("launchpad.section")
+            HStack(spacing: AppTokens.rowGap) {
+                if search.isVisible {
+                    WorkspaceTypeFilter(kind: $search.kind, choices: WorkspaceSearchKind.shortcuts)
+                    Text("\(results.count) 项").font(.callout).foregroundStyle(.secondary)
+                } else {
+                    Picker("启动台分类", selection: $category) {
+                        ForEach(LaunchItemCategory.allCases) { kind in
+                            Text(kind.sectionTitle).tag(kind)
+                        }
+                    }
+                    .pickerStyle(.segmented).labelsHidden().fixedSize()
+                    .accessibilityIdentifier("launchpad.section")
+                }
+                Spacer(minLength: 0)
+                LocalToolSearchField(prompt: "搜索全部收藏和分组", text: $search.query, focusRequest: focusSearch,
+                                     endEditingRequest: endSearch, findTitle: "搜索启动台收藏", onCancel: cancelSearch, onSubmit: {
+                    if let entry = search.selection(in: results) { openResult(entry.id) }
+                }, onMove: { step in
+                    let entries = results
+                    return search.move(step, in: entries)
+                }, typeToSearch: !dragCoordinator.state.isEditing && openedGroupID == nil)
+                    .disabled(dragCoordinator.state.isEditing || dragCoordinator.state.isDragging)
+            }
             .padding(.horizontal, AppTokens.compactMargin).frame(height: 56)
             Divider()
-            LaunchpadGridView(
-                category: category, repository: repository, dragCoordinator: dragCoordinator, openedGroupID: $openedGroupID,
-                onOpenItem: open,
-                onRenameItem: { renameRequest = RenameRequest(kind: .item($0.id), name: $0.name) },
-                onRenameGroup: { renameRequest = RenameRequest(kind: .group($0.id), name: $0.name) },
-                onAddItem: addCurrentCategory,
-                onEditWebsite: { websiteRequest = WebsiteEditRequest(item: $0) }, onError: present
-            )
-            .padding(.horizontal, 12).padding(.bottom, 12)
+            ZStack {
+                // Leave the grid mounted to retain its page, keyboard selection and any batch feedback.
+                LaunchpadGridView(
+                    category: category, repository: repository, dragCoordinator: dragCoordinator, openedGroupID: $openedGroupID,
+                    onOpenItem: open, onRepair: repair,
+                    onRenameItem: { renameRequest = RenameRequest(kind: .item($0.id), name: $0.name) },
+                    onRenameGroup: { renameRequest = RenameRequest(kind: .group($0.id), name: $0.name) },
+                    onAddItem: addCurrentCategory,
+                    onEditWebsite: { websiteRequest = WebsiteEditRequest(item: $0) }, onError: present
+                )
+                .environment(\.pauseWebsiteIcons, search.isVisible || !isEnabled)
+                .disabled(search.isVisible).opacity(search.isVisible ? 0 : 1).accessibilityHidden(search.isVisible)
+                if search.isVisible {
+                    let entries = results
+                    WorkspaceSearchResults(results: entries, selectedID: search.selection(in: entries)?.id,
+                                           onSelect: openResult, clear: {
+                        if search.kind != .all { search.kind = .all } else { cancelSearch() }
+                    }, filtered: search.kind != .all, launchpad: repository, repair: repair)
+                }
+            }.padding(.horizontal, 12).padding(.bottom, 12)
         }
+    }
+
+    private func cancelSearch() {
+        search = OverviewLibraryState()
+        endSearch += 1
+    }
+
+    private func openResult(_ target: WorkspaceEntry.Target) {
+        guard case .shortcut(let id, let category) = target,
+              let item = repository.item(withID: id), item.category == category else { return }
+        open(item)
+    }
+
+    private func repair(_ item: LaunchItem) {
+        if item.category == .website { websiteRequest = WebsiteEditRequest(item: item) }
+        else { chooseReplacement(for: item) }
     }
 
     private func resetCategoryInteraction() {
@@ -202,27 +282,20 @@ struct WorkbenchView: WorkspacePage {
         panel.canChooseDirectories = false
         panel.begin { response in
             guard response == .OK else { return }
-            for url in panel.urls {
+            let items = panel.urls.map { url in
                 let bundle = Bundle(url: url)
                 let bundleIdentifier = bundle?.bundleIdentifier ?? ""
                 let displayName = (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
                     ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
                     ?? url.deletingPathExtension().lastPathComponent
-                let item = LaunchItem(
+                return LaunchItem(
                     name: displayName,
                     category: .application,
                     target: .application(bundleIdentifier: bundleIdentifier, path: url.path),
                     bookmarkData: try? SecurityScopedBookmarkService.makeBookmark(for: url)
                 )
-                do {
-                    try repository.add(item, capacity: currentCapacity)
-                    if let added = repository.item(withID: item.id) {
-                        repository.setSelectedPage(added.pageIndex, for: .application, capacity: currentCapacity)
-                    }
-                } catch {
-                    present(error)
-                }
             }
+            addSelection(items)
         }
     }
 
@@ -230,64 +303,63 @@ struct WorkbenchView: WorkspacePage {
         let panel = NSOpenPanel()
         panel.title = "添加目录"
         panel.prompt = "添加"
-        panel.allowsMultipleSelection = false
+        panel.allowsMultipleSelection = true
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.begin { response in
-            guard response == .OK, let url = panel.url else { return }
-            do {
-                let bookmark = try SecurityScopedBookmarkService.makeBookmark(for: url)
-                let item = LaunchItem(
-                    name: url.lastPathComponent,
-                    category: .directory,
-                    target: .directory(path: url.path),
-                    bookmarkData: bookmark
-                )
-                try repository.add(item, capacity: currentCapacity)
-            } catch {
-                present(error)
+            guard response == .OK else { return }
+            var failed = [String]()
+            let items = panel.urls.compactMap { url -> LaunchItem? in
+                do {
+                    return LaunchItem(
+                        name: url.lastPathComponent,
+                        category: .directory,
+                        target: .directory(path: url.path),
+                        bookmarkData: try SecurityScopedBookmarkService.makeBookmark(for: url)
+                    )
+                } catch {
+                    failed.append(url.lastPathComponent)
+                    return nil
+                }
             }
+            addSelection(items, inaccessible: failed)
         }
     }
 
-    private func saveWebsite(_ existing: LaunchItem?, name: String, url: URL, iconReference: String?) {
+    private func addSelection(_ items: [LaunchItem], inaccessible: [String] = []) {
         do {
-            if let existing {
-                LaunchpadIconProvider.shared.invalidate(existing)
-                try repository.updateItem(
-                    id: existing.id,
-                    name: name,
-                    target: .website(url: url.absoluteString),
-                    iconReference: .some(iconReference)
-                )
-            } else {
-                try repository.add(
-                    LaunchItem(
-                        name: name,
-                        category: .website,
-                        target: .website(url: url.absoluteString),
-                        iconReference: iconReference
-                    ),
-                    capacity: currentCapacity
-                )
+            let duplicates = try repository.addBatch(items, capacity: currentCapacity)
+            guard !duplicates.isEmpty || !inaccessible.isEmpty else { return }
+            var messages = [String]()
+            if !duplicates.isEmpty {
+                messages.append(AppBatchConfirmation.message(names: duplicates.map(\.name), consequence: "已收藏，已跳过重复入口。"))
             }
+            if !inaccessible.isEmpty {
+                messages.append(AppBatchConfirmation.message(names: inaccessible, consequence: "无法保存目录授权，请检查访问权限后重试。"))
+            }
+            presentedError = PresentedError(title: "已添加 \(items.count - duplicates.count) 项，跳过 \(duplicates.count + inaccessible.count) 项",
+                                            message: messages.joined(separator: "\n\n"))
         } catch {
             present(error)
         }
     }
 
     private func open(_ item: LaunchItem) {
-        guard isEnabled, openingIDs.insert(item.id).inserted else { return }
+        guard isEnabled, repository.stillTargets(item), openingIDs.insert(item.id).inserted else { return }
         let source = presentationID
         Task {
             defer { openingIDs.remove(item.id) }
+            guard repository.stillTargets(item) else { return }
             do {
                 let destination = try await openItem(item)
+                guard repository.stillTargets(item) else { return }
                 repository.markOpened(itemID: item.id)
+                viewed.record(.shortcut(item.id, item.category))
                 // A slow launch must not minimize a newer invocation or a different tool.
                 guard source == presentationID else { return }
                 visibilityController.minimizeAfterSuccessfulOpen(destination)
             } catch {
+                guard repository.stillTargets(item) else { return }
                 repository.markUnavailable(itemID: item.id)
                 guard source == presentationID else { return }
                 if item.category == .website {
@@ -311,6 +383,10 @@ struct WorkbenchView: WorkspacePage {
         if item.category == .application { panel.allowedContentTypes = [.application] }
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
+            guard repository.stillTargets(item) else {
+                presentedError = PresentedError(title: "无法更新入口", message: "入口已更改或移除，请重新选择。")
+                return
+            }
             do {
                 let bookmark = try SecurityScopedBookmarkService.makeBookmark(for: url)
                 let target: LaunchTarget
@@ -320,6 +396,9 @@ struct WorkbenchView: WorkspacePage {
                     target = .directory(path: url.path)
                 }
                 try repository.updateItem(id: item.id, target: target, bookmarkData: bookmark)
+                if FileManager.default.isReadableFile(atPath: url.path) {
+                    repository.markAvailable(itemID: item.id)
+                }
                 LaunchpadIconProvider.shared.invalidate(item)
             } catch {
                 present(error)
@@ -359,6 +438,7 @@ struct RenameSheet: View {
     let request: RenameRequest
     let onSave: (String) -> Void
     @State private var name: String
+    @FocusState private var focused: Bool
     @Environment(\.dismiss) private var dismiss
 
     init(request: RenameRequest, onSave: @escaping (String) -> Void) {
@@ -373,7 +453,11 @@ struct RenameSheet: View {
             TextField("名称", text: $name)
                 .textFieldStyle(.roundedBorder)
                 .controlSize(.large)
+                .focused($focused)
                 .onSubmit(save)
+            if LaunchpadRepository.normalizedName(name) == nil {
+                Text("名称不能为空，请输入名称。").font(.callout).foregroundStyle(AppSeverity.error.color)
+            }
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
@@ -382,7 +466,7 @@ struct RenameSheet: View {
                 Button("保存", action: save)
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(LaunchpadRepository.normalizedName(name) == nil)
             }
         }
         .padding(24)
@@ -391,7 +475,8 @@ struct RenameSheet: View {
     }
 
     private func save() {
-        onSave(name)
+        guard let trimmed = LaunchpadRepository.normalizedName(name) else { focused = true; return }
+        onSave(trimmed)
         dismiss()
     }
 }
@@ -403,17 +488,17 @@ struct WebsiteEditRequest: Identifiable {
 
 struct WebsiteEditorSheet: View {
     let item: LaunchItem?
-    let onSave: (String, URL, String?) -> Void
+    let repository: LaunchpadRepository
     @State private var name: String
     @State private var address: String
     @State private var iconAddress: String
     @State private var validationMessage: String?
-    @State private var isResolving = false
+    @State private var saveTask: Task<Void, Never>?
     @Environment(\.dismiss) private var dismiss
 
-    init(item: LaunchItem?, onSave: @escaping (String, URL, String?) -> Void) {
+    init(item: LaunchItem?, repository: LaunchpadRepository) {
         self.item = item
-        self.onSave = onSave
+        self.repository = repository
         _name = State(initialValue: item?.name ?? "")
         if case let .website(url) = item?.target {
             _address = State(initialValue: url)
@@ -437,11 +522,11 @@ struct WebsiteEditorSheet: View {
             if let validationMessage {
                 Text(validationMessage)
                     .font(.callout)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(AppSeverity.error.color)
             }
 
             HStack {
-                if isResolving {
+                if saveTask != nil {
                     ProgressView()
                         .controlSize(.small)
                     Text("正在读取网页信息…")
@@ -449,18 +534,18 @@ struct WebsiteEditorSheet: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("取消") { dismiss() }
+                Button("取消") { cancelSave(); dismiss() }
                     .buttonStyle(.bordered)
                     .keyboardShortcut(.cancelAction)
                 Button("保存", action: save)
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(isResolving)
+                    .disabled(saveTask != nil)
             }
         }
         .padding(24)
         .frame(width: 440)
-
+        .onDisappear(perform: cancelSave)
     }
 
     private func websiteField(_ title: String, text: Binding<String>, prompt: String) -> some View {
@@ -468,36 +553,35 @@ struct WebsiteEditorSheet: View {
             Text(title)
                 .font(.callout.weight(.medium))
                 .accessibilityHidden(true)
-            TextField(title, text: text, prompt: Text(prompt))
+            TextField(title, text: Binding(get: { text.wrappedValue }, set: { value in
+                guard value != text.wrappedValue else { return }
+                cancelSave()
+                validationMessage = nil
+                text.wrappedValue = value
+            }), prompt: Text(prompt))
                 .textFieldStyle(.roundedBorder)
                 .controlSize(.large)
         }
     }
 
-    private func save() {
-        guard let url = LaunchpadOpenService.normalizedWebsiteURL(from: address) else {
-            validationMessage = "请输入有效的 HTTP 或 HTTPS 地址。"
-            return
-        }
-        let trimmedIcon = iconAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedIcon = trimmedIcon.isEmpty ? nil : LaunchpadOpenService.normalizedWebsiteURL(from: trimmedIcon)
-        if !trimmedIcon.isEmpty, normalizedIcon == nil {
-            validationMessage = "图标网址无效。"
-            return
-        }
+    private func cancelSave() {
+        saveTask?.cancel()
+        saveTask = nil
+    }
 
-        isResolving = true
+    private func save() {
+        guard saveTask == nil else { return }
         validationMessage = nil
-        Task {
-            let metadata = await WebsiteMetadataService.metadata(for: url)
-            let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolvedName = trimmedName.isEmpty
-                ? (metadata?.title ?? url.host(percentEncoded: false) ?? url.absoluteString)
-                : trimmedName
-            let resolvedIcon = normalizedIcon?.absoluteString
-                ?? metadata?.iconURLs.first?.absoluteString
-            onSave(resolvedName, url, resolvedIcon)
-            dismiss()
+        saveTask = Task { [name, address, iconAddress] in
+            defer { if !Task.isCancelled { saveTask = nil } }
+            do {
+                try await repository.saveWebsite(replacing: item, name: name, address: address, iconAddress: iconAddress)
+                if let item { LaunchpadIconProvider.shared.invalidate(item) }
+                dismiss()
+            } catch {
+                guard !Task.isCancelled else { return }
+                validationMessage = error.localizedDescription
+            }
         }
     }
 }

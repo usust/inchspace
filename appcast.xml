@@ -3,6 +3,29 @@
     <channel>
         <title>inchspace</title>
         <item>
+            <title>0.0.24</title>
+            <pubDate>Tue, 22 Dec 2026 19:14:35 +0800</pubDate>
+            <link>https://github.com/usust/inchspace</link>
+            <sparkle:version>24</sparkle:version>
+            <sparkle:shortVersionString>0.0.24</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>26.5</sparkle:minimumSystemVersion>
+            <description sparkle:format="markdown"><![CDATA[# inchspace 0.0.24
+
+**升级提醒**　旧版「自动归档」的监视授权不会沿用。要继续自动整理，请在「自动归档」点「已暂停」，核对文件夹、归档服务和模型后选择「同意并持续监视」。确认后会立即开始整理。
+
+- 新增「项目工作区」，可关联启动台收藏、命令任务、服务器、同步任务、Python 环境和 AI 对话。打开项目可查看各项状态，确认启动清单后才会依次打开勾选的收藏、运行命令。
+- 按 ⇧⌘P 可直接搜索项目、服务器、任务、启动台收藏和 Python 环境。总览支持调整模块顺序与可见性，右键点菜单栏图标可查看待处理事项和运行中的任务。
+- 「运行中心」可绑定已登记的 Python 环境，并在「运行历史」中对比两次运行的耗时和退出码。默认不保存历史输出，可为单个任务开启「保留输出」。
+- 「文件同步」可在从直连服务器拉取到 Mac 前预览新增、覆盖和删除项。筛选仅用于核对，执行时仍同步整个任务。按任务开启「本地历史版本」后，可把受影响的旧文件恢复到独立目录。
+- 回传远程文本遇到冲突时，可逐行核对差异，选择「保留两份」将服务器版本另存到本地副本旁，或再次确认后回传。终端标签支持重命名、着色和固定。
+- 「自动归档」可选择仅浏览、整理一次或持续监视。可按子文件夹、扩展名、文件名关键词和大小排除无需整理的文件。
+- 「AI 对话」支持只读预览搜索结果，用 ⌘G 和 ⇧⌘G 在命中位置之间跳转。向上阅读时暂停自动滚动，点击「有新内容」即可继续跟随回答。
+- 可为工具、全局搜索和 Bitwarden 快速查询浮窗设置快捷键。Bitwarden 可选用本机钥匙串自动解锁，也可设置锁屏、睡眠或闲置时锁定。手动点击「锁定」会撤销自动解锁授权。
+- 新增「开发工具箱」，可在本机校验、格式化或压缩 JSON，转换时间戳和 URL 编码。配置备份支持按分区导入和导出，导入前可预览变更并备份当前配置。
+]]></description>
+            <enclosure url="https://github.com/usust/inchspace/releases/download/v0.0.24/inchspace-0.0.24.dmg" length="38001847" type="application/octet-stream" sparkle:edSignature="cSqGrNjAONoCoAqwEMoVl+TGwPiEm3acicGCfMYKa6zWDgtrmYhA0pzpW1Xl0byTcFtMrxpEQgboKRa73cFtDw=="/>
+        </item>
+        <item>
             <title>0.0.23</title>
             <pubDate>Sun, 20 Dec 2026 20:37:04 +0800</pubDate>
             <link>https://github.com/usust/inchspace</link>
@@ -37,24 +60,6 @@
 - 修复内置终端在干净启动时可能找不到 Homebrew 命令的问题，保留已有 PATH 的优先顺序。需要加载 nvm 等工具时，可关闭「干净启动新会话」并新建终端会话。
 ]]></description>
             <enclosure url="https://github.com/usust/inchspace/releases/download/v0.0.22/inchspace-0.0.22.dmg" length="20233608" type="application/octet-stream" sparkle:edSignature="LxOHa2ZxUkr8Km1UIcYMkXPJ2mey4M8x6kzWj/2QKcsLamWXI0zEpqdO6tDP+FqhXIYd4UMbTqPy4higU0vGBg=="/>
-        </item>
-        <item>
-            <title>0.0.21</title>
-            <pubDate>Mon, 14 Dec 2026 21:55:44 +0800</pubDate>
-            <link>https://github.com/usust/inchspace</link>
-            <sparkle:version>21</sparkle:version>
-            <sparkle:shortVersionString>0.0.21</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>26.5</sparkle:minimumSystemVersion>
-            <description sparkle:format="markdown"><![CDATA[# inchspace 0.0.21
-
-- 新增独立的「AI 对话」入口。可使用本机 Ollama 或已配置的云端模型连续提问，切换到其他工具时回答会继续生成。对话和草稿保存在本机，支持搜索、置顶和导出 Markdown。
-- 输入框新增「只读助手」和「智能助手」。支持工具调用的模型可申请使用 18 个模块的 47 项工具，包括 27 项查询和 20 项操作。可按模块或单项开关工具，也可以从菜单插入提问示例。
-- 在对话中查看文件同步状态，从直连服务器向 Mac 拉取一次，暂停或恢复自动计划，或取消指定传输。可预览待归档文件数量、发起增量整理，或清理 ZIP 并另存副本。
-- 可检查 Hosts、PATH、Shell 变量和本机端口，查看任务资源占用、服务器缓存状态和 Python 环境，打开内置终端，或控制运行中心已有任务。
-- 新对话默认使用普通对话。每次读取或执行都需单独确认，工具摘要发给对话模型前可预览并拒绝。同步覆盖和增量归档需额外确认，归档可能将文件信息发送给单独配置的默认模型。
-- 改进运行中心的重启行为。停止任务会取消待执行的重启，延迟重启前会重新核对任务配置。
-]]></description>
-            <enclosure url="https://github.com/usust/inchspace/releases/download/v0.0.21/inchspace-0.0.21.dmg" length="20226955" type="application/octet-stream" sparkle:edSignature="lq6bVsFCLSuH4X8s/Qe1s2knGIvQH76TUbxx0Dlpw+6F1v2THbwt/fcymmJ5uhcXuQFvsraqY9AJbUfExbx8Ag=="/>
         </item>
     </channel>
 </rss>

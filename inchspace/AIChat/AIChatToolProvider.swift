@@ -30,17 +30,42 @@ extension OpenAICompatibleProvider: AIChatToolProvider {
             var response = AIChatToolResponse()
             var reportModel = onResponseModel
             var done = false
+            var document = ""
+            var streaming = false
             for try await line in bytes.lines {
                 try Task.checkCancellation()
+                // Some compatible endpoints ignore stream=true. Consume exactly one complete
+                // JSON response from this POST, never retry the request or parse model prose.
+                if !streaming, bytes.task.response?.mimeType == "application/json",
+                   !document.isEmpty || line.trimmingCharacters(in: .whitespaces).hasPrefix("{") {
+                    guard document.utf8.count + line.utf8.count < 1_048_576 else { throw TerminalAIError.invalidResponse }
+                    document += line + "\n"
+                    continue
+                }
                 if line.isEmpty || line.hasPrefix(":") { continue }
+                streaming = true
+                if line.hasPrefix("id:") || line.hasPrefix("retry:") { continue }
+                if line.hasPrefix("event:") {
+                    let kind = line.dropFirst(6).trimmingCharacters(in: .whitespaces)
+                    guard ["", "message", "chat.completion.chunk", "chat.completion"].contains(kind) else {
+                        throw TerminalAIError.invalidResponse
+                    }
+                    continue
+                }
                 guard line.hasPrefix("data:") else { throw TerminalAIError.invalidResponse }
                 let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                if payload.isEmpty { continue }
                 if payload == "[DONE]" { done = true; break }
                 let event = try response.receive(payload)
                 if let model = event.model, !model.isEmpty, let report = reportModel {
                     await report(model)
                     reportModel = nil
                 }
+                if !event.text.isEmpty { continuation.yield(.text(event.text)) }
+            }
+            if !document.isEmpty {
+                let event = try response.receive(document, completeDocument: true)
+                if let model = event.model, !model.isEmpty { await reportModel?(model) }
                 if !event.text.isEmpty { continuation.yield(.text(event.text)) }
             }
 
@@ -100,6 +125,7 @@ nonisolated struct AIChatToolResponse {
             var hasIdentity: Bool { !(id ?? "").isEmpty || !(function?.name ?? "").isEmpty }
         }
         let model: String?
+        let object: String?
         let choices: [Choice]
         let usage: Usage?
         let error: String?
@@ -130,8 +156,10 @@ nonisolated struct AIChatToolResponse {
     private var finishReason: String?
     private var receivedText = false
     private var refused = false
+    private var receivedDelta = false
+    private var receivedSnapshot = false
 
-    mutating func receive(_ payload: String) throws -> (model: String?, text: String) {
+    mutating func receive(_ payload: String, completeDocument: Bool = false) throws -> (model: String?, text: String) {
         let chunk: Chunk
         do { chunk = try JSONDecoder().decode(Chunk.self, from: Data(payload.utf8)) }
         catch {
@@ -139,11 +167,21 @@ nonisolated struct AIChatToolResponse {
             throw TerminalAIError.invalidResponse
         }
         if let error = chunk.error { throw TerminalAIError.provider(error) }
+        if completeDocument {
+            guard chunk.object == "chat.completion", chunk.choices.first?.message != nil else { throw TerminalAIError.invalidResponse }
+        }
         if chunk.choices.isEmpty, chunk.usage != nil { return (chunk.model, "") }
-        guard finishReason == nil, chunk.choices.count == 1, let choice = chunk.choices.first,
-              (choice.index ?? 0) == 0, choice.delta != nil || choice.finish_reason != nil,
+        guard chunk.choices.count == 1, let choice = chunk.choices.first, (choice.index ?? 0) == 0 else {
+            throw TerminalAIError.invalidResponse
+        }
+        if let message = choice.message {
+            let text = try receiveSnapshot(message, choice: choice, object: chunk.object)
+            return (chunk.model, text)
+        }
+        guard finishReason == nil, choice.delta != nil || choice.finish_reason != nil,
               (choice.delta?.role ?? "assistant") == "assistant", choice.delta?.function_call == nil
         else { throw TerminalAIError.invalidResponse }
+        receivedDelta = true
 
         let refusal = choice.delta?.refusal ?? ""
         if !refusal.isEmpty { refused = true }
@@ -170,19 +208,39 @@ nonisolated struct AIChatToolResponse {
             guard reason == "tool_calls" || reason == "stop" else { throw TerminalAIError.invalidResponse }
             finishReason = reason
         }
-        if let message = choice.message, !partials.isEmpty || message.tool_calls?.isEmpty == false {
-            // A final snapshot may confirm streamed calls, never add, replace or repeat them.
-            guard choice.delta == nil, finishReason != nil, message.role == "assistant",
-                  message.function_call == nil, (message.refusal ?? "").isEmpty,
-                  let calls = message.tool_calls, calls.count == partials.count
-            else { throw TerminalAIError.invalidResponse }
-            for (index, call) in calls.enumerated() {
-                var snapshot = Partial()
-                try snapshot.append(call)
-                guard (call.index ?? index) == index, snapshot == partials[index] else { throw TerminalAIError.invalidResponse }
+        return (chunk.model, text)
+    }
+
+    private mutating func receiveSnapshot(_ message: Chunk.Delta, choice: Chunk.Choice, object: String?) throws -> String {
+        guard !receivedSnapshot, choice.delta == nil, message.role == "assistant", message.function_call == nil,
+              let reason = choice.finish_reason, reason == "tool_calls" || reason == "stop",
+              finishReason == nil || finishReason == reason else { throw TerminalAIError.invalidResponse }
+        receivedSnapshot = true
+        finishReason = reason
+        let calls = message.tool_calls ?? []
+        if !partials.isEmpty {
+            // A gateway may include one snapshot after the finish delta. It must confirm
+            // exactly what streamed, including all identities and arguments.
+            guard (message.refusal ?? "").isEmpty, calls.count == partials.count else { throw TerminalAIError.invalidResponse }
+        } else if !calls.isEmpty {
+            guard !receivedDelta, object == "chat.completion", reason == "tool_calls", calls.count <= 4,
+                  (message.refusal ?? "").isEmpty, calls.allSatisfy({ $0.type == "function" }) else {
+                throw TerminalAIError.invalidResponse
             }
         }
-        return (chunk.model, text)
+        for (index, call) in calls.enumerated() {
+            var snapshot = Partial()
+            try snapshot.append(call)
+            guard (call.index ?? index) == index, !receivedDelta || snapshot == partials[index] else {
+                throw TerminalAIError.invalidResponse
+            }
+            if !receivedDelta { partials[index] = snapshot }
+        }
+        guard !receivedText else { return "" }
+        let content = message.content ?? ""
+        let text = content.isEmpty ? message.refusal ?? "" : content
+        receivedText = !text.isEmpty
+        return text
     }
 
     /// Some Ollama versions finish function requests with `stop`. A bare [DONE] only suffices for text.

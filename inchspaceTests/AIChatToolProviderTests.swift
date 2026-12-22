@@ -90,12 +90,28 @@ nonisolated final class AIChatToolProviderTests: XCTestCase {
         let delta = #"{"choices":[{"delta":{"tool_calls":[\#(call)]}}]}"#
         let summary = #"{"choices":[{"message":{"role":"assistant","tool_calls":[\#(call)]},"finish_reason":"tool_calls"}]}"#
         XCTAssertEqual(try decode([delta, summary]), [taskCall])
+        XCTAssertEqual(try decode([delta, finish, summary]), [taskCall])
         XCTAssertThrowsError(try decode([summary]))
         XCTAssertThrowsError(try decode([delta, summary, summary]))
         for change in [("call_b", "other"), ("runner_status", "sleep_settings"), ("{}", #"{\"port\":80}"#),
                        (#""index":0"#, #""index":1"#), ("assistant", "user"), (call, call + "," + call),
                        (#""role":"assistant""#, #""role":"assistant","refusal":"拒绝""#)] {
             XCTAssertThrowsError(try decode([delta, summary.replacingOccurrences(of: change.0, with: change.1)]))
+            XCTAssertThrowsError(try decode([delta, finish, summary.replacingOccurrences(of: change.0, with: change.1)]))
+        }
+    }
+
+    func testCompleteMessageRequiresExplicitEnvelopeAndCannotExtendAStream() throws {
+        let call = #"{"id":"call_b","type":"function","function":{"name":"runner_status","arguments":"{}"}}"#
+        let envelope = #"{"object":"chat.completion","choices":[{"message":{"role":"assistant","tool_calls":[\#(call)]},"finish_reason":"tool_calls"}]}"#
+        XCTAssertEqual(try decode([envelope]), [taskCall])
+        XCTAssertThrowsError(try decode([envelope, envelope]))
+        XCTAssertThrowsError(try decode([envelope], previous: [taskCall.id]))
+        XCTAssertThrowsError(try decode([#"{"choices":[{"delta":{"content":"仅文本"}}]}"#, envelope]))
+        for change in [("chat.completion", "chat.completion.chunk"), ("assistant", "user"),
+                       (#""type":"function""#, #""type":"custom""#), (#""finish_reason":"tool_calls""#, #""finish_reason":"length""#),
+                       (call, call + "," + call), (#""role":"assistant""#, #""role":"assistant","refusal":"拒绝""#)] {
+            XCTAssertThrowsError(try decode([envelope.replacingOccurrences(of: change.0, with: change.1)]))
         }
     }
 
@@ -190,8 +206,23 @@ extension AIChatToolProviderTests {
         }
     }
 
+    func testGatewayMetadataAndNonStreamingCompletionsEmitOnlyOneResult() async throws {
+        for route in ["metadata", "document", "finalText"] {
+            var calls: [[AIChatToolCall]] = []
+            var reply = ""
+            for try await event in provider(route).streamTools(messages: [], tools: tools) {
+                switch event {
+                case .calls(let batch): calls.append(batch)
+                case .text(let fragment): reply += fragment
+                }
+            }
+            XCTAssertEqual(calls, route == "finalText" ? [] : [[taskCall]], route)
+            XCTAssertEqual(reply, route == "finalText" ? "共 5 个任务" : "", route)
+        }
+    }
+
     func testNoCallsEscapeTruncationErrorsOrDisabledTools() async {
-        for route in ["truncated", "doneOnly", "lateError", "lateData", "http", "disabled"] {
+        for route in ["truncated", "doneOnly", "lateError", "lateData", "http", "disabled", "eventError", "empty", "multipleDocuments", "rawDelta"] {
             let schemas = route == "disabled" ? [] : tools
             do {
                 for try await event in provider(route).streamTools(messages: [], tools: schemas) {
@@ -257,8 +288,9 @@ nonisolated final class ChatToolStreamProtocol: URLProtocol, @unchecked Sendable
             client?.urlProtocol(self, didFailWithError: URLError(.badURL))
             return
         }
+        let document = ["document", "multipleDocuments", "rawDelta"].contains(route)
         let response = HTTPURLResponse(url: url, statusCode: route == "http" ? 400 : 200, httpVersion: "HTTP/1.1",
-                                       headerFields: ["Content-Type": "text/event-stream"])!
+                                       headerFields: ["Content-Type": document ? "application/json" : "text/event-stream"])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         let call = #"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_b","type":"function","function":{"name":"runner_status","arguments":"{}"}}]}}]}"#
         let finish = #"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#
@@ -287,6 +319,8 @@ nonisolated final class ChatToolStreamProtocol: URLProtocol, @unchecked Sendable
             finish, #"{"model":"resolved-model","choices":[],"usage":{"total_tokens":32}}"#, "[DONE]"
         ]
         case "ollama": frames = [call, #"{"choices":[{"finish_reason":"stop"}]}"#]
+        case "empty": frames = [#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#, "[DONE]"]
+        case "finalText": frames = [#"{"choices":[{"message":{"role":"assistant","content":"共 5 个任务"},"finish_reason":"stop"}]}"#, "[DONE]"]
         case "text": frames = [#"{"choices":[{"delta":{"content":"```json {\"tool_calls\":[]} ```"}}]}"#, "[DONE]"]
         case "truncated": frames = [call]
         case "pending": frames = [#"{"choices":[{"delta":{"content":"等待"}}]}"#, call, finish]
@@ -295,7 +329,14 @@ nonisolated final class ChatToolStreamProtocol: URLProtocol, @unchecked Sendable
         case "lateData": frames = [call, finish, call, "[DONE]"]
         default: break
         }
-        let body = route == "http" ? #"{"error":{"message":"tools unsupported"}}"# : ": keepalive\n\n" + frames.map { "data: \($0)\n\n" }.joined()
+        var body = route == "http" ? #"{"error":{"message":"tools unsupported"}}"# : ": keepalive\n\n" + frames.map { "data: \($0)\n\n" }.joined()
+        if route == "metadata" { body = "event: message\nid: 42\nretry: 5000\ndata: \n\n" + body }
+        if route == "eventError" { body = "event: error\n" + body }
+        if document {
+            body = "{\n" + #""object":"chat.completion","choices":[{"message":{"role":"assistant","tool_calls":[{"id":"call_b","type":"function","function":{"name":"runner_status","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#
+            if route == "multipleDocuments" { body += "\n" + body }
+            if route == "rawDelta" { body = call }
+        }
         client?.urlProtocol(self, didLoad: Data(body.utf8))
         if route != "pending" { client?.urlProtocolDidFinishLoading(self) }
     }

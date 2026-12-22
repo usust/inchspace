@@ -264,6 +264,8 @@ extension AIChatStoreTests {
         cloud.configuration.baseURL = "https://two.example/v1"
         try settings.saveProvider(cloud, apiKeyDraft: "")
         let changed = try XCTUnwrap(AIChatModel(profile: cloud))
+        XCTAssertTrue(store.service?.unavailableReason(for: remote)?.contains("服务地址") == true)
+        XCTAssertNil(store.service?.unavailableReason(for: changed))
         store.updateDraft("地址变更后保留草稿", in: chat)
         store.send(chat)
         XCTAssertEqual(requests.count, 3)
@@ -277,6 +279,36 @@ extension AIChatStoreTests {
         XCTAssertEqual(fresh.contents, ["不携带历史"])
         try await finish(fresh, "全新回答", in: blank)
         await store.flush()
+    }
+
+    func testDefaultChangesKeepConversationModelButChangedServiceDoesNotRebind() async throws {
+        let store = try await launch()
+        let service = try XCTUnwrap(store.service)
+        let chat = try XCTUnwrap(store.selected)
+        let model = try XCTUnwrap(store.model(for: chat))
+        var profile = try XCTUnwrap(service.settings.providerProfiles.first { $0.id == model.providerID })
+        profile.configuration.model = "replacement-default"
+        profile.configuration.baseURL += "/"
+        try service.settings.saveProvider(profile, apiKeyDraft: "")
+        XCTAssertNil(service.unavailableReason(for: model))
+        XCTAssertEqual(store.model(for: chat), model)
+        let sent = try await send("保留当前模型", in: chat, store: store)
+        XCTAssertEqual(sent.model, model)
+        try await finish(sent, "好", in: chat)
+
+        profile.configuration.service = .custom
+        try service.settings.saveProvider(profile, apiKeyDraft: "")
+        XCTAssertTrue(service.unavailableReason(for: model)?.contains("服务类型") == true)
+        XCTAssertFalse(service.isAvailable(model))
+        let changed = try XCTUnwrap(AIChatModel(profile: profile))
+        XCTAssertEqual(store.choose(changed, in: chat), .needsConfirmation)
+        XCTAssertEqual(store.model(for: chat), model)
+        profile.id = UUID().uuidString
+        let missing = try XCTUnwrap(AIChatModel(profile: profile))
+        XCTAssertTrue(service.unavailableReason(for: missing)?.contains("移除") == true)
+        XCTAssertEqual(store.choose(missing, in: chat), .unavailable)
+        XCTAssertEqual(requests.count, 1)
+        await store.prepareForTermination()
     }
 
     func testContextBudgetTrimsOldPairsButKeepsLocalMessagesAndOversizedDraft() async throws {

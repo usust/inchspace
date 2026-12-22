@@ -5,6 +5,14 @@ import SwiftUI
 
 @MainActor
 final class ServerManager: ObservableObject {
+    typealias ProbeCommand = @MainActor (String, [String], [String: String]?) async throws -> ProcessResult
+
+    // Each saved connection keeps its own checks and terminal callbacks until its configuration changes.
+    private final class ConnectionState {
+        var pendingCheck: UUID?
+        var wasOnline = false
+    }
+
     var terminalConnectionHandler: ((Server) -> Void)?
     @Published private(set) var servers: [Server] = []
     @Published private(set) var groups: [ServerGroup] = []
@@ -15,7 +23,8 @@ final class ServerManager: ObservableObject {
     @Published private(set) var detectedSystems: [UUID: ServerSystemIdentity] = [:]
     @Published private(set) var statuses: [UUID: ServerStatus] = [:]
     @Published var requestedServerReview: UUID?
-    private var onlineEndpoints: [UUID: String] = [:]
+    private var connections: [UUID: ConnectionState] = [:]
+    private let runProbe: ProbeCommand
     @Published var presentedError: ServerPresentedError?
     @Published var periodicChecksEnabled: Bool {
         didSet {
@@ -27,13 +36,19 @@ final class ServerManager: ObservableObject {
     private static let periodicChecksKey = "serverManager.periodicChecksEnabled"
     private let persistence: ServerPersistence
     private let credentialStore: SSHCredentialStore
-    private var loadFailed = false
+    private(set) var loadFailed = false
     private var periodicTask: Task<Void, Never>?
     @Published private(set) var didBootstrap = false
 
-    init(persistence: ServerPersistence = ServerPersistence(), credentialStore: SSHCredentialStore? = nil) {
+    init(persistence: ServerPersistence = ServerPersistence(), credentialStore: SSHCredentialStore? = nil,
+         runProbe: @escaping ProbeCommand = { executable, arguments, environment in
+             try await OpenSSHProcess.run(executable: executable, arguments: arguments, input: Data(),
+                                          environment: environment ?? AppEnvironmentStore.shared.environment(),
+                                          timeout: .seconds(15), outputLimit: 256 * 1024)
+         }) {
         self.persistence = persistence
         self.credentialStore = credentialStore ?? SSHCredentialStore()
+        self.runProbe = runProbe
         periodicChecksEnabled = UserDefaults.standard.bool(forKey: Self.periodicChecksKey)
         do {
             let library = try persistence.loadOrMigrate()
@@ -56,7 +71,8 @@ final class ServerManager: ObservableObject {
         guard !didBootstrap else { return }
         didBootstrap = true
         configurePeriodicChecks()
-        await refreshAllStatus()
+        // The initial results are shared with the overview even if the server page disappears.
+        await Task { await refreshAllStatus() }.value
     }
 
     func credential(for server: Server) -> SSHCredential? {
@@ -102,6 +118,7 @@ final class ServerManager: ObservableObject {
                 if !server.tagIDs.contains(tag.id) { server.tagIDs.append(tag.id) }
             }
         }
+        var connectionChanged = false
         if adding {
             updated.servers.append(server)
             updated.credentials.append(credential)
@@ -109,6 +126,9 @@ final class ServerManager: ObservableObject {
             guard let index = updated.servers.firstIndex(where: { $0.id == server.id }) else {
                 throw ServerPresentedError("这台服务器已移除，无法保存更改。")
             }
+            let previous = updated.servers[index]
+            connectionChanged = previous.savedConnection(in: [server]) == nil || self.credential(for: previous) != credential
+                || (credential.authentication == .password && password != nil)
             updated.servers[index] = server
             if let index = updated.credentials.firstIndex(where: { $0.id == credential.id }) {
                 updated.credentials[index] = credential
@@ -121,6 +141,7 @@ final class ServerManager: ObservableObject {
         } else {
             try save(updated)
         }
+        if connectionChanged { invalidateConnection(server.id) }
         tags = updated.tags
         credentials = updated.credentials
         servers = updated.servers
@@ -154,7 +175,9 @@ final class ServerManager: ObservableObject {
     func apply(_ action: AssetAction, to server: Server) async throws {
         if case .check = action {
             await refreshStatus(for: server)
-            if statuses[server.id]?.availability == .error { throw ServerPresentedError("\(server.name) · 检测失败") }
+            if let result = statuses[server.id]?.availability, result == .error || result == .connectionFailed {
+                throw ServerPresentedError("\(server.name) · \(result.title)")
+            }
         } else {
             try editAsset(action, server: server)
         }
@@ -192,8 +215,7 @@ final class ServerManager: ObservableObject {
             credentials = updated.credentials
             history = updated.history
             detectedSystems = updated.detectedSystems
-            statuses[server.id] = nil
-            onlineEndpoints[server.id] = nil
+            invalidateConnection(server.id)
         }
     }
 
@@ -206,7 +228,31 @@ final class ServerManager: ObservableObject {
     func delete(_ server: Server) { applySingle(.delete, server: server) }
     func isFavorite(_ server: Server) -> Bool { favoriteServerIDs.contains(server.id) }
     func toggleFavorite(_ server: Server) { applySingle(.favorite(!isFavorite(server)), server: server) }
+    func setFavorite(_ enabled: Bool, for server: Server) throws { try editAsset(.favorite(enabled), server: server) }
     func move(_ server: Server, to groupID: UUID?) { applySingle(.move(groupID), server: server) }
+
+    /// Persist one name change, new root group or empty-group removal before
+    /// publishing. Never remove child groups or silently ungroup their servers.
+    func saveGroupMetadata(_ id: UUID, name: String?, creating: Bool = false) throws {
+        var updated = library
+        if let name {
+            guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !groups.contains(where: { $0.id != id && $0.name.localizedCaseInsensitiveCompare(name) == .orderedSame })
+            else { throw ServerPresentedError("请填写未使用的分组名。") }
+            if creating, !groups.contains(where: { $0.id == id }) {
+                updated.groups.append(.init(id: id, name: name, order: groups.count))
+            } else if !creating, let index = groups.firstIndex(where: { $0.id == id }) {
+                updated.groups[index].name = name
+            } else { throw ServerPresentedError("服务器分组已变化。") }
+        } else {
+            guard !creating, groups.contains(where: { $0.id == id }), !groups.contains(where: { $0.parentID == id }),
+                  !servers.contains(where: { $0.groupID == id }) else { throw ServerPresentedError("只能移除空分组。") }
+            updated.groups.removeAll { $0.id == id }
+            for index in updated.groups.indices { updated.groups[index].order = index }
+        }
+        try save(updated)
+        groups = updated.groups
+    }
 
     @discardableResult
     func createGroup(named rawName: String, parentID: UUID? = nil) -> ServerGroup? {
@@ -257,48 +303,69 @@ final class ServerManager: ObservableObject {
         persist()
     }
 
+    private func connectionState(for id: UUID) -> ConnectionState {
+        if let state = connections[id] { return state }
+        let state = ConnectionState()
+        connections[id] = state
+        return state
+    }
+
+    private func invalidateConnection(_ id: UUID) {
+        let dependents = servers.filter { $0.jumpHostID == id }.map(\.id)
+        for affected in [id] + dependents {
+            connections[affected] = nil
+            statuses[affected] = nil
+        }
+    }
+
+    func terminalFailureHandler(for server: Server) -> (() -> Void)? {
+        guard server.savedConnection(in: servers) != nil else { return nil }
+        let id = server.id
+        let state = connectionState(for: id)
+        return { [weak self, weak state] in
+            guard let self, let state, self.connections[id] === state else { return }
+            state.pendingCheck = nil
+            self.statuses[id] = ServerStatus(availability: .connectionFailed, detectedSystem: self.detectedSystems[id], checkedAt: Date())
+        }
+    }
+
     func refreshAllStatus() async {
-        await withTaskGroup(of: (Server, ServerStatus).self) { group in
+        await withTaskGroup(of: Void.self) { group in
             for server in servers {
-                statuses[server.id] = ServerStatus(
-                    availability: .checking,
-                    detectedSystem: detectedSystems[server.id]
-                )
-                let credential = credential(for: server)
-                group.addTask { (server, await Self.check(server, credential: credential)) }
+                group.addTask { await self.refreshStatus(for: server) }
             }
-            for await (server, status) in group { apply(status, to: server) }
         }
     }
 
     func refreshStatus(for server: Server) async {
-        statuses[server.id] = ServerStatus(
-            availability: .checking,
-            detectedSystem: detectedSystems[server.id]
-        )
-        apply(await Self.check(server, credential: credential(for: server)), to: server)
-    }
-
-    private func apply(_ status: ServerStatus, to server: Server) {
+        guard !Task.isCancelled, let server = server.savedConnection(in: servers) else { return }
         let serverID = server.id
-        guard let current = servers.first(where: { $0.id == serverID }) else { return }
-        guard current.endpoint == server.endpoint else {
-            if statuses[serverID]?.availability == .checking { statuses[serverID] = nil }
+        let state = connectionState(for: serverID)
+        let checkID = UUID()
+        state.pendingCheck = checkID
+        let previous = statuses[serverID]
+        statuses[serverID] = ServerStatus(availability: .checking, detectedSystem: detectedSystems[serverID])
+        var status = await check(server, checkID: checkID)
+        guard connections[serverID] === state, state.pendingCheck == checkID else { return }
+        state.pendingCheck = nil
+        guard !Task.isCancelled else {
+            statuses[serverID] = previous?.availability == .checking ? nil : previous
             return
         }
-        var resolved = status
+        status.checkedAt = Date()
         if let detectedSystem = status.detectedSystem {
             if detectedSystems[serverID] != detectedSystem {
                 detectedSystems[serverID] = detectedSystem
                 persist()
             }
         } else {
-            resolved.detectedSystem = detectedSystems[serverID]
+            status.detectedSystem = detectedSystems[serverID]
         }
-        statuses[serverID] = resolved
+        statuses[serverID] = status
         // A failed probe is inconclusive. Alert only on an observed online → offline transition.
-        if status.availability == .online { onlineEndpoints[serverID] = current.endpoint }
-        if status.availability == .offline, onlineEndpoints.removeValue(forKey: serverID) == current.endpoint {
+        if status.availability == .online { state.wasOnline = true }
+        if status.availability == .offline, state.wasOnline, let current = server.savedConnection(in: servers) {
+            state.wasOnline = false
             notifyServerOffline(current)
         }
     }
@@ -430,110 +497,62 @@ final class ServerManager: ObservableObject {
         return results
     }
 
-    private static func check(_ server: Server, credential: SSHCredential?) async -> ServerStatus {
+    private func check(_ server: Server, checkID: UUID) async -> ServerStatus {
         do {
-            let result = try await RunnerCommandExecutor.run(
-                executable: "/usr/bin/nc",
-                arguments: ["-z", "-G", String(max(1, min(server.connectionTimeout, 10))), server.host, String(server.port)]
-            )
-            guard result.exitCode == 0 else {
-                return ServerStatus(availability: .offline, checkedAt: Date())
+            // Only direct connections can be tested from this Mac with nc. An open port alone
+            // says nothing about whether the saved account can log in.
+            if server.jumpHostID == nil {
+                let arguments = ["-z", "-G", String(max(1, min(server.connectionTimeout, 10))), server.host, String(server.port)]
+                let port = try await runProbe("/usr/bin/nc", arguments, nil)
+                guard port.status == 0 else { return ServerStatus(availability: .offline) }
             }
-            let metrics = await sampleMetrics(server, credential: credential)
-            return ServerStatus(
-                availability: .online,
-                detectedSystem: metrics?.system,
-                cpuPercent: metrics?.cpuPercent,
-                memoryPercent: metrics?.memoryPercent,
-                diskPercent: metrics?.diskPercent,
-                checkedAt: Date()
-            )
+            guard connections[server.id]?.pendingCheck == checkID,
+                  let credential = credential(for: server), credential.serverID == server.id else {
+                return ServerStatus(availability: .error)
+            }
+            let jump = server.jumpHostID.flatMap { id in servers.first { $0.id == id } }
+            let connection = try SSHConnectionManager.prepare(server: server, credential: credential,
+                                                               jumpHost: jump, forProbe: true) { id in
+                guard let password = try credentialStore.storedPassword(id) else {
+                    throw ServerPresentedError("未找到该服务器的密码。")
+                }
+                return password
+            }
+            defer { connection.resource.finish() }
+            func probe(_ command: String) async throws -> ProcessResult {
+                try await runProbe("/usr/bin/ssh", connection.arguments + [command], connection.environment)
+            }
+
+            let unixProbe = "kernel=$(uname -s 2>/dev/null || printf unknown); os=unknown; like=none; if [ -r /etc/os-release ]; then os=$(awk -F= '$1==\"ID\"{gsub(/\"/,\"\",$2); print $2; exit}' /etc/os-release); like=$(awk -F= '$1==\"ID_LIKE\"{gsub(/\"/,\"\",$2); print $2; exit}' /etc/os-release | tr ' ' ','); fi; printf '__INCHSPACE_OS__|%s|%s|%s\\n' \"$kernel\" \"$os\" \"$like\"; cpu=$(awk 'NR==1 {idle=$5+$6; total=0; for(i=2;i<=NF;i++) total+=$i; if(total>0) printf \"%.1f\", (total-idle)*100/total}' /proc/stat 2>/dev/null); mem=$(awk '/MemTotal/{t=$2}/MemAvailable/{a=$2} END{if(t>0) printf \"%.1f\", (t-a)*100/t}' /proc/meminfo 2>/dev/null); disk=$(df -P / 2>/dev/null | awk 'NR==2 {gsub(/%/,\"\",$5); print $5}'); printf '__INCHSPACE_METRICS__|%s|%s|%s\\n' \"$cpu\" \"$mem\" \"$disk\""
+            let unix = try await probe(unixProbe)
+            // OpenSSH reserves 255 for connection errors. Do not retry rejected credentials
+            // with a different remote command.
+            if unix.status == 255 { return ServerStatus(availability: .connectionFailed) }
+            if unix.status == 0, let status = Self.parseUnixProbe(unix.output) { return status }
+
+            guard connections[server.id]?.pendingCheck == checkID else { return ServerStatus(availability: .error) }
+            let windowsProbe = "powershell -NoProfile -NonInteractive -Command \"$v=(Get-CimInstance Win32_OperatingSystem).Caption; Write-Output ('__INCHSPACE_WINDOWS__|' + $v)\""
+            let windows = try await probe(windowsProbe)
+            if windows.status == 255 { return ServerStatus(availability: .connectionFailed) }
+            if windows.status == 0, windows.output.split(whereSeparator: \.isNewline).contains(where: { $0.hasPrefix("__INCHSPACE_WINDOWS__|") }) {
+                return ServerStatus(availability: .online, detectedSystem: .windows)
+            }
+            return ServerStatus(availability: .error)
         } catch {
-            return ServerStatus(availability: .error, checkedAt: Date())
+            return ServerStatus(availability: .error)
         }
     }
 
-    private static func sampleMetrics(_ server: Server, credential: SSHCredential?) async -> ServerProbeResult? {
-        guard let credential else { return nil }
-        var arguments = [
-            "-o", credential.authentication == .password ? "BatchMode=no" : "BatchMode=yes",
-            "-o", "ConnectTimeout=\(max(1, min(server.connectionTimeout, 8)))",
-            "-o", "StrictHostKeyChecking=accept-new",
-            "-p", String(server.port)
-        ]
-        var environment: [String: String]?
-        var askPassURL: URL?
-        var scopedURL: URL?
-        var hasScopedAccess = false
-        if credential.authentication == .sshKey {
-            guard !credential.keyPath.isEmpty else { return nil }
-            let keyURL: URL
-            do {
-                keyURL = try credential.keyBookmark.map(SecurityScopedBookmarkService.resolve)
-                    ?? URL(fileURLWithPath: credential.keyPath)
-            } catch { return nil }
-            scopedURL = keyURL
-            hasScopedAccess = keyURL.startAccessingSecurityScopedResource()
-            arguments += ["-i", keyURL.path]
-        } else if credential.authentication == .password {
-            guard let password = try? RunnerServerCredentialStore.password(for: server.id) else { return nil }
-            let url = FileManager.default.temporaryDirectory
-                .appendingPathComponent("inchspace-askpass-\(UUID().uuidString).sh")
-            let escapedPassword = password.replacingOccurrences(of: "'", with: "'\\''")
-            let script = "#!/bin/sh\nprintf '%s\\n' '\(escapedPassword)'\n"
-            do {
-                try Data(script.utf8).write(to: url, options: .atomic)
-                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
-            } catch { return nil }
-            askPassURL = url
-            var values = AppEnvironmentStore.shared.environment()
-            values["SSH_ASKPASS"] = url.path
-            values["SSH_ASKPASS_REQUIRE"] = "force"
-            values["DISPLAY"] = "inchspace:0"
-            environment = values
-            arguments += ["-o", "NumberOfPasswordPrompts=1"]
-        }
-        defer {
-            if hasScopedAccess { scopedURL?.stopAccessingSecurityScopedResource() }
-            if let askPassURL { try? FileManager.default.removeItem(at: askPassURL) }
-        }
-
-        let endpoint = "\(server.user)@\(server.host)"
-        let unixProbe = "kernel=$(uname -s 2>/dev/null || printf unknown); os=unknown; like=none; if [ -r /etc/os-release ]; then os=$(awk -F= '$1==\"ID\"{gsub(/\"/,\"\",$2); print $2; exit}' /etc/os-release); like=$(awk -F= '$1==\"ID_LIKE\"{gsub(/\"/,\"\",$2); print $2; exit}' /etc/os-release | tr ' ' ','); fi; printf '__INCHSPACE_OS__|%s|%s|%s\\n' \"$kernel\" \"$os\" \"$like\"; cpu=$(awk 'NR==1 {idle=$5+$6; total=0; for(i=2;i<=NF;i++) total+=$i; if(total>0) printf \"%.1f\", (total-idle)*100/total}' /proc/stat 2>/dev/null); mem=$(awk '/MemTotal/{t=$2}/MemAvailable/{a=$2} END{if(t>0) printf \"%.1f\", (t-a)*100/t}' /proc/meminfo 2>/dev/null); disk=$(df -P / 2>/dev/null | awk 'NR==2 {gsub(/%/,\"\",$5); print $5}'); printf '__INCHSPACE_METRICS__|%s|%s|%s\\n' \"$cpu\" \"$mem\" \"$disk\""
-        let unixArguments = arguments + [endpoint, unixProbe]
-        if let result = try? await RunnerCommandExecutor.run(
-            executable: "/usr/bin/ssh",
-            arguments: unixArguments,
-            environment: environment,
-            usesNullInput: credential.authentication == .password
-        ),
-           result.exitCode == 0,
-           let parsed = parseUnixProbe(result.output) {
-            return parsed
-        }
-
-        let windowsProbe = "powershell -NoProfile -NonInteractive -Command \"$v=(Get-CimInstance Win32_OperatingSystem).Caption; Write-Output ('__INCHSPACE_WINDOWS__|' + $v)\""
-        let windowsArguments = arguments + [endpoint, windowsProbe]
-        if let result = try? await RunnerCommandExecutor.run(
-            executable: "/usr/bin/ssh",
-            arguments: windowsArguments,
-            environment: environment,
-            usesNullInput: credential.authentication == .password
-        ), result.exitCode == 0, result.output.contains("__INCHSPACE_WINDOWS__|") {
-            return ServerProbeResult(system: .windows)
-        }
-        return nil
-    }
-
-    private static func parseUnixProbe(_ output: String) -> ServerProbeResult? {
+    private static func parseUnixProbe(_ output: String) -> ServerStatus? {
         let lines = output.components(separatedBy: .newlines)
         guard let osLine = lines.first(where: { $0.hasPrefix("__INCHSPACE_OS__|") }) else { return nil }
         let osValues = osLine.components(separatedBy: "|")
         guard osValues.count >= 4 else { return nil }
         let metricsLine = lines.first(where: { $0.hasPrefix("__INCHSPACE_METRICS__|") })
         let metricValues = metricsLine?.components(separatedBy: "|") ?? []
-        return ServerProbeResult(
-            system: detectSystem(kernel: osValues[1], identifier: osValues[2], like: osValues[3]),
+        return ServerStatus(
+            availability: .online,
+            detectedSystem: detectSystem(kernel: osValues[1], identifier: osValues[2], like: osValues[3]),
             cpuPercent: metricValues.count > 1 ? Double(metricValues[1]) : nil,
             memoryPercent: metricValues.count > 2 ? Double(metricValues[2]) : nil,
             diskPercent: metricValues.count > 3 ? Double(metricValues[3]) : nil
@@ -595,7 +614,7 @@ final class ServerManager: ObservableObject {
         guard periodicChecksEnabled else { return }
         periodicTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(300))
+                try? await Task.sleep(for: .seconds(ServerStatus.refreshInterval))
                 guard !Task.isCancelled else { return }
                 await self?.refreshAllStatus()
             }
@@ -673,13 +692,6 @@ private struct SSHConfigurationEntry {
     let user: String
     let port: Int
     let identityFile: String?
-}
-
-private struct ServerProbeResult {
-    let system: ServerSystemIdentity
-    var cpuPercent: Double? = nil
-    var memoryPercent: Double? = nil
-    var diskPercent: Double? = nil
 }
 
 private enum SSHConfigurationImportError: LocalizedError {

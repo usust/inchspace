@@ -32,10 +32,20 @@ struct AIChatService {
     }
 
     func isAvailable(_ model: AIChatModel) -> Bool {
-        settings.providerProfiles.contains { profile in
-            guard profile.id == model.providerID, let saved = AIChatModel(profile: profile) else { return false }
-            return saved.sharesProfile(with: model)
+        unavailableReason(for: model) == nil
+    }
+
+    /// A conversation keeps its own model ID and budget, even when the default changes.
+    /// Never rebind an existing conversation to a replacement profile at the same URL.
+    func unavailableReason(for model: AIChatModel?) -> String? {
+        guard let model else { return "向 AI 提问需选择模型，本机密码查询可直接使用。" }
+        guard let profile = settings.providerProfiles.first(where: { $0.id == model.providerID }) else {
+            return "原服务商已移除，请重新选择模型。"
         }
+        guard let saved = AIChatModel(profile: profile) else { return "原服务商配置不完整，请检查 AI 设置。" }
+        guard saved.configuration.service == model.configuration.service else { return "服务类型已更改，请重新选择模型。" }
+        guard saved.address == model.address else { return "服务地址已更改，请重新选择模型。" }
+        return nil
     }
 
     private func key(for model: AIChatModel) throws -> String {

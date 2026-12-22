@@ -17,6 +17,7 @@ final class TerminalAISettings: ObservableObject {
 
     var model: String { configuration.model }
 
+    let chatPermissions: AIChatPermissions
     private let defaults: UserDefaults
     private let keyStore: any TerminalAIKeyStore
     private var isLoading = true
@@ -36,6 +37,7 @@ final class TerminalAISettings: ObservableObject {
 
     init(defaults: UserDefaults = .standard, keyStore: (any TerminalAIKeyStore)? = nil) {
         self.defaults = defaults
+        chatPermissions = AIChatPermissions(defaults: defaults)
         self.keyStore = keyStore ?? TerminalAIKeychain()
         let currentConfiguration: TerminalAIConfiguration
         if let data = defaults.data(forKey: Key.configuration),

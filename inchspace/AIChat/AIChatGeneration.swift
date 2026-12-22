@@ -18,6 +18,7 @@ final class AIChatGeneration {
     var task: Task<Void, Never>?
     var displayTask: Task<Void, Never>?
     var pending = ""
+    var pickedTargets: [String: AIConfigTarget] = [:]
     var checkpoint: Task<Void, Never>?
 
     init(conversationID: UUID, messageID: UUID, usesTools: Bool = false) {
@@ -40,9 +41,49 @@ extension AIChatStore {
     }
 
     func regenerate(_ chat: AIChatSession) {
-        guard let reply = chat.messages.last, reply.role == .assistant, !reply.isLocalBitwardenReply,
+        guard let reply = chat.messages.last, reply.role == .assistant, !reply.isLocalBitwardenReply, !reply.isLocalUndo,
               let user = chat.messages.dropLast().last, user.role == .user else { return }
         startReply(in: chat, question: user, replacing: true)
+    }
+
+    /// The user clicked Undo. No provider, service availability, or new permission grant is needed.
+    func undoConfiguration(_ recordID: UUID, in chat: AIChatSession) {
+        guard selected === chat, chat.generation == nil, !chat.info.isGenerating, !chat.needsPage,
+              let configuration, writes.error == nil, chat.configUndo?.recordID == recordID else { return }
+        let action = AIChatToolAction(tool: .undoSettings)
+        let question = AIChatMessage(sequence: chat.info.messageCount + 1, role: .user, content: "撤销刚才的配置修改")
+        var record = AIChatToolRecord(tool: .undoSettings, state: .running, sharing: .withheld)
+        let reply = AIChatMessage(sequence: question.sequence + 1, role: .assistant, content: "", state: .generating, toolRecords: [record])
+        let request = AIChatGeneration(conversationID: chat.id, messageID: reply.id, usesTools: true)
+        chat.generation = request
+        recordTurn(in: chat, question: question, reply: reply, replacing: false, preserveDraft: true)
+        request.setPetPhase(.executing, in: chat)
+        request.task = Task { [weak self] in
+            guard let self else { return }
+            await writes.flush()
+            guard request.matches(chat) else { return }
+            do {
+                guard writes.error == nil else { throw AIChatError.historyUnavailable }
+                let plan = try configuration.plan(action, question: question.content, chat: chat)
+                guard plan.undoID == recordID else { throw AIChatToolError.staleTarget }
+                let result = try await configuration.apply(plan, action: action, chat: chat, recordID: record.id) {
+                    try Task.checkCancellation()
+                    guard request.matches(chat) else { throw CancellationError() }
+                }
+                guard request.matches(chat) else { return }
+                record.state = result.failed ? .failed : .completed
+                record.summary = TerminalAISecretRedactor.redact(result.summary)
+                if let detail = result.detail { chat.localResults[record.id] = TerminalAISecretRedactor.redact(detail) }
+            } catch {
+                guard request.matches(chat) else { return }
+                record.state = .failed
+                record.summary = (error as? AIChatToolError)?.localizedDescription ?? (error as? AIChatError)?.localizedDescription
+                    ?? AIChatToolError.executionFailed.localizedDescription
+            }
+            chat.messages[chat.messages.count - 1].toolRecords = [record]
+            chat.messages[chat.messages.count - 1].content = record.summary ?? ""
+            finish(chat, request: request, state: record.state == .completed ? .complete : .failed)
+        }
     }
 
     /// A one-time choice of the local vault must never opt this conversation into
@@ -87,7 +128,8 @@ extension AIChatStore {
         let builder: AIChatContextBuilder
         let provider: any TerminalAIProvider
         do {
-            builder = try AIChatContextBuilder(question: question.content, window: model.contextWindow, tools: run?.tools ?? [])
+            let hints = run == nil ? nil : configuration?.schemaHints(for: question.content)
+            builder = try AIChatContextBuilder(question: question.content, window: model.contextWindow, tools: run?.tools ?? [], hints: hints)
             provider = try providerFactory?(model) ?? service.provider(for: model) { [weak chat, weak request] resolved in
                 // A service can resolve a model alias to a versioned ID. Keep the user's selection for the next turn.
                 guard let chat, let request, request.matches(chat) else { return }
@@ -141,13 +183,14 @@ extension AIChatStore {
                     finish(chat, request: request, state: .stopped)
                     return
                 }
+                if let run { showLocalResults(run, excluding: reply.toolRecords ?? []) }
                 finish(chat, request: request, state: .failed, error: AIChatService.errorMessage(error, for: model))
             }
         }
     }
 
     private func recordTurn(in chat: AIChatSession, question: AIChatMessage, reply: AIChatMessage,
-                            replacing: Bool, lookup: BitwardenChatLookup? = nil) {
+                            replacing: Bool, lookup: BitwardenChatLookup? = nil, preserveDraft: Bool = false) {
         chat.inputError = nil
         if replacing {
             chat.messages.removeLast()
@@ -155,7 +198,7 @@ extension AIChatStore {
             if chat.info.messageCount == 0 && !chat.info.isRenamed {
                 chat.info.title = AIChatConversation.title(from: question.content)
             }
-            chat.info.draft = ""
+            if !preserveDraft { chat.info.draft = "" }
             chat.messages.append(question)
         }
         chat.messages.append(reply)

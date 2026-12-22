@@ -89,6 +89,10 @@ nonisolated struct AIChatMessage: Codable, Equatable, Identifiable, Sendable {
         } == true
     }
 
+    var isLocalUndo: Bool {
+        role == .assistant && model == nil && provider == nil && toolRecords?.first?.tool == .undoSettings
+    }
+
     mutating func interruptTools() {
         guard var records = toolRecords else { return }
         for index in records.indices { records[index].interrupt() }

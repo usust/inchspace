@@ -44,37 +44,27 @@ extension PetAlertSink {
 }
 
 struct PetClipboardOptions: View {
-    let sink: PetAlertSink
-    @State private var enabled: Set<PetClipboardType>
-
-    init(sink: PetAlertSink) {
-        self.sink = sink
-        _enabled = State(initialValue: Set(PetClipboardType.allCases.filter(sink.allows)))
-    }
+    @ObservedObject var sink: PetAlertSink
 
     var body: some View {
-        DisclosureGroup("识别内容（\(enabled.count) / \(PetClipboardType.allCases.count)）") {
-            PetOptionGrid(items: PetClipboardType.allCases, enabled: $enabled, change: sink.setAllowed)
+        let items = PetClipboardType.allCases
+        DisclosureGroup("识别内容（\(items.filter(sink.allows).count) / \(items.count)）") {
+            PetOptionGrid(items: items, enabled: sink.allows, change: sink.setAllowed)
         }.font(.callout)
     }
 }
 
 struct PetDropOptions: View {
-    let sink: PetAlertSink
-    @State private var enabled: Set<PetDropAction>
-
-    init(sink: PetAlertSink) {
-        self.sink = sink
-        _enabled = State(initialValue: Set(PetDropAction.allCases.filter(sink.allows)))
-    }
+    @ObservedObject var sink: PetAlertSink
 
     var body: some View {
-        DisclosureGroup("拖放操作（\(enabled.count) / \(PetDropAction.allCases.count)）") {
+        let items = PetDropAction.allCases
+        DisclosureGroup("拖放操作（\(items.filter(sink.allows).count) / \(items.count)）") {
             ForEach(PetDropAction.groups.indices, id: \.self) { index in
                 let group = PetDropAction.groups[index]
                 VStack(alignment: .leading, spacing: AppTokens.inlineGap) {
                     Text(group.0).fontWeight(.medium)
-                    PetOptionGrid(items: group.1, enabled: $enabled, change: sink.setAllowed)
+                    PetOptionGrid(items: group.1, enabled: sink.allows, change: sink.setAllowed)
                 }
             }
             Text("AI 操作只填入草稿。改名、移动文件前会显示预览。")
@@ -85,16 +75,14 @@ struct PetDropOptions: View {
 
 private struct PetOptionGrid<T: Hashable & RawRepresentable>: View where T.RawValue == String {
     let items: [T]
-    @Binding var enabled: Set<T>
+    let enabled: (T) -> Bool
     let change: (T, Bool) -> Void
 
     var body: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), alignment: .leading)], alignment: .leading) {
             ForEach(items, id: \.self) { item in
-                Toggle(item.rawValue, isOn: Binding(get: { enabled.contains(item) }, set: { value in
-                    if value { enabled.insert(item) } else { enabled.remove(item) }
-                    change(item, value)
-                })).toggleStyle(.checkbox)
+                Toggle(item.rawValue, isOn: Binding(get: { enabled(item) }, set: { change(item, $0) }))
+                    .toggleStyle(.checkbox)
             }
         }.padding(.vertical, 4)
     }
@@ -126,19 +114,12 @@ extension PetAlertSink {
 
 struct PetFolderLimitOptions: View {
     let kind: PetAlertKind
-    let sink: PetAlertSink
-    @State private var value: Int
-
-    init(kind: PetAlertKind, sink: PetAlertSink) {
-        self.kind = kind
-        self.sink = sink
-        _value = State(initialValue: sink.limit(kind))
-    }
+    @ObservedObject var sink: PetAlertSink
 
     var body: some View {
         let options = kind.folderLimit
-        Stepper("达到 \(value) \(options.unit)时提醒", value: $value, in: options.range, step: options.step)
+        let value = Binding(get: { sink.limit(kind) }, set: { sink.setLimit($0, for: kind) })
+        Stepper("达到 \(value.wrappedValue) \(options.unit)时提醒", value: value, in: options.range, step: options.step)
             .font(.callout).monospacedDigit().fixedSize()
-            .onChange(of: value) { _, next in sink.setLimit(next, for: kind) }
     }
 }

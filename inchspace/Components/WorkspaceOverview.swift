@@ -390,9 +390,16 @@ private struct OverviewConnections: View {
             OverviewServerIcon(isMac: mac)
             VStack(alignment: .leading, spacing: 2) {
                 Text(server.name).font(layout.itemTitle).lineLimit(1).truncationMode(.middle).help(server.name)
-                if let status = servers.statuses[server.id], status.availability != .unknown {
+                let status = servers.statuses[server.id] ?? ServerStatus()
+                Button {
+                    Task { await servers.refreshStatus(for: server) }
+                } label: {
                     ServerStatusLabel(status: status)
                 }
+                .buttonStyle(.plain)
+                .disabled(status.availability == .checking)
+                .accessibilityHint("重新检测\(server.name)的 SSH 连接")
+                .help("检测\(server.name)的 SSH 连接")
             }
             Spacer(minLength: 0)
             Button("连接") { servers.connect(to: server) }

@@ -45,6 +45,18 @@ nonisolated enum PetDeveloperTarget: Equatable, Sendable {
     }
 }
 
+extension PetAlertSink {
+    func saveDeveloperName(_ value: String, for kind: PetAlertKind) -> Bool {
+        guard kind == .docker || kind == .githubActions,
+              value.isEmpty || PetDeveloperTarget.named(kind, value: value) != nil else { return false }
+        let key = PetDeveloperTarget.key(kind)
+        if value.isEmpty { defaults.removeObject(forKey: key) }
+        else { defaults.set(value, forKey: key) }
+        restart(kind)
+        return true
+    }
+}
+
 struct PetDeveloperOptions: View {
     let kind: PetAlertKind
     @ObservedObject var sink: PetAlertSink
@@ -92,6 +104,11 @@ struct PetDeveloperOptions: View {
                 } else { saved = sink.defaults.string(forKey: key) ?? "" }
                 input = saved
             }
+            .onChange(of: sink.defaults.string(forKey: key)) { _, name in
+                guard kind != .git else { return }
+                if input == saved { input = name ?? "" }
+                saved = name ?? ""
+            }
         default: EmptyView()
         }
     }
@@ -116,12 +133,13 @@ struct PetDeveloperOptions: View {
 
     private func saveName() {
         let name = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard PetDeveloperTarget.named(kind, value: name) != nil else {
+        guard !name.isEmpty, sink.saveDeveloperName(name, for: kind) else {
             error = kind == .docker ? "请填写单个容器名称。" : "请按 owner/repo 格式填写仓库名称。"
             return
         }
-        sink.defaults.set(name, forKey: key)
-        apply(name)
+        error = nil
+        saved = name
+        input = name
     }
 
     private func chooseProject() {

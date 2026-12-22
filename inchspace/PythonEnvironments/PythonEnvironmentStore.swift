@@ -7,7 +7,7 @@ final class PythonEnvironmentStore: ObservableObject {
     @Published var errorMessage: String?
     @Published var requestedEnvironment: UUID?
     private let fileURL: URL
-    private var loadFailed = false
+    private(set) var loadFailed = false
 
     init(fileURL: URL? = nil) {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first

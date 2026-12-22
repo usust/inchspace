@@ -29,6 +29,7 @@ struct ContentView: View {
     let environmentService: EnvironmentVariableService
     @State private var radixCalculator = RadixCalculator()
     let pageCounts: AIChatPageCounts
+    var updateManager: UpdateManager? = nil
     @AppStorage("navigation.destination") private var destination: SidebarDestination = .overview
     @AppStorage("settings.category") private var settingsTab: SettingsTab = .general
     @Environment(\.scenePhase) private var scenePhase
@@ -67,6 +68,11 @@ struct ContentView: View {
                 handlePetRequest()
                 // Replies in flight verify the identity of this executor on every event.
                 guard aiChat.toolExecutor == nil else { return }
+                let preferences = AIChatPreferenceFields.make(repository: repository, terminal: terminalManager,
+                                                               visibility: .shared, updates: updateManager)
+                let resources = AIChatResourceFields.make(runner: runnerStore, servers: serverManager, python: pythonEnvironmentStore,
+                                                         sync: fileSyncStore, archive: archiveModel, projects: projects, repository: repository)
+                aiChat.configuration = AIChatConfiguration(preferences + resources + AIChatModelFields.make(settings: terminalManager.aiSettings))
                 aiChat.toolExecutor = AIChatToolExecutor(
                     runner: runnerStore, servers: serverManager, terminal: terminalManager, python: pythonEnvironmentStore,
                     sync: AIChatSyncTools(store: fileSyncStore, servers: serverManager),
@@ -218,15 +224,18 @@ struct ContentView: View {
                 let jumpHost = server.jumpHostID.flatMap { id in
                     serverManager.servers.first { $0.id == id }
                 }
+                let reportFailure = serverManager.terminalFailureHandler(for: server)
                 guard server.jumpHostID == nil || jumpHost != nil else {
+                    reportFailure?()
                     serverManager.presentedError = ServerPresentedError("找不到指定的跳板机，请检查服务器配置。")
                     return
                 }
-                terminalManager.openRemoteSession(
+                let session = terminalManager.openRemoteSession(
                     server: server,
                     credential: serverManager.credential(for: server),
                     jumpHost: jumpHost
                 )
+                session.onSSHFailure = reportFailure
                 serverManager.recordTerminalConnection(server)
             }
         }

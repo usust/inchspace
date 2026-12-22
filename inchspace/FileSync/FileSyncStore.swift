@@ -137,6 +137,28 @@ final class FileSyncStore: ObservableObject {
     }
 
     func save(_ task: FileSyncTask, approved: FileSyncTransferTarget? = nil) -> Bool {
+        save(task, approved: approved, restart: true)
+    }
+
+    /// Editing the existing plan must not accept a new route, start a transfer,
+    /// cancel work or rebuild a watcher. The ordinary timer picks up the next plan.
+    func savePlanEdit(_ task: FileSyncTask, replacing original: FileSyncTask, approved: FileSyncTransferTarget?) -> Bool {
+        guard lifecycle == .active, !running.contains(task.id), !isAwaitingTrust(task.id),
+              tasks.first(where: { $0.id == task.id }) == original,
+              original.approvedTarget == nil || approved != nil else { return false }
+        var allowed = original
+        allowed.name = task.name
+        allowed.interval = task.interval
+        allowed.historyPolicy = task.historyPolicy
+        if !original.enabled {
+            allowed.mode = task.mode
+            allowed.realtime?.debounceMilliseconds = task.realtime?.debounceMilliseconds ?? 800
+        }
+        guard allowed == task else { return false }
+        return save(task, approved: approved, restart: false)
+    }
+
+    private func save(_ task: FileSyncTask, approved: FileSyncTransferTarget?, restart: Bool) -> Bool {
         guard lifecycle != .terminating else { return false }
         if let error = task.validationError { errorMessage = error; return false }
         if overlapsHistory(task.localPath, task: task) || tasks.contains(where: { $0.id != task.id && overlapsHistory($0.localPath, task: task) }) {
@@ -165,6 +187,7 @@ final class FileSyncStore: ObservableObject {
         }
         else { updated.append(task) }
         guard persist(updated) else { return false }
+        guard restart else { return true }
         // An editor may remain open while a remote event starts a transfer.
         // Stop that transfer before applying new directory or deletion settings.
         cancel(task.id)

@@ -16,7 +16,7 @@ struct inchspaceApp: App {
 
     var body: some Scene {
         Window("寸空间", id: "main") {
-            WorkspaceRoot(appDelegate: appDelegate)
+            WorkspaceRoot(appDelegate: appDelegate, updateManager: updateManager)
                 .environmentObject(visibilityController)
         }
         .defaultLaunchBehavior(.presented)
@@ -45,6 +45,7 @@ struct inchspaceApp: App {
 /// Test hosts and duplicate instances must never mount the user's workspace.
 private struct WorkspaceRoot: View {
     @ObservedObject var appDelegate: InchspaceApplicationDelegate
+    let updateManager: UpdateManager
     @EnvironmentObject private var visibilityController: AppVisibilityController
 
     var body: some View {
@@ -54,7 +55,8 @@ private struct WorkspaceRoot: View {
                             serverManager: appDelegate.serverManager, terminalManager: appDelegate.terminalManager,
                             aiChat: appDelegate.aiChat, remoteFiles: appDelegate.remoteFiles, fileSyncStore: appDelegate.fileSyncStore,
                             pythonEnvironmentStore: appDelegate.pythonStore, projects: appDelegate.projects,
-                            environmentService: appDelegate.environmentService, pageCounts: appDelegate.pageCounts)
+                            environmentService: appDelegate.environmentService, pageCounts: appDelegate.pageCounts,
+                            updateManager: updateManager)
                     .background(MainWindowBridge(controller: visibilityController))
                     .background(WindowOpeningBridge(controller: visibilityController))
             } else { Color.clear }

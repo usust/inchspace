@@ -10,13 +10,14 @@ final class AIChatToolRunTests: XCTestCase {
     private let executor = RecordingExecutor()
     private let suite = "AIChatToolRun.\(UUID())"
 
-    private func launch(remote: Bool = false, provider: (any AIChatToolProvider)? = nil) async throws
+    private func launch(remote: Bool = false, manual: Bool = true, provider: (any AIChatToolProvider)? = nil) async throws
         -> (AIChatStore, AIChatSession) {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         let settings = TerminalAISettings(defaults: defaults, keyStore: NoToolKeys())
         try settings.apply(.init(service: remote ? .custom : .ollama,
                                  baseURL: remote ? "https://models.example/v1" : TerminalAIService.ollama.defaultBaseURL,
                                  model: "test-model"), apiKeyDraft: "")
+        if manual { settings.chatPermissions.askEveryTime() }
         let source = provider ?? self.provider
         let store = AIChatStore(database: AIChatPersistence(fileURL: directory.appending(path: "chat.sqlite"))) { _ in source }
         store.toolExecutor = executor
@@ -55,11 +56,11 @@ final class AIChatToolRunTests: XCTestCase {
         let queries: Set<AIChatTool> = [.tasks, .port, .environments, .terminals, .servers, .zipPreview,
             .syncStatus, .syncDetail, .archiveStatus, .archivePreview, .hostsSummary, .environmentSummary, .pathSummary,
             .sleepSettings, .portSummary, .pythonValidate, .taskDetail, .serviceSummary, .serverDetail, .remoteSummary,
-            .xenSummary, .hotspotStatus, .translationStatus, .launchpadSummary, .codexSummary, .appLanguages, .inspectionSummary]
+            .xenSummary, .hotspotStatus, .translationStatus, .launchpadSummary, .codexSummary, .appLanguages, .inspectionSummary, .findSettings, .readSettings]
         XCTAssertEqual(Set(tools.filter { !$0.isOperation }), queries)
-        XCTAssertEqual(tools.count, 48)
-        // 本地项目、工具箱、桌宠和进制计算器不向对话模型提供信息或控制入口。
-        let destinations = Set(ToolSection.allCases.flatMap(\.destinations) + [.workspace])
+        XCTAssertEqual(tools.count, 52)
+        // 应用配置工具统一在 AI 对话下提供。
+        let destinations = Set(ToolSection.allCases.flatMap(\.destinations) + [.workspace, .aiChat])
         XCTAssertEqual(Set(tools.map(\.destination)), destinations.subtracting([.desktopPet, .radixCalculator, .projects, .toolbox]))
         XCTAssertTrue(tools.allSatisfy { !$0.example.isEmpty && !$0.detail.isEmpty })
         let schema = try JSONEncoder().encode(tools.map(\.schema))
@@ -69,11 +70,12 @@ final class AIChatToolRunTests: XCTestCase {
             XCTAssertEqual(function["name"] as? String, tool.rawValue)
             let parameters = try XCTUnwrap(function["parameters"] as? [String: Any])
             XCTAssertEqual(parameters["additionalProperties"] as? Bool, false)
-            XCTAssertEqual(parameters["required"] as? [String], tool == .port ? ["port"] : [])
+            let required: [AIChatTool: String] = [.port: "port", .findSettings: "query", .readSettings: "fields", .updateSettings: "changes"]
+            XCTAssertEqual(parameters["required"] as? [String], required[tool].map { [$0] } ?? [])
             let properties = try XCTUnwrap(parameters["properties"] as? [String: Any])
-            let keys = tool == .port ? ["port"] : tool == .openBitwarden ? ["query"] : []
+            let keys = tool == .openBitwarden ? ["query"] : required[tool].map { [$0] } ?? []
             XCTAssertEqual(properties.keys.sorted(), keys, tool.rawValue)
-            XCTAssertEqual(tool.schema.acceptsEmptyArguments(named: tool.rawValue), tool != .port)
+            XCTAssertEqual(tool.schema.acceptsEmptyArguments(named: tool.rawValue), required[tool] == nil)
         }
         for json in ["", "{}", "[]", #"{"port":0}"#, #"{"port":65536}"#, #"{"port":-1}"#,
                      #"{"port":"80"}"#, #"{"port":1.0}"#, #"{"port":true}"#, #"{"port":80,"port":81}"#,
@@ -83,7 +85,9 @@ final class AIChatToolRunTests: XCTestCase {
         for tool in tools where tool != .port {
             XCTAssertThrowsError(try AIChatToolAction(call: call(tool, "one", #"{"path":"private"}"#), allowed: tools))
             XCTAssertThrowsError(try AIChatToolAction(call: call(tool), allowed: []))
-            XCTAssertNoThrow(try AIChatToolAction(call: call(tool, "one", "\n{ }\t"), allowed: tools))
+            if tool.schema.acceptsEmptyArguments(named: tool.rawValue) {
+                XCTAssertNoThrow(try AIChatToolAction(call: call(tool, "one", "\n{ }\t"), allowed: tools))
+            } else { XCTAssertThrowsError(try AIChatToolAction(call: call(tool), allowed: tools)) }
         }
         let port = try AIChatToolAction(call: call(.port, "one", " { \"port\" : 65535 } \n"), allowed: tools)
         XCTAssertEqual(port.port, 65535)
@@ -162,7 +166,7 @@ final class AIChatToolRunTests: XCTestCase {
         XCTAssertEqual(chat.messages.last?.state, .complete)
     }
 
-    func testSmallContextKeepsEveryPermittedFunctionAndBothParameterSchemas() throws {
+    func testSmallContextKeepsEveryPermittedFunctionAndParameterSchemas() throws {
         let enabled = AIChatTool.allCases
         var context = try AIChatContextBuilder(question: "检查文件同步和自动归档状态", window: 4096, tools: enabled)
         let encoded = try JSONEncoder().encode(context.schemas)
@@ -170,7 +174,7 @@ final class AIChatToolRunTests: XCTestCase {
         let functions = entries.compactMap { $0["function"] as? [String: Any] }
         XCTAssertEqual(functions.compactMap { $0["name"] as? String }, enabled.map(\.rawValue))
         let parameterized = functions.filter { $0["parameters"] != nil }
-        XCTAssertEqual(parameterized.compactMap { $0["name"] as? String }, [AIChatTool.port.rawValue, AIChatTool.openBitwarden.rawValue])
+        XCTAssertEqual(parameterized.compactMap { $0["name"] as? String }, [AIChatTool.port, .openBitwarden, .findSettings, .readSettings, .updateSettings].map(\.rawValue))
         for function in parameterized {
             let parameters = try XCTUnwrap(function["parameters"] as? [String: Any])
             let properties = try XCTUnwrap(parameters["properties"] as? [String: [String: Any]])
@@ -179,6 +183,10 @@ final class AIChatToolRunTests: XCTestCase {
                 XCTAssertEqual(parameters["required"] as? [String], ["port"])
                 XCTAssertEqual(properties["port"]?["minimum"] as? Int, 1)
                 XCTAssertEqual(properties["port"]?["maximum"] as? Int, 65535)
+            } else if let name = function["name"] as? String, let tool = AIChatTool(rawValue: name), tool.isConfiguration {
+                let key = tool == .findSettings ? "query" : tool == .readSettings ? "fields" : "changes"
+                XCTAssertEqual(parameters["required"] as? [String], [key])
+                XCTAssertEqual(properties[key]?["type"] as? String, key == "query" ? "string" : "array")
             } else {
                 XCTAssertEqual(parameters["required"] as? [String], [])
                 XCTAssertEqual(properties["query"]?["type"] as? String, "string")
@@ -518,23 +526,20 @@ final class AIChatToolRunTests: XCTestCase {
         XCTAssertEqual(executor.actions.count, 1)
         provider.queue([.calls([call(.openTerminal)])])
         store.regenerate(chat)
-        let retry = try await card(chat)
-        XCTAssertNotEqual(first.requestID, retry.requestID)
-        store.respond(to: first, in: chat, allow: true)
-        XCTAssertTrue(chat.approval === retry)
-        store.respond(to: retry, in: chat, allow: false)
         await chat.generation?.task?.value
+        XCTAssertNil(chat.approval)
+        XCTAssertEqual(chat.messages.last?.error, AIChatToolError.replay.localizedDescription)
         XCTAssertEqual(executor.actions.count, 1)
-        XCTAssertEqual(chat.messages.last?.toolRecords?.map(\.state), [.completed, .denied])
+        XCTAssertEqual(chat.messages.last?.toolRecords?.map(\.state), [.completed])
         XCTAssertEqual(chat.info.messageCount, 2)
         chat.assistantEnabled = false
         await store.prepareForTermination()
         let (newStore, restored) = try await launch()
         XCTAssertTrue(restored.assistantEnabled)
-        XCTAssertEqual(restored.messages.last?.toolRecords?.map(\.state), [.completed, .denied])
+        XCTAssertEqual(restored.messages.last?.toolRecords?.map(\.state), [.completed])
         XCTAssertNil(restored.approval)
         XCTAssertEqual(executor.actions.count, 1)
-        store.respond(to: retry, in: chat, allow: true)
+        store.respond(to: first, in: chat, allow: true)
         XCTAssertEqual(newStore.sessions.filter(\.info.isGenerating).count, 0)
     }
 
@@ -1164,5 +1169,404 @@ extension AIChatToolRunTests {
         XCTAssertTrue(restored.files.isEmpty)
         XCTAssertNil(restored.approval)
         XCTAssertEqual(provider.requests.count, 3)
+    }
+}
+
+extension AIChatToolRunTests {
+    private func automatic(remote: Bool = true, share: Bool = true) async throws -> (AIChatStore, AIChatSession) {
+        let (store, chat) = try await launch(remote: remote, manual: false)
+        store.service?.settings.chatPermissions.configure(manage: true, share: share, for: chat.info.model)
+        store.approvalTimeout = .milliseconds(600)
+        return (store, chat)
+    }
+
+    func testFirstChoiceIsReusedForFreshQueriesAcrossTurnsChatsAndRelaunch() async throws {
+        let (store, chat) = try await launch(manual: false)
+        let permissions = try XCTUnwrap(store.service?.settings.chatPermissions)
+        XCTAssertEqual(permissions.mode, .undecided)
+        let prompt = "帮我查询运行中心有多少个任务"
+        for i in 1...6 {
+            provider.queue([.calls([call(.tasks)])])
+            provider.queue([.text("当前任务数 \(i)")])
+        }
+        let first = try send(store, chat, prompt)
+        let setup = try await card(chat)
+        XCTAssertTrue(setup.choosingPermissions)
+        XCTAssertTrue(executor.actions.isEmpty)
+        XCTAssertNil(chat.messages.last?.toolRecords)
+        store.setPermissions(setup, in: chat, automatic: true)
+        await first.value
+        XCTAssertEqual(permissions.mode, .automatic)
+        XCTAssertEqual(permissions.sharing(for: try XCTUnwrap(chat.info.model)), .automatic)
+        store.approvalTimeout = .milliseconds(60)
+        for question in [prompt, prompt, "现在呢？"] {
+            await (try send(store, chat, question)).value
+            XCTAssertEqual(chat.messages.last?.state, .complete)
+            XCTAssertNil(chat.approval)
+        }
+        store.newChat()
+        let other = try XCTUnwrap(store.selected)
+        XCTAssertFalse(other === chat)
+        await (try send(store, other, prompt)).value
+        await store.prepareForTermination()
+        let (reopened, restored) = try await launch(manual: false)
+        reopened.approvalTimeout = .milliseconds(60)
+        XCTAssertEqual(restored.id, other.id)
+        XCTAssertTrue(reopened.service?.settings.chatPermissions.manages == true)
+        await (try send(reopened, restored, prompt)).value
+        XCTAssertEqual(restored.messages.last?.content, "当前任务数 6")
+        XCTAssertEqual(executor.actions.map(\.tool), Array(repeating: .tasks, count: 6))
+        XCTAssertEqual(provider.requests.count, 12)
+        XCTAssertEqual(provider.requests.compactMap { $0.messages.last }.filter { $0.role == "tool" }.map(\.content),
+                       (1...6).map { "仅限工具 \($0)" })
+    }
+
+    func testSettingsChoiceResumesPendingConversationsAndSharingOffStaysLocal() async throws {
+        let (store, first) = try await launch(manual: false)
+        provider.queue([.calls([call(.tasks)])])
+        provider.queue([.calls([call(.servers)])])
+        let a = try send(store, first, "查询任务")
+        let cardA = try await card(first)
+        store.newChat()
+        let second = try XCTUnwrap(store.selected)
+        let b = try send(store, second, "查询服务器")
+        let cardB = try await card(second)
+        XCTAssertTrue(cardA.choosingPermissions && cardB.choosingPermissions)
+        let permissions = try XCTUnwrap(store.service?.settings.chatPermissions)
+        permissions.configure(manage: true, share: false, for: second.info.model)
+        await a.value
+        await b.value
+        XCTAssertNil(first.approval)
+        XCTAssertNil(second.approval)
+        XCTAssertEqual(executor.actions.count, 2)
+        XCTAssertEqual(provider.requests.count, 2)
+        XCTAssertEqual(second.messages.last?.toolRecords?.first?.sharing, .withheld)
+        XCTAssertTrue(second.messages.last?.content.hasPrefix("仅限工具") == true)
+        provider.queue([.text("新的回答")])
+        await (try send(store, second, "下一个问题")).value
+        XCTAssertEqual(provider.requests.last?.messages.map(\.role), ["system", "user"])
+        XCTAssertFalse(provider.requests.last?.messages.contains(where: { $0.content.contains("仅限工具") }) == true)
+    }
+
+    func testAutomaticSharesOnlyWithMatchingRecipientAndRetainsLocalScope() async throws {
+        let (store, chat) = try await automatic(remote: false)
+        let settings = try XCTUnwrap(store.service?.settings)
+        let permissions = settings.chatPermissions
+        let original = try XCTUnwrap(chat.info.model)
+        var model = original
+        model.contextWindow = 8192
+        XCTAssertFalse(permissions.needsChoice(for: model))
+        let profile = try XCTUnwrap(settings.providerProfiles.first { $0.id == model.providerID })
+        let local = try XCTUnwrap(AIChatModel(profile: profile, model: "other-model"))
+        let cloud = try XCTUnwrap(AIChatModel(profile: profile, model: "other-model:cloud"))
+        XCTAssertEqual(permissions.sharing(for: local), .automatic)
+        XCTAssertTrue(permissions.needsChoice(for: cloud))
+        XCTAssertEqual(permissions.sharing(for: cloud), .local)
+        XCTAssertEqual(store.choose(cloud, in: chat), .applied)
+        provider.queue([.calls([call(.tasks)])])
+        let job = try send(store, chat, "查询运行中心任务")
+        let choice = try await card(chat)
+        XCTAssertTrue(choice.choosingPermissions)
+        choice.manage = false // An address change cannot alter application-wide access.
+        choice.share = false
+        store.setPermissions(choice, in: chat, automatic: true)
+        await job.value
+        XCTAssertTrue(permissions.manages)
+        XCTAssertFalse(permissions.needsChoice(for: cloud))
+        XCTAssertEqual(permissions.sharing(for: cloud), .local)
+        XCTAssertEqual(permissions.sharing(for: original), .automatic)
+        XCTAssertEqual(provider.requests.count, 1)
+        var changed = profile
+        changed.configuration.baseURL = "https://elsewhere.example/v1"
+        let destination = try XCTUnwrap(AIChatModel(profile: changed))
+        XCTAssertTrue(permissions.needsChoice(for: destination))
+        permissions.forget(.init(original))
+        XCTAssertTrue(permissions.needsChoice(for: original))
+        XCTAssertFalse(permissions.needsChoice(for: cloud))
+    }
+
+    func testAutomaticSyncHasOneBoundRiskConfirmationAndRevocationStopsPendingWork() async throws {
+        let (store, chat) = try await automatic()
+        let permissions = try XCTUnwrap(store.service?.settings.chatPermissions)
+        let snapshot = try AIChatToolTarget.Snapshot(id: UUID(), title: "文档备份", detail: "服务器 → 本机 private-path", configuration: [1])
+        let other = try AIChatToolTarget.Snapshot(id: UUID(), title: "资料备份", detail: "private-other", configuration: [2])
+        executor.options = [.sync(other, tool: .syncResume), .sync(snapshot, tool: .syncResume)]
+        provider.queue([.calls([call(.syncResume)])])
+        provider.queue([.text("已恢复。")])
+        let run = try send(store, chat, "恢复「文档备份」的自动同步")
+        let risk = try await card(chat)
+        XCTAssertFalse(risk.choosingPermissions || risk.selectionOnly)
+        XCTAssertEqual(risk.target, executor.options.last)
+        XCTAssertFalse(risk.canApprove)
+        risk.acknowledged = true
+        store.respond(to: risk, in: chat, allow: true)
+        await run.value
+        XCTAssertEqual(chat.messages.last?.state, .complete)
+        XCTAssertEqual(executor.actions.map(\.tool), [.syncResume])
+        XCTAssertEqual(provider.requests.count, 2)
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(provider.requests.map(\.messages)), as: UTF8.self).contains("private-"))
+        provider.queue([.calls([call(.openTerminal)])])
+        let pending = try send(store, chat, "打开终端")
+        let stale = try await card(chat)
+        permissions.askEveryTime()
+        store.respond(to: stale, in: chat, allow: true)
+        await pending.value
+        XCTAssertEqual(chat.messages.last?.state, .stopped)
+        XCTAssertEqual(executor.actions.count, 1)
+        XCTAssertTrue(permissions.grants.isEmpty)
+        provider.queue([.calls([call(.tasks)])])
+        let manual = try send(store, chat, "查询任务")
+        let read = try await card(chat)
+        XCTAssertFalse(read.choosingPermissions)
+        store.respond(to: read, in: chat, allow: false)
+        await manual.value
+        XCTAssertEqual(executor.actions.count, 1)
+    }
+}
+
+extension AIChatToolRunTests {
+    private func installPreferences(in store: AIChatStore) throws -> [AIConfigField] {
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let repository = LaunchpadRepository(persistence: .init(fileURL: directory.appending(path: "library.json")))
+        repository.setLayout(rows: 3, columns: 5)
+        let terminal = TerminalTestSupport.makeManager(preferences: TerminalPreferences(defaults: preferences), testCase: self)
+        let fields = AIChatPreferenceFields.make(repository: repository, terminal: terminal,
+                    visibility: .init(preferences: .init(defaults: preferences)), updates: nil, defaults: preferences)
+        store.configuration = AIChatConfiguration(fields)
+        return fields
+    }
+
+    func testAutomaticCrossModuleBatchReadBackAndUndoWithoutApproval() async throws {
+        let (store, chat) = try await automatic(remote: false)
+        let fields = try installPreferences(in: store)
+        let keys = ["launchpad.rows", "launchpad.columns", "terminal.fontSize", "pet.bubbleSeconds"]
+        func current() throws -> [AIConfigValue] {
+            try keys.map { key in try XCTUnwrap(fields.first { $0.key == key }).read(nil) }
+        }
+        let before = try current()
+        let a = call(.updateSettings, "layout", #"{"changes":[{"key":"launchpad.rows","value":4},{"key":"launchpad.columns","value":6}]}"#)
+        let b = call(.updateSettings, "other", #"{"changes":[{"key":"terminal.fontSize","value":15},{"key":"pet.bubbleSeconds","value":10}]}"#)
+        provider.queue([.calls([a, b])])
+        provider.queue([.text("设置已生效。")])
+        await (try send(store, chat, "把启动台改成每页 4 行、每行 6 列，终端字号调到 15，桌宠气泡停留 10 秒")).value
+        XCTAssertEqual(chat.messages.last?.state, .complete, chat.messages.last?.error ?? "")
+        XCTAssertEqual(try current(), [4, 6, 15, 10].map(AIConfigValue.int))
+        XCTAssertEqual(chat.messages.last?.toolRecords?.map(\.tool), [.updateSettings])
+        XCTAssertEqual(chat.configUndo?.changes.count, 4)
+        XCTAssertEqual(provider.requests.last?.messages.compactMap(\.toolCallID), ["layout", "other"])
+        provider.queue([.calls([call(.undoSettings)])])
+        provider.queue([.text("已撤销。")])
+        await (try send(store, chat, "撤销刚才的修改")).value
+        XCTAssertEqual(chat.messages.last?.state, .complete)
+        XCTAssertNil(chat.configUndo)
+        XCTAssertEqual(try current(), before)
+        XCTAssertEqual(provider.requests.count, 4)
+        XCTAssertTrue(executor.actions.isEmpty)
+    }
+
+    func testDirectUndoIsLocalPreservesDraftSkipsEditedFieldsAndDoesNotRepeat() async throws {
+        let (store, chat) = try await automatic()
+        let fields = try installPreferences(in: store)
+        let rows = try XCTUnwrap(fields.first { $0.key == "launchpad.rows" })
+        let font = try XCTUnwrap(fields.first { $0.key == "terminal.fontSize" })
+        let original = try rows.read(nil)
+        provider.queue([.calls([call(.updateSettings, "layout", #"{"changes":[{"key":"launchpad.rows","value":4}]}"#)])])
+        provider.queue([.calls([call(.updateSettings, "next", #"{"changes":[{"key":"terminal.fontSize","value":15}]}"#)])])
+        provider.queue([], error: TerminalAIError.invalidResponse)
+        await (try send(store, chat, "启动台改成4行，终端字号改成15")).value
+        let id = try XCTUnwrap(chat.configUndo?.recordID)
+        XCTAssertEqual(chat.configUndo?.changes.count, 2)
+        XCTAssertEqual(chat.messages.last?.error, AIChatToolError.incompleteReply.localizedDescription)
+        XCTAssertTrue(chat.messages.last?.content.contains("已更新为15") == true)
+        try await font.write(.int(16), nil)
+        store.updateDraft("保留此草稿", in: chat)
+        store.undoConfiguration(UUID(), in: chat)
+        XCTAssertNil(chat.generation)
+        store.undoConfiguration(id, in: chat)
+        store.undoConfiguration(id, in: chat)
+        await chat.generation?.task?.value
+        XCTAssertEqual(try rows.read(nil), original)
+        XCTAssertEqual(try font.read(nil), .int(16))
+        XCTAssertTrue(chat.messages.last?.content.contains("跳过") == true)
+        XCTAssertEqual(chat.messages.last?.toolRecords?.first?.sharing, .withheld)
+        XCTAssertNil(chat.configUndo)
+        XCTAssertEqual(chat.info.draft, "保留此草稿")
+        store.regenerate(chat)
+        XCTAssertEqual(provider.requests.count, 3)
+        XCTAssertNil(chat.generation)
+    }
+
+    func testInvalidConfigurationBatchesAndPreviewNeverWriteEvenIfModelRequestsIt() async throws {
+        let (store, chat) = try await automatic()
+        let fields = try installPreferences(in: store)
+        let font = try XCTUnwrap(fields.first { $0.key == "terminal.fontSize" })
+        let before = try font.read(nil)
+        let edit = call(.updateSettings, "font", #"{"changes":[{"key":"terminal.fontSize","value":15}]}"#)
+        let bad = call(.updateSettings, "bad", #"{"changes":[{"key":"launchpad.rows","value":9}]}"#)
+        provider.queue([.calls([edit, bad])])
+        await (try send(store, chat, "终端字号改成 15，启动台改为9行")).value
+        XCTAssertTrue(chat.messages.last?.error?.contains("2…6") == true)
+        for query in ["看看启动台能不能改成 5 行，先别改", "终端字号设置是多少", "只想知道可以改成 15 吗？", "预览改成 15 的效果", "如何设置终端字号", "不要真的去修改", "翻译这句话：设置终端字号为15", "How do I set the font size to 15?"] {
+            provider.queue([.calls([edit])])
+            await (try send(store, chat, query)).value
+            XCTAssertEqual(chat.messages.last?.error, AIChatToolError.previewOnly.localizedDescription, query)
+            XCTAssertNil(chat.messages.last?.toolRecords)
+        }
+        for invalid in [#"{"key":"aiChat.permissions.v1","value":true}"#, #"{"key":"terminal.fontSize","value":15,"value":16}"#,
+                        #"{"key":"terminal.fontSize","\u006bey":"terminal.fontSize","value":15}"#,
+                        #"{"key":"terminal.fontSize","value":"15"}"#, #"{"key":"terminal.fontSize","value":true}"#,
+                        #"{"key":"terminal.fontSize","value":15,"reset":true}"#, #"{"key":"terminal.fontSize","reset":false}"#,
+                        #"{"key":"terminal.fontSize","value":15,}"#, #"{"key":"terminal.fontSize","value":15,"approved":true}"#] {
+            provider.queue([.calls([call(.updateSettings, "bad", "{\"changes\":[\(invalid)]}")])])
+            await (try send(store, chat, "把终端字号改为 15")).value
+            XCTAssertEqual(chat.messages.last?.state, .failed, invalid)
+            XCTAssertNil(chat.messages.last?.toolRecords)
+        }
+        XCTAssertNil(chat.configUndo)
+        XCTAssertEqual(try font.read(nil), before)
+    }
+
+    func testDuplicateNamesPickOnceThenVerifyFreshTargetAndNeverSendLocalValues() async throws {
+        let (store, chat) = try await automatic()
+        let file = RunnerPersistence(fileURL: directory.appending(path: "runner.json"))
+        let one = RunnerTask(name: "构建", command: "private-command", workingDirectoryPath: "/local-work", launchMode: .temporary, environment: [])
+        var two = one
+        two.id = UUID()
+        try file.save(.init(tasks: [one, two]))
+        let runner = RunnerStore(persistence: file)
+        store.configuration = AIChatConfiguration(AIChatResourceFields.runnerFields(runner))
+        let change = call(.updateSettings, "name", #"{"changes":[{"key":"runner.name","target":"构建","value":"开发构建"}]}"#)
+        let question = "把「构建」任务改名为「开发构建」"
+        provider.queue([.calls([change])])
+        provider.queue([.text("已改名。")])
+        let run = try send(store, chat, question)
+        let selection = try await card(chat)
+        XCTAssertTrue(selection.selectionOnly)
+        let row = try XCTUnwrap(selection.plan?.rows.first)
+        XCTAssertEqual(row.choices.count, 2)
+        XCTAssertFalse(selection.canApprove)
+        selection.plan?.selection[row.group] = two.id
+        store.respond(to: selection, in: chat, allow: true)
+        await run.value
+        XCTAssertEqual(chat.messages.last?.state, .complete)
+        XCTAssertEqual(try file.load().tasks.map(\.name), ["构建", "开发构建"])
+        XCTAssertEqual(runner.snapshots[two.id]?.state, .stopped)
+        let exchanged = try XCTUnwrap(provider.requests.last?.messages.last { $0.toolCalls != nil })
+        XCTAssertFalse(exchanged.toolCalls?.first?.arguments.contains("构建") == true)
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(provider.requests.map(\.messages)), as: UTF8.self).contains("private-command"))
+        XCTAssertTrue(chat.localResults.values.contains { $0.contains("开发构建") })
+        XCTAssertFalse(chat.messages.last?.toolRecords?.first?.summary?.contains("开发构建") == true)
+        XCTAssertEqual(provider.requests.count, 2)
+
+        let plan = try XCTUnwrap(store.configuration).plan(try AIChatToolAction(call: change, allowed: chat.availableTools), question: question, chat: chat)
+        XCTAssertFalse(plan.needsSelection)
+        try runner.saveTaskMetadata(id: one.id, name: "手动改名", favorite: false, groupID: nil, port: nil)
+        do {
+            _ = try await store.configuration?.apply(plan, action: .init(tool: .updateSettings), chat: chat, recordID: UUID(), check: {})
+            XCTFail("不应覆盖已改变的任务")
+        } catch { XCTAssertEqual(error as? AIChatToolError, .staleTarget) }
+        XCTAssertEqual(try file.load().tasks.map(\.name), ["手动改名", "开发构建"])
+    }
+}
+
+extension AIChatToolRunTests {
+    func testDiscoveryReadAfterChangeAndResetUseVerifiedValues() async throws {
+        let (store, chat) = try await automatic()
+        let fields = try installPreferences(in: store)
+        let rows = try XCTUnwrap(fields.first { $0.key == "launchpad.rows" })
+        let query = #"{"fields":[{"key":"launchpad.rows"}]}"#
+        provider.queue([.calls([call(.findSettings, "find", #"{"query":"启动台行数"}"#)])])
+        provider.queue([.calls([call(.readSettings, "read", query)])])
+        provider.queue([.calls([call(.updateSettings, "reset", #"{"changes":[{"key":"launchpad.rows","reset":true}]}"#)])])
+        provider.queue([.calls([call(.readSettings, "check", query)])])
+        provider.queue([.text("已恢复默认值。")])
+        await (try send(store, chat, "把启动台行数重置为默认值，并核对是否生效")).value
+        XCTAssertEqual(chat.messages.last?.state, .complete, chat.messages.last?.error ?? "")
+        XCTAssertEqual(try rows.read(nil), rows.reset)
+        XCTAssertEqual(provider.requests.count, 5)
+        let results = try XCTUnwrap(provider.requests.last).messages.filter { $0.role == "tool" }.map(\.content)
+        XCTAssertTrue(results.first?.contains("launchpad.rows") == true)
+        XCTAssertTrue(results.contains { $0.contains("行数为3") })
+        XCTAssertTrue(results.last?.contains("行数为4") == true)
+    }
+
+    func testReadAndWriteSameAmbiguousTaskOnlySelectOnceAndRejectStaleSelection() async throws {
+        for stale in [false, true] {
+            let (store, chat) = try await automatic()
+            var first = AIConfigTarget(id: UUID(), name: "打包", detail: "开发组", version: "v1")
+            let other = AIConfigTarget(id: UUID(), name: "打包", detail: "发布组", version: "v1")
+            var values = [first.id: "打包", other.id: "打包"]
+            var reads = 0
+            let field = AIConfigField("runner.name", "任务名称", .text(128), privateValue: true, targets: { [first, other] }, read: { id in
+                reads += 1
+                if stale && reads == 1 { first.version = "v2" }
+                return .string(try XCTUnwrap(values[id]))
+            }, write: { value, id in values[id] = value.label })
+            store.configuration = AIChatConfiguration([field])
+            provider.queue([.calls([call(.readSettings, "read", #"{"fields":[{"key":"runner.name","target":"打包"}]}"#)])])
+            provider.queue([.calls([call(.updateSettings, "write", #"{"changes":[{"key":"runner.name","target":"打包","value":"新打包"}]}"#)])])
+            if !stale { provider.queue([.text("已更新。")]) }
+            let job = try send(store, chat, "把「打包」任务改名为「新打包」")
+            let choice = try await card(chat)
+            let row = try XCTUnwrap(choice.plan?.rows.first)
+            choice.plan?.selection[row.group] = first.id
+            store.respond(to: choice, in: chat, allow: true)
+            await job.value
+            XCTAssertEqual(chat.messages.last?.state, stale ? .failed : .complete)
+            XCTAssertEqual(chat.messages.last?.error, stale ? AIChatToolError.staleTarget.localizedDescription : nil)
+            XCTAssertEqual(values[first.id], stale ? "打包" : "新打包")
+            XCTAssertEqual(values[other.id], "打包")
+            await store.prepareForTermination()
+        }
+    }
+
+    func testAuthorizingServiceChangeIsLocalAndRequiresNewRecipientChoice() async throws {
+        let (store, chat) = try await automatic()
+        let settings = try XCTUnwrap(store.service?.settings)
+        let original = try XCTUnwrap(chat.info.model)
+        store.configuration = AIChatConfiguration(AIChatModelFields.make(settings: settings))
+        let name = original.providerName
+        let newAddress = "https://another-model.example/v1"
+        let args = try JSONEncoder().encode(["changes": [["key": "ai.providerURL", "value": newAddress, "target": name]]])
+        provider.queue([.calls([call(.updateSettings, "change", String(decoding: args, as: UTF8.self))])])
+        let job = try send(store, chat, "把「\(name)」的 AI 服务地址改成 \(newAddress)")
+        let decision = try await card(chat)
+        XCTAssertTrue(decision.plan?.hasRisk == true)
+        XCTAssertEqual(settings.configuration.baseURL, original.address)
+        store.respond(to: decision, in: chat, allow: true)
+        await job.value
+        XCTAssertEqual(settings.configuration.baseURL, newAddress)
+        XCTAssertEqual(chat.messages.last?.state, .complete)
+        XCTAssertEqual(chat.messages.last?.toolRecords?.last?.sharing, .withheld)
+        XCTAssertEqual(provider.requests.count, 1)
+        XCTAssertNil(chat.configUndo)
+        let newRecipient = try XCTUnwrap(store.service?.activeModel)
+        XCTAssertTrue(settings.chatPermissions.manages)
+        XCTAssertTrue(settings.chatPermissions.needsChoice(for: newRecipient))
+        store.updateDraft("不要移交历史", in: chat)
+        XCTAssertEqual(store.choose(newRecipient, in: chat), .needsConfirmation)
+        XCTAssertEqual(chat.info.model, original)
+        XCTAssertEqual(chat.info.draft, "不要移交历史")
+    }
+
+    func testPrivatePreferenceReadIsNotInMultiRoundPayloadHistoryOrExport() async throws {
+        let (store, chat) = try await automatic()
+        let secret = "/private/local-only-folder"
+        store.configuration = AIChatConfiguration([AIConfigField("terminal.customDirectory", "自定义目录", .text(128), privateValue: true,
+                                                                  read: { .string(secret) }, write: { _ in XCTFail() })])
+        provider.queue([.calls([call(.readSettings, "read", #"{"fields":[{"key":"terminal.customDirectory"}]}"#)])])
+        provider.queue([.calls([call(.tasks, "status")])])
+        provider.queue([.text("已在本机显示。")])
+        provider.queue([.text("好的。")])
+        await (try send(store, chat, "查看终端工作目录和运行中心状态")).value
+        XCTAssertTrue(chat.localResults.values.contains { $0.contains(secret) })
+        await (try send(store, chat, "继续")).value
+        XCTAssertEqual(provider.requests.count, 4)
+        let exported = try await store.transcript(chat)
+        XCTAssertFalse(exported.contains(secret))
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(provider.requests.map(\.messages)), as: UTF8.self).contains(secret))
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(chat.messages), as: UTF8.self).contains(secret))
+        store.newChat()
+        XCTAssertTrue(chat.localResults.isEmpty)
     }
 }

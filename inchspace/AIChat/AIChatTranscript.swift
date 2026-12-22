@@ -113,7 +113,7 @@ struct AIChatTranscript: View {
     }
 
     private func row(_ message: AIChatMessage, proxy: ScrollViewProxy) -> some View {
-        AIChatMessageView(message: message, isLast: chat.messages.last?.id == message.id, chat: chat) {
+        AIChatMessageView(message: message, isLast: chat.messages.last?.id == message.id, chat: chat, store: store) {
             store.regenerate(chat)
         } didRender: {
             alignAfterRendering(proxy)
@@ -149,6 +149,7 @@ struct AIChatMessageView: View {
     let message: AIChatMessage
     let isLast: Bool
     let chat: AIChatSession
+    let store: AIChatStore
     let regenerate: () -> Void
     let didRender: () -> Void
     @State private var hovered = false
@@ -176,12 +177,13 @@ struct AIChatMessageView: View {
     private var answer: some View {
         let lookup = isLast ? chat.bitwardenLookup : nil
         let records = (message.toolRecords ?? []).filter { $0.id != lookup?.recordID }
-        let waiting = records.last?.state == .waiting || records.last?.sharing == .pending
+        let waiting = isLast && chat.approval != nil
+        let local = message.isLocalUndo || records.contains { $0.sharing == .withheld }
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Image(systemName: message.isLocalBitwardenReply ? "lock.shield" : "sparkles")
                     .foregroundStyle(Color.accentColor).font(.system(size: 16, weight: .medium))
-                Text(message.isLocalBitwardenReply ? "本机查询" : "AI").font(.headline)
+                Text(message.isLocalBitwardenReply ? "本机查询" : (local ? "本机结果" : "AI")).font(.headline)
                 if message.state == .generating && !waiting {
                     ProgressView().controlSize(.mini)
                     if message.content.isEmpty && records.last?.state != .running {
@@ -194,11 +196,14 @@ struct AIChatMessageView: View {
                 }
             }
             if !records.isEmpty {
-                AIChatToolHistory(records: records, files: chat.files, chat: chat, replySequence: message.sequence)
+                AIChatToolHistory(records: records, files: chat.files, chat: chat, replySequence: message.sequence, store: store)
                     .onChange(of: records) { _, _ in didRender() }
                     .onAppear(perform: didRender)
             }
-            if !message.content.isEmpty { AIChatMarkdownView(text: message.content, didRender: didRender) }
+            if !message.content.isEmpty {
+                if local { Text(verbatim: message.content).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
+                else { AIChatMarkdownView(text: message.content, didRender: didRender) }
+            }
             if let lookup, let recordID = lookup.recordID, message.toolRecords?.last?.id == recordID {
                 AIChatBitwardenCard(lookup: lookup, chat: chat)
                     .id(lookup.id)
@@ -213,7 +218,7 @@ struct AIChatMessageView: View {
                     AppCopyButton("复制回答", text: { message.content }).labelStyle(.iconOnly)
                         .opacity(hovered || isLast ? 1 : 0)
                 }
-                if isLast && message.state != .generating && !message.isLocalBitwardenReply {
+                if isLast && message.state != .generating && !message.isLocalBitwardenReply && !message.isLocalUndo {
                     let retry = message.state != .complete
                     Button(retry ? "重试" : "重新生成", systemImage: "arrow.clockwise", action: regenerate)
                         .help(retry ? "重试上次提问" : "替换最后一次回答")

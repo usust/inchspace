@@ -27,7 +27,7 @@ struct AIChatAssistantToggle: View {
         .disabled(chat.info.isGenerating)
         .accessibilityIdentifier("aiChat.assistant")
         .accessibilityLabel("智能助手")
-        .help(enabled ? "可按需使用内置工具，模型调用前会请你确认。点击切换为普通对话，右键可插入提问示例。"
+        .help(enabled ? "按「设置 → AI」中的智能助手权限使用内置工具。点击切换为普通对话，右键可插入提问示例。"
                       : "当前为普通对话。点击开启智能助手，允许模型按需申请使用内置工具。")
         .contextMenu {
             if enabled {
@@ -68,11 +68,34 @@ struct AIChatApprovalCard: View {
     private var title: String { sharing ? "发送工具结果？" : approval.action.title }
     private var approveTitle: String {
         if sharing { return "仅本次发送" }
+        if approval.selectionOnly { return "继续" }
         if tool == .openBitwarden { return "在本机查询" }
         return tool.isOperation ? "本次执行" : "本次读取"
     }
 
     var body: some View {
+        Group {
+            if approval.choosingPermissions {
+                AIChatPermissionChoice(store: store, chat: chat, approval: approval, ready: ready)
+            } else { confirmation }
+        }
+        .font(.callout).padding(AppTokens.rowGap)
+        .background(AppTokens.surfaceCard, in: .rect(cornerRadius: AppTokens.radiusPanel))
+        .overlay {
+            RoundedRectangle(cornerRadius: AppTokens.radiusPanel).strokeBorder(AppTokens.separator).allowsHitTesting(false)
+        }
+        .accessibilityElement(children: .contain).accessibilityIdentifier("aiChat.approval")
+        .onAppear { AccessibilityNotification.Announcement("等待确认，\(title)").post() }
+        // Do not reuse a double click for the next approval.
+        .task(id: approval.id) {
+            ready = false
+            do { try await Task.sleep(for: .seconds(NSEvent.doubleClickInterval)) } catch { return }
+            ready = true
+        }
+        .onDisappear { filePanel?.cancel(nil) }
+    }
+
+    private var confirmation: some View {
         VStack(alignment: .leading, spacing: AppTokens.inlineGap) {
             HStack(spacing: 6) {
                 Image(systemName: sharing ? "arrow.up.circle" : "hand.raised")
@@ -110,26 +133,19 @@ struct AIChatApprovalCard: View {
             }
             .buttonStyle(.bordered)
         }
-        .font(.callout).padding(AppTokens.rowGap)
-        .background(AppTokens.surfaceCard, in: .rect(cornerRadius: AppTokens.radiusPanel))
-        .overlay {
-            RoundedRectangle(cornerRadius: AppTokens.radiusPanel).strokeBorder(AppTokens.separator).allowsHitTesting(false)
-        }
-        .accessibilityElement(children: .contain).accessibilityIdentifier("aiChat.approval")
-        .onAppear { AccessibilityNotification.Announcement("等待确认，\(title)").post() }
-        // A second click belongs to the preceding decision, even when the next card appears in the same place.
-        .task(id: approval.id) {
-            ready = false
-            do { try await Task.sleep(for: .seconds(NSEvent.doubleClickInterval)) } catch { return }
-            ready = true
-        }
-        .onDisappear { filePanel?.cancel(nil) }
     }
 
     private var details: some View {
         let model = approval.model
         return VStack(alignment: .leading, spacing: 5) {
             if !sharing {
+                if let plan = approval.plan {
+                    AIChatConfigurationPreview(plan: plan) {
+                        if approval.selectionOnly && !plan.needsSelection && !plan.hasRisk {
+                            store.respond(to: approval, in: chat, allow: true)
+                        }
+                    }
+                }
                 if let query = approval.action.bitwardenQuery {
                     Text(verbatim: "搜索「\(query)」").fontWeight(.semibold)
                 }
@@ -151,7 +167,7 @@ struct AIChatApprovalCard: View {
                     .background(AppTokens.surfaceInset, in: .rect(cornerRadius: AppTokens.radiusControl))
                     .accessibilityIdentifier("aiChat.approval.preview")
             } else {
-                if tool != .openBitwarden {
+                if tool != .openBitwarden && store.service?.settings.chatPermissions.mode == .ask {
                     Text("发送结果给对话模型前，会另行请你确认。").foregroundStyle(.secondary)
                 }
                 if let error = approval.targetError {
@@ -212,6 +228,7 @@ struct AIChatApprovalCard: View {
                             Button {
                                 guard current, approval.choices?.contains(target) == true else { return }
                                 approval.target = target
+                                if approval.selectionOnly { store.respond(to: approval, in: chat, allow: true) }
                                 showingChoices = false
                             } label: {
                                 VStack(alignment: .leading, spacing: 4) {
@@ -261,8 +278,50 @@ struct AIChatToolHistory: View {
     let files: [UUID: URL]
     let chat: AIChatSession
     let replySequence: Int
+    let store: AIChatStore
+    @State private var expanded = false
 
     var body: some View {
+        let canCollapse = store.service?.settings.chatPermissions.mode == .automatic && records.allSatisfy {
+            $0.tool != .openBitwarden && $0.state == .completed && files[$0.id] == nil
+        }
+        VStack(alignment: .leading, spacing: AppTokens.inlineGap) {
+            if canCollapse || canUndo {
+                HStack(spacing: AppTokens.rowGap) {
+                    if canCollapse {
+                        Button {
+                            expanded.toggle()
+                        } label: {
+                            Label(expanded ? "收起详情" : "查看详情", systemImage: expanded ? "chevron.down" : "chevron.right")
+                        }.buttonStyle(.link).accessibilityIdentifier("aiChat.tools.details")
+                        Text(records.count == 1 ? records[0].tool.title + "完成" : "已完成 \(records.count) 项操作")
+                            .foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    if canUndo, let undo = chat.configUndo {
+                        Button("撤销", systemImage: "arrow.uturn.backward") { store.undoConfiguration(undo.recordID, in: chat) }
+                            .buttonStyle(.link).disabled(chat.info.isGenerating)
+                            .help("恢复最近一次修改的 \(undo.changes.count) 项常规配置，跳过后来更改的值")
+                            .accessibilityIdentifier("aiChat.tools.undo")
+                    }
+                }.font(.callout)
+            }
+            if !canCollapse || expanded { history }
+            if canCollapse && !expanded {
+                ForEach(records) { record in
+                    if let detail = chat.localResults[record.id] {
+                        Text(verbatim: detail).font(.callout).textSelection(.enabled)
+                    }
+                }
+            }
+        }
+    }
+
+    private var canUndo: Bool {
+        guard let id = chat.configUndo?.recordID else { return false }
+        return records.contains { $0.id == id }
+    }
+
+    private var history: some View {
         VStack(alignment: .leading, spacing: AppTokens.inlineGap) {
             ForEach(records) { record in
                 if record.id != records.first?.id { Divider() }
@@ -298,11 +357,15 @@ struct AIChatToolHistory: View {
                     if let summary = record.summary {
                         Text(verbatim: summary).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                     }
+                    if let detail = chat.localResults[record.id] {
+                        Text(verbatim: detail).textSelection(.enabled)
+                    }
                     if record.sharing != nil || files[record.id] != nil {
                         HStack(spacing: AppTokens.rowGap) {
                             if let sharing = record.sharing {
                                 switch sharing {
-                                case .pending: Label("等待确认是否发送", systemImage: "clock")
+                                case .pending:
+                                    if chat.approval?.preview != nil { Label("等待确认是否发送", systemImage: "clock") }
                                 case .permitted:
                                     Label(record.state == .failed ? "已允许发送失败摘要" : "已允许本次发送", systemImage: "checkmark.circle")
                                 case .withheld: Label("未向对话模型发送摘要", systemImage: "lock")

@@ -30,16 +30,38 @@ final class TerminalConnectionResource {
 }
 
 enum SSHConnectionManager {
+    struct PreparedConnection {
+        let arguments: [String]
+        let environment: [String: String]
+        let resource: TerminalConnectionResource
+    }
+
     static func configuration(
         server: Server,
         credential: SSHCredential?,
         jumpHost: Server?
     ) throws -> TerminalProcessConfiguration {
+        let connection = try prepare(server: server, credential: credential, jumpHost: jumpHost) {
+            try RunnerServerCredentialStore.password(for: $0)
+        }
+        return TerminalProcessConfiguration(
+            executable: "/usr/bin/ssh",
+            arguments: connection.arguments,
+            environment: connection.environment.map { "\($0.key)=\($0.value)" }.sorted(),
+            execName: "ssh",
+            currentDirectory: FileManager.default.homeDirectoryForCurrentUser.path,
+            resource: connection.resource
+        )
+    }
+
+    static func prepare(server: Server, credential: SSHCredential?, jumpHost: Server?, forProbe: Bool = false,
+                        password: @MainActor (UUID) throws -> String) throws -> PreparedConnection {
         var server = server
         server.host = server.host.trimmingCharacters(in: .whitespacesAndNewlines)
         server.user = server.user.trimmingCharacters(in: .whitespacesAndNewlines)
+        let timeout = forProbe ? min(server.connectionTimeout, 8) : server.connectionTimeout
         var arguments = [
-            "-o", "ConnectTimeout=\(max(1, server.connectionTimeout))",
+            "-o", "ConnectTimeout=\(max(1, timeout))",
             "-o", "StrictHostKeyChecking=accept-new",
             "-o", "ServerAliveInterval=\(max(0, server.keepAliveInterval))",
             "-p", String(server.port)
@@ -48,6 +70,12 @@ enum SSHConnectionManager {
         environment["TERM"] = "xterm-256color"
         environment["COLORTERM"] = "truecolor"
         environment["LANG"] = environment["LANG"] ?? "en_US.UTF-8"
+        if forProbe {
+            // Apply the same single-hop and forwarding checks as SFTP before preparing any credentials.
+            try SFTPJumpHost.validate(jumpHost.map { SFTPJumpHost(server: $0, credential: nil) }, for: server)
+            arguments += ["-o", credential?.authentication == .password ? "BatchMode=no" : "BatchMode=yes"]
+            environment["SSH_ASKPASS_REQUIRE"] = "never"
+        }
 
         var scopedURL: URL?
         var askPassURL: URL?
@@ -63,13 +91,18 @@ enum SSHConnectionManager {
                 if keyURL.startAccessingSecurityScopedResource() { scopedURL = keyURL }
                 arguments += ["-i", keyURL.path]
             case .password:
-                let password = try RunnerServerCredentialStore.password(for: server.id)
+                let password = try password(server.id)
                 let url = FileManager.default.temporaryDirectory
                     .appendingPathComponent("inchspace-terminal-askpass-\(UUID().uuidString).sh")
                 let escaped = password.replacingOccurrences(of: "'", with: "'\\''")
                 let script = "#!/bin/sh\nprintf '%s\\n' '\(escaped)'\n"
-                try Data(script.utf8).write(to: url, options: [.atomic, .completeFileProtection])
-                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+                do {
+                    try Data(script.utf8).write(to: url, options: [.atomic, .completeFileProtection])
+                    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+                } catch {
+                    try? FileManager.default.removeItem(at: url)
+                    throw error
+                }
                 askPassURL = url
                 environment["SSH_ASKPASS"] = url.path
                 environment["SSH_ASKPASS_REQUIRE"] = "force"
@@ -80,20 +113,22 @@ enum SSHConnectionManager {
             }
         }
 
-        if let jumpHost {
+        if let jumpHost, forProbe, credential?.authentication == .password {
+            // -J inherits the target's password helper. Isolate the noninteractive gateway
+            // login and allow only its own configured keys or agent to authenticate it.
+            let user = FileSyncTask.shellQuote(jumpHost.user.replacingOccurrences(of: "%", with: "%%"))
+            let host = FileSyncTask.shellQuote(jumpHost.host)
+            let proxy = "/usr/bin/env -u SSH_ASKPASS -u SSH_ASKPASS_REQUIRE /usr/bin/ssh -o BatchMode=yes"
+                + " -W '[%h]:%p' -p \(jumpHost.port) -l \(user) \(host)"
+            arguments += ["-o", "ProxyCommand=\(proxy)"]
+        } else if let jumpHost {
             arguments += ["-J", "\(jumpHost.user.trimmingCharacters(in: .whitespacesAndNewlines))@\(jumpHost.host.trimmingCharacters(in: .whitespacesAndNewlines)):\(jumpHost.port)"]
         }
         arguments.append("\(server.user)@\(server.host)")
 
-        let environmentList = environment
-            .map { "\($0.key)=\($0.value)" }
-            .sorted()
-        return TerminalProcessConfiguration(
-            executable: "/usr/bin/ssh",
+        return PreparedConnection(
             arguments: arguments,
-            environment: environmentList,
-            execName: "ssh",
-            currentDirectory: FileManager.default.homeDirectoryForCurrentUser.path,
+            environment: environment,
             resource: TerminalConnectionResource(securityScopedURL: scopedURL, temporaryURL: askPassURL)
         )
     }

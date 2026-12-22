@@ -120,6 +120,7 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     @Published private(set) var lastAIExitCode: Int?
     var onAskAISelection: ((String, UUID) -> Void)?
     var onReviewPane: ((UUID) -> Void)?
+    var onSSHFailure: (() -> Void)?
 
     private let configurationProvider: (String?) throws -> TerminalProcessConfiguration
     private weak var preferences: TerminalPreferences?
@@ -410,6 +411,8 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
                     // SwiftTerm's forkpty backend forwards the raw waitpid status.
                     let code = exitCode > 255 ? exitCode >> 8 : exitCode
                     pane.lastError = "SSH 进程已退出（代码 \(code)）。"
+                    // Other exit codes can come from the remote shell itself.
+                    if code == 255 { onSSHFailure?() }
                 }
                 scheduleReconnectIfNeeded(pane)
                 if wasConnected {
@@ -444,12 +447,14 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
                 resources.removeValue(forKey: pane.id)?.finish()
                 pane.connectionState = .error
                 pane.lastError = "无法启动终端进程。"
+                if kind.isRemote { onSSHFailure?() }
             }
         } catch {
             resources.removeValue(forKey: pane.id)?.finish()
             pane.connectionState = .error
             pane.lastError = error.localizedDescription
             pane.terminalView.feed(text: "\r\n\u{001B}[31m\(error.localizedDescription)\u{001B}[0m\r\n")
+            if kind.isRemote { onSSHFailure?() }
         }
         objectWillChange.send()
     }

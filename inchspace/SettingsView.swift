@@ -121,6 +121,7 @@ struct SettingsView: View {
                                 case .ai:
                                     Text("这里的模型服务供 AI 对话、终端助手和自动归档使用。")
                                         .font(.callout).foregroundStyle(.secondary).id("providers")
+                                    AIChatPermissionSettings(settings: terminalManager.aiSettings).id("assistantPermissions")
                                     TerminalAISettingsSection(settings: terminalManager.aiSettings)
                                 case .backup: ConfigurationBackupSettingsSection(repository: repository, preferences: visibilityController.preferences).id("backup")
                                 case .updates: UpdateSettingsSection(updateManager: updateManager).id("updates")

@@ -8,6 +8,7 @@ struct AIChatToolRun {
     let model: AIChatModel
     let tools: [AIChatTool]
     let executor: any AIChatToolExecuting
+    var question: String { chat.messages.dropLast().last?.content ?? "" }
 }
 
 extension AIChatStore {
@@ -27,7 +28,12 @@ extension AIChatStore {
         var exchanges: [TerminalAIProviderMessage] = []
         var ids = Set<String>()
         var performed = Set<AIChatToolAction>()
+        var completedReads = Set<AIChatToolAction>()
         let chat = run.chat, request = run.request
+        guard let permissions = service?.settings.chatPermissions else { throw AIChatToolError.unavailable }
+        let previous = chat.messages.last?.toolRecords ?? []
+        var updatedKeys = Set<String>()
+        var undoRequested = false
         // After four batches or eight calls, request a final answer without further functions.
         for round in 0...4 {
             try validate(run)
@@ -69,8 +75,10 @@ extension AIChatStore {
             // Validate the entire batch before the first permission or side effect.
             let actions = try calls.map { call in
                 let action = try AIChatToolAction(call: call, allowed: run.tools)
-                guard !call.id.isEmpty, call.id.utf8.count <= 256, ids.insert(call.id).inserted,
-                      performed.insert(action).inserted else { throw AIChatToolError.limit }
+                guard !call.id.isEmpty, call.id.utf8.count <= 256, ids.insert(call.id).inserted else { throw AIChatToolError.limit }
+                if action.tool.isOperation {
+                    guard performed.insert(action).inserted else { throw AIChatToolError.limit }
+                } else if !completedReads.insert(action).inserted { throw AIChatToolError.limit }
                 return action
             }
             // This request ends with a native card. Never replay the call, append a tool
@@ -80,27 +88,86 @@ extension AIChatStore {
                 try await presentBitwarden(lookup, run: run)
                 return
             }
-            let assistant = TerminalAIProviderMessage(role: "assistant", content: text, toolCalls: calls)
-            try context.reserve(Self.protocolCost(assistant))
-            exchanges.append(assistant)
+            // Multiple update calls in one model response form a single atomic plan and a single undo.
+            let changes = actions.filter { $0.tool == .updateSettings }.flatMap { $0.config?.items ?? [] }
+            undoRequested = undoRequested || actions.contains { $0.tool == .undoSettings }
+            if undoRequested && (!changes.isEmpty || !updatedKeys.isEmpty) { throw AIChatToolError.invalidCall }
+            var merged: AIChatToolAction?
+            if !changes.isEmpty {
+                guard changes.allSatisfy({ updatedKeys.insert($0.key).inserted }), updatedKeys.count <= 12 else { throw AIChatToolError.limit }
+                var arguments = actions.first { $0.tool == .updateSettings }?.config
+                arguments?.items = changes
+                merged = AIChatToolAction(tool: .updateSettings, config: arguments)
+            }
+            for action in actions {
+                if action.tool.isOperation, previous.contains(where: {
+                    $0.tool.isOperation && [.completed, .submitted, .interrupted, .running, .failed].contains($0.state)
+                }) { throw AIChatToolError.replay }
+                if action.tool.isOperation, AIChatPermissions.previewOnly(run.question) { throw AIChatToolError.previewOnly }
+                if action.tool.isConfiguration {
+                    guard let configuration else { throw AIChatToolError.unavailable }
+                    try configuration.validate(action.tool == .updateSettings ? merged ?? action : action, question: run.question)
+                }
+            }
+            if let first = actions.first, permissions.needsChoice(for: run.model) {
+                guard case .allow = try await consent(first, recordID: UUID(), setup: true, run: run),
+                      !permissions.needsChoice(for: run.model) else { throw CancellationError() }
+            }
+            let local = permissions.sharing(for: run.model) == .local
+            if !local {
+                let replay = try zip(calls, actions).map { call, action in
+                    try configuration?.sanitized(call, action: action) ?? call
+                }
+                let assistant = TerminalAIProviderMessage(role: "assistant", content: actions.contains { $0.tool.isConfiguration } ? "" : text,
+                                                          toolCalls: replay)
+                try context.reserve(Self.protocolCost(assistant))
+                exchanges.append(assistant)
+            }
             var batchIDs = Set<UUID>()
+            var edited = false
             for (call, action) in zip(calls, actions) {
-                let record = try await execute(action, run: run)
-                batchIDs.insert(record.id)
-                guard let summary = record.summary else { throw AIChatToolError.executionFailed }
-                let message = TerminalAIProviderMessage(role: "tool", content: summary, toolCallID: call.id)
-                try context.reserve(Self.protocolCost(message))
-                exchanges.append(message)
+                let summary: String
+                if action.tool == .updateSettings && edited {
+                    summary = "已合并到本批首项配置请求。"
+                } else {
+                    let combined = action.tool == .updateSettings ? merged ?? action : action
+                    let record = try await execute(combined, run: run)
+                    if record.tool.isOperation && record.state == .completed { completedReads.removeAll() }
+                    edited = edited || action.tool == .updateSettings
+                    batchIDs.insert(record.id)
+                    guard let result = record.summary else { throw AIChatToolError.executionFailed }
+                    summary = result
+                    if record.sharing == .withheld {
+                        showLocalResults(run, excluding: previous)
+                        return
+                    }
+                }
+                if !local {
+                    let message = TerminalAIProviderMessage(role: "tool", content: summary, toolCallID: call.id)
+                    try context.reserve(Self.protocolCost(message))
+                    exchanges.append(message)
+                }
             }
             try validate(run)
+            if local {
+                showLocalResults(run, excluding: previous)
+                return
+            }
             if context.trimmed { chat.messages[chat.messages.count - 1].historyTrimmed = true }
             guard let action = actions.last, let last = chat.messages.last?.toolRecords?.last,
                   batchIDs.contains(last.id) else { throw AIChatToolError.invalidCall }
-            // Later requests replay the whole protocol group. Show *all* results that will
-            // go out again, including ones approved only for the preceding request.
-            let preview = exchanges.filter { $0.role == "tool" }.map(\.content).joined(separator: "\n\n")
-            let decision = try await consent(action, recordID: last.id, preview: preview, run: run)
-            guard case .allow = decision else { throw CancellationError() }
+            // Revalidate all tool summaries being resent, including previously approved rounds.
+            let summaries = exchanges.filter { $0.role == "tool" }.map(\.content)
+            guard summaries.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 1024 && TerminalAISecretRedactor.redact($0) == $0 })
+            else { throw AIChatToolError.oversized }
+            switch permissions.sharing(for: run.model) {
+            case .ask:
+                let preview = summaries.joined(separator: "\n\n")
+                guard case .allow = try await consent(action, recordID: last.id, preview: preview, run: run)
+                else { throw CancellationError() }
+            case .local: throw CancellationError()
+            case .automatic: break
+            }
             try validate(run)
             let index = chat.messages.count - 1
             if var records = chat.messages[index].toolRecords {
@@ -139,15 +206,57 @@ extension AIChatStore {
         update(record, run: run)
     }
 
-    private func execute(_ action: AIChatToolAction, run: AIChatToolRun) async throws -> AIChatToolRecord {
+    func showLocalResults(_ run: AIChatToolRun, excluding previous: [AIChatToolRecord]) {
+        let chat = run.chat
+        guard run.request.matches(chat), let records = chat.messages.last?.toolRecords else { return }
+        let summaries = records.dropFirst(previous.count).compactMap { record -> String? in
+            guard let summary = record.summary else { return nil }
+            if record.state == .submitted { return "已提交，尚未核实完成。" + summary }
+            return summary
+        }
+        guard !summaries.isEmpty else { return }
+        run.request.pending = ""
+        chat.messages[chat.messages.count - 1].content = summaries.joined(separator: "\n\n")
+    }
+
+    func execute(_ action: AIChatToolAction, run: AIChatToolRun) async throws -> AIChatToolRecord {
         try validate(run)
+        guard let permissions = service?.settings.chatPermissions else { throw AIChatToolError.unavailable }
         var record = AIChatToolRecord(tool: action.tool)
-        update(record, run: run)
-        let decision = try await consent(action, recordID: record.id, run: run)
-        guard case .allow(let target) = decision else {
-            record.state = .denied
+        let tool = action.tool
+        var plan: AIConfigPlan?
+        if tool.isConfiguration {
+            guard let configuration else { throw AIChatToolError.unavailable }
+            plan = try configuration.plan(action, question: run.question, chat: run.chat, preflightValues: permissions.manages)
+        }
+        var choices: [AIChatToolTarget]?
+        var target: AIChatToolTarget?
+        if permissions.manages && ![.none, .app, .zip].contains(tool.resource) {
+            let available = try await run.executor.targets(for: tool)
+            try validate(run)
+            choices = available
+            let matches = available.filter { !$0.title.isEmpty && run.question.localizedCaseInsensitiveContains($0.title) }
+            if matches.count == 1 { target = matches[0] }
+            else if available.count == 1 && run.question.rangeOfCharacter(from: .init(charactersIn: "「」“”\"")) == nil {
+                target = available.first
+            }
+        }
+        let needsTarget = plan?.needsSelection == true || (target == nil && tool.resource != .none)
+        let review = plan?.unchanged != true && (plan?.hasRisk == true || configuration?.needsReview(action, question: run.question) == true)
+        let decision = permissions.decision(for: action, question: run.question, needsTarget: needsTarget, risk: review)
+        switch decision {
+        case .deny: throw AIChatToolError.previewOnly
+        case .execute: break
+        case .select, .confirm:
             update(record, run: run)
-            throw CancellationError()
+            let result = try await consent(action, recordID: record.id, plan: plan, selectionOnly: decision == .select,
+                                           choices: choices, target: target, run: run)
+            guard case .allow(let chosen) = result else {
+                record.state = .denied
+                update(record, run: run)
+                throw CancellationError()
+            }
+            target = chosen
         }
         guard target?.matches(action.tool) ?? (action.tool.resource == .none) else { throw AIChatToolError.staleTarget }
         record.state = .running
@@ -165,10 +274,22 @@ extension AIChatStore {
         }
         defer { timer.cancel() }
         do {
-            let output = try await run.executor.execute(action, target: target)
+            let output: AIChatToolOutput
+            if let plan, let configuration {
+                let result = try await configuration.apply(plan, action: action, chat: run.chat, recordID: record.id) {
+                    try self.validate(run)
+                }
+                guard run.request.matches(run.chat) else { throw CancellationError() }
+                if let detail = result.detail { run.chat.localResults[record.id] = TerminalAISecretRedactor.redact(detail) }
+                if result.localOnly { record.sharing = .withheld }
+                if result.failed { record.state = .failed }
+                output = .init(result.summary)
+            } else {
+                output = try await run.executor.execute(action, target: target)
+            }
             guard run.request.matches(run.chat) else { throw CancellationError() }
             guard !output.summary.isEmpty, output.summary.utf8.count <= 1024 else { throw AIChatToolError.oversized }
-            record.state = output.submitted ? .submitted : .completed
+            if record.state != .failed { record.state = output.submitted ? .submitted : .completed }
             record.summary = TerminalAISecretRedactor.redact(output.summary)
             if let file = output.file, action.tool == .zipClean { run.chat.files[record.id] = file }
         } catch is CancellationError { throw CancellationError() }
@@ -177,9 +298,9 @@ extension AIChatStore {
             record.state = .failed
             record.summary = safe.localizedDescription
         }
-        record.sharing = .pending
+        if record.sharing == nil { record.sharing = .pending }
         update(record, run: run)
-        try validate(run)
+        if record.sharing != .withheld { try validate(run) }
         return record
     }
 

@@ -1009,12 +1009,20 @@ final class ArchiveViewModel: ObservableObject {
     }
 
     /// Saves a new preference; the next run audits the whole structure under the changed convention.
+    func savePreference(_ text: String) async throws {
+        guard canInspectWorkspace, let service else { throw ArchiveError("请等待当前操作完成再修改整理偏好。") }
+        changingWorkspace = true
+        defer { changingWorkspace = false }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        try Task.checkCancellation()
+        try await service.setPreference(trimmed == ArchiveConvention.defaultPreference ? nil : trimmed)
+        state = await service.snapshot()
+    }
+
     func setPreference(_ text: String) async {
-        guard canInspectWorkspace, let service else { return }
+        guard canInspectWorkspace, service != nil else { return }
         do {
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            try await service.setPreference(trimmed == ArchiveConvention.defaultPreference ? nil : trimmed)
-            state = await service.snapshot()
+            try await savePreference(text)
             organize()
         } catch { activity = .failed(error.localizedDescription) }
     }

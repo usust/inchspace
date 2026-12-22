@@ -120,6 +120,24 @@ final class TerminalManagerTests: XCTestCase {
         XCTAssertNotNil(manager.sshCommand(for: copy))
     }
 
+    func testDuplicateSSHSessionReportsPreparationFailure() throws {
+        let (preferences, suiteName) = makePreferences()
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let manager = TerminalTestSupport.makeManager(preferences: preferences, testCase: self)
+        // The empty key path fails locally before launching SSH.
+        let key = SSHCredential(serverID: UUID(), authentication: .sshKey)
+        let server = Server(id: key.serverID, name: "Remote", host: "example.invalid", user: "test", credentialID: key.id)
+        let session = manager.openRemoteSession(server: server, credential: key, jumpHost: nil)
+        var failures = 0
+        session.onSSHFailure = { failures += 1 }
+        let copy = try XCTUnwrap(manager.duplicate(session))
+        defer { manager.close(copy) }
+        manager.close(session)
+        copy.startIfNeeded()
+        XCTAssertEqual(copy.connectionState, .error)
+        XCTAssertEqual(failures, 1)
+    }
+
     func testSFTPUsesOnlyTheCurrentSavedDirectServer() {
         let (preferences, _) = makePreferences()
         let manager = TerminalTestSupport.makeManager(preferences: preferences, testCase: self)
@@ -309,6 +327,8 @@ final class TerminalManagerTests: XCTestCase {
         preferences.automaticallyReconnect = true
         let session = makeSSHTestSession(preferences)
         defer { session.terminate() }
+        var failures = 0
+        session.onSSHFailure = { failures += 1 }
         let normal = session.activePane
         let normalView = normal.terminalView
         normal.startIfNeeded()
@@ -317,6 +337,7 @@ final class TerminalManagerTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(50))
         }
         XCTAssertEqual(normal.connectionState, .disconnected)
+        XCTAssertEqual(failures, 0)
 
         session.split(.vertical)
         let failed = session.activePane
@@ -328,6 +349,7 @@ final class TerminalManagerTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(50))
         }
         XCTAssertEqual(failed.lastError, "SSH 进程已退出（代码 255）。")
+        XCTAssertEqual(failures, 1)
         for _ in 0..<100 where failed.terminalView === failedView {
             try await Task.sleep(for: .milliseconds(50))
         }
@@ -335,6 +357,24 @@ final class TerminalManagerTests: XCTestCase {
         XCTAssertTrue(failed.isRunning)
         XCTAssertTrue(normal.terminalView === normalView)
         XCTAssertEqual(session.activePaneID, normal.id)
+    }
+
+    func testShellErrorsAndExplicitCloseDoNotReportSSHFailure() {
+        let (preferences, suiteName) = makePreferences()
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let remote = makeSSHTestSession(preferences)
+        remote.onSSHFailure = { XCTFail("远程命令失败或主动关闭不代表 SSH 连接失败") }
+        remote.startIfNeeded()
+        remote.processTerminated(source: remote.terminalView, exitCode: 1 << 8)
+        remote.terminate()
+        remote.processTerminated(source: remote.terminalView, exitCode: 255)
+
+        let local = TerminalSession(title: "Local", kind: .local(shell: "/bin/sh"), preferences: preferences) { _ in
+            throw CocoaError(.fileReadNoPermission)
+        }
+        local.onSSHFailure = { XCTFail("本机进程失败应与 SSH 无关") }
+        local.startIfNeeded()
+        local.processTerminated(source: local.terminalView, exitCode: 255)
     }
 
     func testRemountRestoresOnlyActiveTerminalAndRespectsEditing() async {

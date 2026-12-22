@@ -7,6 +7,7 @@ struct AIChatConversationView: View {
     let focusRequest: Int
     @State private var focused = true
     @State private var isComposing = false
+    @State private var choosingModel = false
     private struct QueryChoice {
         let question: String
         let model: AIChatModel?
@@ -67,10 +68,15 @@ struct AIChatConversationView: View {
                 composer(localLookup: localLookup, confirmLookup: confirmLookup)
                     .disabled(enteringCredentials).accessibilityHidden(enteringCredentials)
                     .frame(height: enteringCredentials ? 0 : nil).clipped()
-                if !available && !localLookup && !confirmLookup && chat.bitwardenLookup == nil {
+                if !localLookup && !confirmLookup && chat.bitwardenLookup == nil,
+                   let reason = store.service?.unavailableReason(for: store.model(for: chat)) {
                     HStack(spacing: 6) {
-                        Text(store.model(for: chat) == nil ? "向 AI 提问需选择模型，本机密码查询可直接使用。" : "服务配置已变更，请重新选择模型。")
-                            .foregroundStyle(.secondary)
+                        Text(reason).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        if settings.providerProfiles.contains(where: { AIChatModel(profile: $0) != nil }) {
+                            Button("选择模型") { choosingModel = true }
+                                .buttonStyle(.link).disabled(chat.toolsLocked)
+                                .accessibilityIdentifier("aiChat.reselectModel")
+                        }
                         Button("前往 AI 设置") { AIChatView.openSettings() }.buttonStyle(.link)
                     }.font(.callout)
                 }
@@ -116,7 +122,7 @@ struct AIChatConversationView: View {
                              isComposing: $isComposing, onSubmit: send, onCancel: { store.stop(chat) })
                 .padding(.horizontal, 6)
             HStack(spacing: AppTokens.inlineGap) {
-                AIChatModelPicker(store: store, chat: chat, settings: settings)
+                AIChatModelPicker(store: store, chat: chat, settings: settings, presented: $choosingModel)
                 AIChatAssistantToggle(chat: chat) { prompt in
                     guard !isComposing, !chat.info.isGenerating, chat.assistantEnabled else { return }
                     store.updateDraft(prompt + chat.info.draft, in: chat)

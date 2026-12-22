@@ -19,6 +19,10 @@ nonisolated enum AIChatTool: String, CaseIterable, Codable, Sendable {
     case launchpadSummary = "launchpad_summary", openFavorite = "open_favorite", codexSummary = "codex_chat_counts"
     case appLanguages = "app_languages", inspectionSummary = "app_check_summary"
     case openBitwarden = "open_bitwarden"
+    case findSettings = "find_settings", readSettings = "read_settings"
+    case updateSettings = "update_settings", undoSettings = "undo_settings"
+
+    var isConfiguration: Bool { [.findSettings, .readSettings, .updateSettings, .undoSettings].contains(self) }
 
     enum Resource: String {
         case none = "", task = "任务", server = "服务器", environment = "环境", zip = "ZIP"
@@ -60,16 +64,17 @@ nonisolated enum AIChatTool: String, CaseIterable, Codable, Sendable {
         case .appLanguages: .appLanguage
         case .inspectionSummary: .appRepair
         case .openBitwarden: .bitwarden
+        case .findSettings, .readSettings, .updateSettings, .undoSettings: .aiChat
         }
     }
 
     var isOperation: Bool {
         switch self {
-        case .tasks, .port, .environments, .terminals, .servers, .zipPreview, .syncStatus, .syncDetail,
+        case .findSettings, .readSettings, .tasks, .port, .environments, .terminals, .servers, .zipPreview, .syncStatus, .syncDetail,
              .archiveStatus, .archivePreview, .hostsSummary, .environmentSummary, .pathSummary, .sleepSettings,
              .portSummary, .pythonValidate, .taskDetail, .serviceSummary, .serverDetail, .remoteSummary, .xenSummary,
              .hotspotStatus, .translationStatus, .launchpadSummary, .codexSummary, .appLanguages, .inspectionSummary: false
-        case .openTerminal, .openPython, .connect, .startTask, .stopTask, .restartTask, .zipClean,
+        case .updateSettings, .undoSettings, .openTerminal, .openPython, .connect, .startTask, .stopTask, .restartTask, .zipClean,
              .syncDraft, .syncRun, .syncPause, .syncResume, .syncCancel, .archiveOrganize, .archivePause, .archiveCancel,
              .pauseTask, .resumeTask, .cancelTransfer, .translateImage, .openFavorite, .openBitwarden: true
         }
@@ -125,6 +130,10 @@ nonisolated enum AIChatTool: String, CaseIterable, Codable, Sendable {
         case .appLanguages: "查询应用支持的语言"
         case .inspectionSummary: "汇总应用修复检测记录"
         case .openBitwarden: "查询 Bitwarden 密码"
+        case .findSettings: "查找应用配置项"
+        case .readSettings: "读取应用配置"
+        case .updateSettings: "批量修改应用配置"
+        case .undoSettings: "撤销上次配置修改"
         }
     }
 
@@ -177,6 +186,10 @@ nonisolated enum AIChatTool: String, CaseIterable, Codable, Sendable {
         case .codexSummary: "统计本次使用期间 Codex 对话页面上次载入的归档和未归档数量，不读取对话内容。"
         case .appLanguages: "读取所选应用声明的本地化语言，不启动应用或更改语言偏好。"
         case .inspectionSummary: "查看应用修复页面最近一次检测的数量及异常计数，不扫描或修改应用。"
+        case .findSettings: "按模块名或关键词获取支持的字段、取值范围和类型。"
+        case .readSettings: "查询指定字段当前的配置。私密内容仅在本机显示。"
+        case .updateSettings: "一次提交所有相关修改，保存后自动核实。支持按字段恢复默认值。"
+        case .undoSettings: "撤销当前对话中上次可恢复的修改，跳过之后又被修改的字段。"
         case .openBitwarden: "自动查询并在对话中列出匹配的登录项。账号和密码仅在本机查看和复制，不会保存到聊天记录或发给模型。"
         }
     }
@@ -199,6 +212,10 @@ nonisolated enum AIChatTool: String, CaseIterable, Codable, Sendable {
         case .taskDetail: "查询我在运行中心选定任务的 CPU、内存占用和运行时间。"
         case .openPython: "打开终端并激活我选定的 Python 环境。"
         case .translateImage: "打开图片翻译，让我选择一张图片在本机翻译。"
+        case .findSettings: "有哪些桌宠设置可以调整？"
+        case .readSettings: "查看启动台的行列数和终端字号。"
+        case .updateSettings: "把启动台改为 4 行 6 列，终端字号调到 15，桌宠气泡停留 10 秒。"
+        case .undoSettings: "撤销刚才的配置修改。"
         case .openBitwarden: "GitHub 的密码是什么？"
         default: "请调用 inchspace 的「\(title)」工具。"
         }
@@ -207,14 +224,21 @@ nonisolated enum AIChatTool: String, CaseIterable, Codable, Sendable {
     var schema: AIChatToolSchema { schema(compact: false) }
 
     func schema(compact: Bool) -> AIChatToolSchema {
-        .init(name: rawValue, description: title, takesPort: self == .port, takesQuery: self == .openBitwarden, compact: compact)
+        let description: String = switch self {
+        case .findSettings: "按关键词查配置key和类型"
+        case .readSettings: "批量读取配置，target为对象原名"
+        case .updateSettings: "一次提交全部更改，每项填value或reset=true，target为对象原名"
+        default: title
+        }
+        return .init(name: rawValue, description: description, takesPort: self == .port,
+                     takesQuery: self == .openBitwarden || self == .findSettings, compact: compact)
     }
 }
 
 nonisolated struct AIChatToolSchema: Encodable, Sendable {
     private struct Function: Encodable, Sendable {
         let name: String
-        let description: String
+        let description: String?
         let parameters: Parameters?
     }
     private struct Parameters: Encodable, Sendable {
@@ -225,13 +249,37 @@ nonisolated struct AIChatToolSchema: Encodable, Sendable {
         }
         struct Query: Encodable, Sendable {
             let type = "string"
-            let description = "本次提问中的网站或应用名，勿传凭据"
+            let description: String?
             let minLength = 1
             let maxLength = 128
+        }
+        struct Entries: Encodable, Sendable {
+            struct Element: Encodable, Sendable {
+                struct Scalar: Encodable, Sendable { let type: [String] = ["string", "boolean", "number"] }
+                struct Fields: Encodable, Sendable {
+                    let key = ["type": "string"]
+                    let target = ["type": "string"]
+                    let value: Scalar?
+                    let reset: [String: String]?
+                }
+                let type = "object"
+                let properties: Fields
+                let required = ["key"]
+                let additionalProperties = false
+            }
+            let type = "array"
+            let minItems = 1
+            let maxItems = 12
+            let items: Element
+            init(write: Bool) {
+                items = .init(properties: .init(value: write ? .init() : nil, reset: write ? ["type": "boolean"] : nil))
+            }
         }
         struct Properties: Encodable, Sendable {
             let port: Port?
             let query: Query?
+            let fields: Entries?
+            let changes: Entries?
         }
         let type = "object"
         let properties: Properties
@@ -247,10 +295,15 @@ nonisolated struct AIChatToolSchema: Encodable, Sendable {
 
     init(name: String, description: String, takesPort: Bool, takesQuery: Bool = false, compact: Bool = false) {
         // Chat Completions defines an omitted parameters field as a zero-argument function.
-        let parameters = compact && !takesPort && !takesQuery ? nil : Parameters(
-            properties: .init(port: takesPort ? .init() : nil, query: takesQuery ? .init() : nil),
-            required: takesPort ? ["port"] : [])
-        function = Function(name: name, description: description, parameters: parameters)
+        let read = name == AIChatTool.readSettings.rawValue, write = name == AIChatTool.updateSettings.rawValue
+        let find = name == AIChatTool.findSettings.rawValue
+        let empty = !takesPort && !takesQuery && !read && !write
+        let parameters = compact && empty ? nil : Parameters(
+            properties: .init(port: takesPort ? .init() : nil,
+                              query: takesQuery ? .init(description: find ? nil : "本次提问中的网站或应用名，勿传凭据") : nil,
+                              fields: read ? .init(write: false) : nil, changes: write ? .init(write: true) : nil),
+            required: takesPort ? ["port"] : find ? ["query"] : read ? ["fields"] : write ? ["changes"] : [])
+        function = Function(name: name, description: compact && empty ? nil : description, parameters: parameters)
     }
 }
 
@@ -258,8 +311,10 @@ nonisolated struct AIChatToolAction: Hashable, Sendable {
     let tool: AIChatTool
     let port: Int?
     let bitwardenQuery: String?
+    let config: AIConfigArguments?
 
-    init(tool: AIChatTool, port: Int? = nil, bitwardenQuery: String? = nil) {
+    init(tool: AIChatTool, port: Int? = nil, bitwardenQuery: String? = nil, config: AIConfigArguments? = nil) {
+        self.config = config
         self.tool = tool
         self.port = port
         self.bitwardenQuery = bitwardenQuery
@@ -273,7 +328,9 @@ nonisolated struct AIChatToolAction: Hashable, Sendable {
         guard let tool = AIChatTool(rawValue: call.name), allowed.contains(tool),
               call.arguments.utf8.count <= 4096 else { throw AIChatToolError.invalidCall }
         let json = call.arguments
-        if tool == .port {
+        if tool.isConfiguration && tool != .undoSettings {
+            self.init(tool: tool, config: try AIConfigArguments(tool: tool, json: json))
+        } else if tool == .port {
             let pattern = #"\A[ \t\r\n]*\{[ \t\r\n]*"port"[ \t\r\n]*:[ \t\r\n]*[1-9][0-9]{0,4}[ \t\r\n]*\}[ \t\r\n]*\z"#
             guard json.range(of: pattern, options: .regularExpression) != nil,
                   let port = Int(json.filter(\.isNumber)), (1...65535).contains(port) else { throw AIChatToolError.invalidCall }
@@ -308,11 +365,16 @@ nonisolated struct AIChatToolOutput: Sendable {
     }
 }
 
-nonisolated enum AIChatToolError: LocalizedError {
+nonisolated enum AIChatToolError: LocalizedError, Equatable {
+    case previewOnly, replay
+    case invalidSetting(String, String)
     case staleTarget, unavailable, executionFailed, invalidCall, unsupported, insufficientContext, limit, timeout, oversized, invalidReply, incompleteReply
 
     var errorDescription: String? {
         switch self {
+        case .previewOnly: "没有明确的修改指令，未执行更改。请直接说明需要更改的配置和目标值。"
+        case .invalidSetting(let title, let hint): "\(title)的取值不符合要求，请使用\(hint)。本批配置未修改。"
+        case .replay: "此操作已执行或已提交，重试回答不会重复执行。请先核实结果。"
         case .staleTarget: "目标或状态已改变，请核实后重新选择。"
         case .unavailable: "此工具或目标暂不可用，请检查对应的应用模块。"
         case .executionFailed: "工具执行失败，请在对应的应用模块中检查。"
@@ -338,7 +400,7 @@ nonisolated struct AIChatToolRecord: Codable, Equatable, Identifiable, Sendable 
             case .waiting: "待确认"
             case .running: "执行中"
             case .completed: "已完成"
-            case .submitted: "已请求"
+            case .submitted: "已提交"
             case .failed: "失败"
             case .denied: "已拒绝"
             case .cancelled: "已取消"

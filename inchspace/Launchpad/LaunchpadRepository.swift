@@ -77,6 +77,29 @@ final class LaunchpadRepository: ObservableObject {
         return interactiveSnapshot ?? library
     }
 
+    /// Apply an edit through the normal setters, but report success only after the atomic save.
+    /// Preserve pending user edits and never interrupt a drag to commit a background request.
+    func saveEdit(_ change: () throws -> Void) throws {
+        guard hasReadableLocalData else { throw RepositoryError.unreadableLibrary }
+        guard interactiveSnapshot == nil else { throw RepositoryError.editInProgress }
+        let before = library
+        let hadPendingSave = pendingSaveTask != nil
+        do {
+            try change()
+            guard library != before else { return }
+            try persistence.save(library)
+            pendingSaveTask?.cancel()
+            pendingSaveTask = nil
+            persistenceError = nil
+        } catch {
+            pendingSaveTask?.cancel()
+            pendingSaveTask = nil
+            library = before
+            if hadPendingSave { scheduleSave() }
+            throw error
+        }
+    }
+
     func replaceConfiguration(_ replacement: LaunchpadLibrary) throws {
         pendingSaveTask?.cancel()
         pendingSaveTask = nil

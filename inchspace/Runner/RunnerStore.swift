@@ -28,7 +28,7 @@ final class RunnerStore: ObservableObject {
     private(set) var serviceAttempts: [String: UUID] = [:]
 
     private let persistence: RunnerPersistence
-    private var loadError: RunnerError?
+    private(set) var loadError: RunnerError?
     private let terminationGrace: Duration
     private let localServiceManager = LocalRunnerServiceManager()
     private var processes: [UUID: ManagedRunnerProcess] = [:]
@@ -212,6 +212,22 @@ final class RunnerStore: ObservableObject {
         do { try saveTask(task, editing: true) } catch { present(error) }
     }
 
+    /// A metadata edit must never register this app as a login item, even for a
+    /// task whose existing launch mode is `.login`. Keep its launch recipe intact.
+    func saveTaskMetadata(id: UUID, name: String, favorite: Bool, groupID: UUID?, port: Int?) throws {
+        guard !terminating, let index = tasks.firstIndex(where: { $0.id == id }),
+              !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              groupID == nil || taskGroups.contains(where: { $0.id == groupID }),
+              port.map({ (1...65535).contains($0) }) ?? true,
+              tasks[index].webURL == nil || tasks[index].port == port else { throw RunnerError.invalidTask }
+        var updated = library
+        updated.tasks[index].name = name
+        updated.tasks[index].isFavorite = favorite
+        updated.tasks[index].groupID = groupID
+        updated.tasks[index].port = port
+        try saveGrouping(updated)
+    }
+
     func delete(_ id: UUID) {
         guard snapshots[id]?.state != .running, snapshots[id]?.state != .paused else {
             present(RunnerError.processFailed("请先停止任务，再将它删除。"))
@@ -285,6 +301,15 @@ final class RunnerStore: ObservableObject {
             updated.tasks[index].groupID = nil
         }
         do { try saveGrouping(updated) } catch { present(error) }
+    }
+
+    func removeEmptyGroup(_ id: UUID) throws {
+        guard taskGroups.contains(where: { $0.id == id }), !tasks.contains(where: { $0.groupID == id }) else {
+            throw RunnerError.invalidGroup("请选择仍然存在的空分组。")
+        }
+        var updated = library
+        updated.taskGroups.removeAll { $0.id == id }
+        try saveGrouping(updated)
     }
 
     func moveTask(_ id: UUID, to groupID: UUID?) {

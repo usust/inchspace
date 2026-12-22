@@ -32,6 +32,7 @@ struct SettingsSearchEntry: Identifiable {
         .init(tab: .terminal, anchor: "appearance", title: "终端外观", terms: "主题 字体 字号 大小 行高 光标 闪烁 Shell Prompt 背景 颜色"),
         .init(tab: .terminal, anchor: "session", title: "终端会话", terms: "默认 Shell 启动目录 自定义目录 干净启动 分屏继承当前目录 回滚缓冲区 回滚行数"),
         .init(tab: .terminal, anchor: "interaction", title: "终端交互", terms: "自动重新连接远程终端 自动重连 选择后自动复制 关闭运行中终端前确认"),
+        .init(tab: .ai, anchor: "assistantPermissions", title: "智能助手权限", terms: "自动管理 每次询问 授权 工具 分享 撤销 AI 对话"),
         .init(tab: .ai, anchor: "providers", title: "AI 服务与模型", terms: "新增提供商 详情 模型 ID 服务类型 OpenAI Ollama DeepSeek API Key 密钥 Base URL 服务器地址"),
         .init(tab: .ai, anchor: "safety", title: "上下文与安全", terms: "终端上下文 最近输出 敏感信息遮盖 命令授权 命令执行"),
         .init(tab: .backup, anchor: "backup", title: "数据与备份", terms: "导入 导出 配置备份 选择模块 恢复 启动台 本机 布局 工具偏好"),

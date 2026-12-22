@@ -4,7 +4,7 @@ struct AIChatModelPicker: View {
     let store: AIChatStore
     let chat: AIChatSession
     @ObservedObject var settings: TerminalAISettings
-    @State private var presented = false
+    @Binding var presented: Bool
     @State private var hovered = false
     @State private var pending: AIChatModel?
 
@@ -53,7 +53,13 @@ struct AIChatModelPicker: View {
                     chat.inputError = AIChatError.unavailableModel.localizedDescription
                 }
             }
-            Button("另开空白对话") { store.newChat(model: destination) }
+            Button("另开空白对话") {
+                guard store.selected === chat, store.service?.isAvailable(destination) == true else {
+                    chat.inputError = AIChatError.unavailableModel.localizedDescription
+                    return
+                }
+                store.newChat(model: destination)
+            }
             Button("取消", role: .cancel) {}
         } message: { destination in
             Text("目标为 \(destination.label) · \(destination.name)\n\(destination.address)\n\n继续提问或重新生成时，将发送本次问题和预算内最近的完整问答（当前最多 \(chat.info.messageCount / 2) 轮）。另开对话不会携带任何历史。")

@@ -12,6 +12,11 @@ final class AIChatApproval: Identifiable {
     let action: AIChatToolAction
     let model: AIChatModel
     let preview: String?
+    var choosingPermissions = false
+    var manage = true
+    var share = true
+    var plan: AIConfigPlan?
+    var selectionOnly = false
     var target: AIChatToolTarget? {
         didSet { acknowledged = false }
     }
@@ -41,6 +46,8 @@ final class AIChatApproval: Identifiable {
     }
 
     var canApprove: Bool {
+        if choosingPermissions { return false }
+        if let plan { return !plan.needsSelection }
         if preview != nil { return true }
         guard acknowledgement == nil || acknowledged else { return false }
         if action.tool == .archiveOrganize {
@@ -77,6 +84,32 @@ extension AIChatStore {
     private func isCurrent(_ approval: AIChatApproval, in chat: AIChatSession) -> Bool {
         selected === chat && chat.approval === approval && chat.generation?.requestID == approval.requestID
             && chat.generation?.matches(chat) == true
+    }
+
+    func setPermissions(_ approval: AIChatApproval, in chat: AIChatSession, automatic: Bool) {
+        guard isCurrent(approval, in: chat), approval.choosingPermissions, let service,
+              service.isAvailable(approval.model), chat.info.model == approval.model else { return }
+        let permissions = service.settings.chatPermissions
+        guard permissions.needsChoice(for: approval.model) else {
+            respond(to: approval, in: chat, allow: false)
+            return
+        }
+        if automatic {
+            permissions.configure(manage: permissions.mode == .undecided ? approval.manage : permissions.manages,
+                                  share: approval.share, for: approval.model)
+        } else { permissions.askEveryTime() }
+    }
+
+    // A choice in Settings or in a second conversation also resolves the matching setup cards.
+    func resumePermissionChoices() {
+        guard let permissions = service?.settings.chatPermissions else { return }
+        for session in sessions {
+            guard let waiting = session.approval, waiting.choosingPermissions,
+                  !permissions.needsChoice(for: waiting.model) else { continue }
+            session.approval = nil
+            waiting.finish(.allow(nil))
+            session.generation?.setPetPhase(.thinking, in: session)
+        }
     }
 
     func respond(to approval: AIChatApproval, in chat: AIChatSession, allow: Bool) {
@@ -137,9 +170,16 @@ extension AIChatStore {
     }
 
     func consent(_ action: AIChatToolAction, recordID: UUID, preview: String? = nil,
+                 setup: Bool = false, plan: AIConfigPlan? = nil, selectionOnly: Bool = false,
+                 choices: [AIChatToolTarget]? = nil, target: AIChatToolTarget? = nil,
                  run: AIChatToolRun) async throws -> AIChatApproval.Decision {
         try validate(run)
         let card = AIChatApproval(request: run.request, recordID: recordID, action: action, model: run.model, preview: preview)
+        card.choosingPermissions = setup
+        card.plan = plan
+        card.selectionOnly = selectionOnly
+        card.choices = choices
+        card.target = target
         run.chat.approval = card
         run.request.setPetPhase(.waiting, in: run.chat)
         let decision = await card.wait(timeout: approvalTimeout)

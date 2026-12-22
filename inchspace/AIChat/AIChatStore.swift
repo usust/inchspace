@@ -15,7 +15,10 @@ final class AIChatSession: Identifiable {
     var isLoading: Bool { pageRequest != nil }
     var loadError: String?
     var inputError: String?
-    // Each session starts with the full catalog. Consent is still required for every model request to use a tool.
+    // Local selections and reversible changes are never persisted as model context.
+    var configUndo: AIConfigUndo?
+    var configTargets: [String: UUID] = [:]
+    var localResults: [UUID: String] = [:]
     var assistantEnabled = true {
         didSet { inputError = nil }
     }
@@ -82,6 +85,7 @@ final class AIChatStore {
     let database: AIChatPersistence
     let writes: AIChatWriteQueue
     let providerFactory: ProviderFactory?
+    var configuration: AIChatConfiguration?
     var toolExecutor: (any AIChatToolExecuting)?
     var toolTimeout: Duration = .seconds(60)
     var approvalTimeout: Duration = .seconds(300)
@@ -105,6 +109,14 @@ final class AIChatStore {
         startError = nil
         defer { starting = false }
         service = AIChatService(settings: settings)
+        settings.chatPermissions.onRevoke = { [weak self] destination in
+            guard let self else { return }
+            for chat in self.sessions where chat.generation?.usesTools == true {
+                if let destination, chat.info.model.map(AIChatPermissions.Destination.init) != destination { continue }
+                self.stop(chat)
+            }
+        }
+        settings.chatPermissions.onChoice = { [weak self] in self?.resumePermissionChoices() }
         do {
             let restored = try await database.restore()
             notice = await database.recoveryWarning
@@ -146,6 +158,7 @@ final class AIChatStore {
         guard selected !== chat, sessions.contains(where: { $0 === chat }) else { return }
         if let old = selected {
             old.bitwardenLookup = nil
+            old.localResults.removeAll()
             flushDraft(in: old)
             old.pageRequest = nil
             old.pendingJump = nil
@@ -238,6 +251,9 @@ final class AIChatStore {
         chat.approval = nil
         chat.bitwardenLookup = nil
         chat.files.removeAll()
+        chat.configUndo = nil
+        chat.localResults.removeAll()
+        chat.configTargets.removeAll()
         chat.generation?.displayTask?.cancel()
         chat.generation?.checkpoint?.cancel()
         chat.generation = nil

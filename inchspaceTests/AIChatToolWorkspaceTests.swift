@@ -77,6 +77,7 @@ final class AIChatToolWorkspaceTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         let settings = TerminalAISettings(defaults: defaults, keyStore: Keys())
         try settings.apply(.init(service: .ollama, baseURL: TerminalAIService.ollama.defaultBaseURL, model: "test"), apiKeyDraft: "")
+        settings.chatPermissions.askEveryTime()
         let store = AIChatStore(database: AIChatPersistence(fileURL: folder.appending(path: "chat.sqlite"))) { _ in Provider() }
         let executor = Executor()
         store.toolExecutor = executor
@@ -538,5 +539,58 @@ extension AIChatToolWorkspaceTests {
         XCTAssertNil(local.results)
         XCTAssertNil(board.string(forType: .string))
         XCTAssertEqual(local.phase, .locked)
+    }
+}
+
+extension AIChatToolWorkspaceTests {
+    func testOneClickOptInCompletesInitialRequestAndNextReadInCompactWindow() async throws {
+        let suite = "AIChatFirstChoice.\(UUID())"
+        let folder = URL.temporaryDirectory.appending(path: suite)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let settings = TerminalAISettings(defaults: defaults, keyStore: Keys())
+        try settings.apply(.init(service: .ollama, baseURL: TerminalAIService.ollama.defaultBaseURL, model: "test"), apiKeyDraft: "")
+        let store = AIChatStore(database: AIChatPersistence(fileURL: folder.appending(path: "chat.sqlite"))) { _ in Provider() }
+        let executor = Executor()
+        store.toolExecutor = executor
+        await store.start(settings: settings)
+        addTeardownBlock {
+            await store.prepareForTermination()
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let chat = try XCTUnwrap(store.selected)
+        let host = NSHostingController(rootView: AIChatView(store: store, settings: settings).defaultAppStorage(defaults))
+        let window = NSWindow(contentViewController: host)
+        window.isRestorable = false
+        window.isReleasedWhenClosed = false
+        window.setContentSize(NSSize(width: 540, height: 483))
+        window.orderBack(nil)
+        defer { window.close() }
+        try await wait { window.firstResponder is AIChatTextEditor.Editor }
+        store.updateDraft("帮我查询运行中心有多少个任务", in: chat)
+        store.send(chat)
+        try await wait { chat.approval?.choosingPermissions == true }
+        XCTAssertEqual(executor.reads, 0)
+        try await Task.sleep(for: .seconds(NSEvent.doubleClickInterval + 0.3))
+        let input = try XCTUnwrap(window.firstResponder as? AIChatTextEditor.Editor)
+        let rect = input.convert(input.visibleRect, to: nil)
+        let point = NSPoint(x: rect.maxX - 46, y: rect.maxY + 48)
+        func event(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                            windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1,
+                                            pressure: type == .leftMouseUp ? 0 : 1))
+        }
+        NSApp.postEvent(try event(.leftMouseUp), atStart: true)
+        window.sendEvent(try event(.leftMouseDown))
+        try await wait { !chat.info.isGenerating }
+        XCTAssertTrue(settings.chatPermissions.manages)
+        XCTAssertEqual(executor.reads, 1)
+        XCTAssertEqual(chat.messages.last?.toolRecords?.last?.sharing, .permitted)
+        store.updateDraft("现在呢？", in: chat)
+        store.send(chat)
+        try await wait { !chat.info.isGenerating || chat.approval != nil }
+        XCTAssertNil(chat.approval)
+        XCTAssertEqual(executor.reads, 2)
+        XCTAssertEqual(chat.messages.last?.state, .complete)
     }
 }

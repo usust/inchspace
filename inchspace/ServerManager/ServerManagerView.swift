@@ -84,13 +84,32 @@ struct ServerDetailPanel: View {
 
 struct ServerStatusLabel: View {
     let status: ServerStatus
-    var body: some View { AppStatusBadge(status.availability.title, severity: severity, symbol: status.availability == .offline ? "wifi.slash" : nil) }
+    var body: some View {
+        if let checkedAt = status.checkedAt, let expires = status.expiresAt {
+            TimelineView(.explicit([checkedAt, expires])) { context in
+                // An already expired snapshot can first render at its original timeline entry.
+                if status.isStale(at: max(context.date, .now)) {
+                    AppStatusBadge("待复检", severity: .unknown, symbol: "clock")
+                } else {
+                    badge
+                }
+            }
+            .help("上次检测 · \(checkedAt.formatted()) · \(status.availability.title)")
+        } else {
+            badge
+        }
+    }
+
+    private var badge: some View {
+        AppStatusBadge(status.availability.title, severity: severity, symbol: status.availability == .offline ? "wifi.slash" : nil)
+    }
+
     private var severity: AppSeverity {
         switch status.availability {
         case .online: .success
         case .checking: .inProgress
         case .offline: .neutral
-        case .error: .error
+        case .connectionFailed, .error: .error
         case .unknown: .unknown
         }
     }

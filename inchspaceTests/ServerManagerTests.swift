@@ -535,6 +535,77 @@ final class ServerManagerTests: XCTestCase {
         try? FileManager.default.removeItem(at: fileURL)
     }
 
+    func testTerminalFailureClearsMetricsAndSupersedesAnInFlightSuccess() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let persistence = ServerPersistence(fileURL: root.appending(path: "servers.json"))
+        let credential = SSHCredential(serverID: UUID(), authentication: .agent)
+        let server = Server(id: credential.serverID, name: "主机", host: "test.invalid", user: "dev", credentialID: credential.id)
+        try persistence.save(ServerLibrary(servers: [server], credentials: [credential]))
+        var beforeSSHReturns: (() -> Void)?
+        let manager = ServerManager(persistence: persistence, runProbe: { executable, _, _ in
+            if executable == "/usr/bin/nc" { return ProcessResult(status: 0, output: "") }
+            beforeSSHReturns?()
+            return ProcessResult(status: 0, output: "__INCHSPACE_OS__|Linux|ubuntu|debian\n__INCHSPACE_METRICS__|12|34|56")
+        })
+        await manager.refreshStatus(for: server)
+        XCTAssertEqual(manager.statuses[server.id]?.cpuPercent, 12)
+        let failure = try XCTUnwrap(manager.terminalFailureHandler(for: server))
+        failure()
+        let failed = try XCTUnwrap(manager.statuses[server.id])
+        XCTAssertEqual(failed.availability, .connectionFailed)
+        XCTAssertNil(failed.cpuPercent)
+        XCTAssertNil(failed.memoryPercent)
+        XCTAssertNil(failed.diskPercent)
+        beforeSSHReturns = failure
+        await manager.refreshStatus(for: server)
+        XCTAssertEqual(manager.statuses[server.id]?.availability, .connectionFailed)
+        beforeSSHReturns = nil
+        await manager.refreshStatus(for: server)
+        XCTAssertEqual(manager.statuses[server.id]?.availability, .online)
+    }
+
+    func testChangedCredentialsOrJumpHostInvalidatePendingChecksAndTerminalCallbacks() async throws {
+        enum Change: CaseIterable { case credential, editGateway, deleteGateway }
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let persistence = ServerPersistence(fileURL: root.appending(path: "servers.json"))
+        let store = SSHCredentialStore(storedPassword: { _ in nil })
+        for change in Change.allCases {
+            var credential = SSHCredential(serverID: UUID(), authentication: .agent)
+            let jump = SSHCredential(serverID: UUID(), authentication: .agent)
+            var gateway = Server(id: jump.serverID, name: "跳板", host: "jump.invalid", user: "dev", credentialID: jump.id)
+            let server = Server(id: credential.serverID, name: "主机", host: "test.invalid", user: "dev",
+                                credentialID: credential.id, jumpHostID: gateway.id)
+            try persistence.save(ServerLibrary(servers: [gateway, server], credentials: [jump, credential]))
+            var beforeSSHReturns: (() -> Void)?
+            let manager = ServerManager(persistence: persistence, credentialStore: store, runProbe: { executable, arguments, _ in
+                XCTAssertEqual(executable, "/usr/bin/ssh")
+                XCTAssertTrue(arguments.contains("-J"))
+                XCTAssertTrue(arguments.contains(gateway.endpoint))
+                beforeSSHReturns?()
+                return ProcessResult(status: 0, output: "__INCHSPACE_OS__|Linux|ubuntu|debian")
+            })
+            let failure = try XCTUnwrap(manager.terminalFailureHandler(for: server))
+            beforeSSHReturns = { [weak manager] in
+                switch change {
+                case .credential:
+                    credential.authentication = .password
+                    manager?.update(server, credential: credential, password: nil)
+                case .editGateway:
+                    gateway.host = "changed.invalid"
+                    manager?.update(gateway, credential: jump, password: nil)
+                case .deleteGateway: manager?.delete(gateway)
+                }
+            }
+            await manager.refreshStatus(for: server)
+            XCTAssertNil(manager.presentedError)
+            XCTAssertNil(manager.statuses[server.id], "\(change)")
+            failure()
+            XCTAssertNil(manager.statuses[server.id], "\(change)")
+        }
+    }
+
     func testCommonRemoteSystemsAreDetectedFromProbeValues() {
         XCTAssertEqual(ServerManager.detectSystem(kernel: "Linux", identifier: "ubuntu", like: "debian"), .ubuntu)
         XCTAssertEqual(ServerManager.detectSystem(kernel: "Linux", identifier: "rocky", like: "rhel,centos,fedora"), .rockyLinux)

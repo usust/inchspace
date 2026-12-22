@@ -229,8 +229,8 @@ final class AIChatToolExecutor: AIChatToolExecuting {
         guard target?.matches(action.tool) ?? (action.tool.resource == .none) else { throw AIChatToolError.staleTarget }
         guard action.tool == .port || action.port == nil, action.bitwardenQuery == nil else { throw AIChatToolError.invalidCall }
         switch action.tool {
-        case .openBitwarden:
-            // Only the approved local card handles this tool. It has no shareable output.
+        case .findSettings, .readSettings, .updateSettings, .undoSettings, .openBitwarden:
+            // These require conversation-local state and run through AIChatStore.
             throw AIChatToolError.invalidCall
         case .syncStatus, .syncDetail, .syncRun, .syncPause, .syncResume, .syncCancel:
             guard let sync else { throw AIChatToolError.unavailable }

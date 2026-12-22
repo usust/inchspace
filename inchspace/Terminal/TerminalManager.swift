@@ -133,7 +133,10 @@ final class TerminalManager: ObservableObject {
 
     @discardableResult func duplicate(_ session: TerminalSession) -> TerminalSession? {
         switch launchConfigurations[session.id] {
-        case let .ssh(server, credential, jump): return openRemoteSession(server: server, credential: credential, jumpHost: jump)
+        case let .ssh(server, credential, jump):
+            let copy = openRemoteSession(server: server, credential: credential, jumpHost: jump)
+            copy.onSSHFailure = session.onSSHFailure
+            return copy
         case let .local(directory, shell, python):
             return makeLocalSession(directory: session.workingDirectory ?? directory, selects: true, pythonEnvironment: python, requestedShell: shell)
         case nil: return nil

@@ -121,6 +121,7 @@ enum ServerAvailability: String, Codable, Sendable {
     case checking
     case online
     case offline
+    case connectionFailed
     case error
 
     var title: String {
@@ -129,18 +130,28 @@ enum ServerAvailability: String, Codable, Sendable {
         case .checking: "检测中"
         case .online: "在线"
         case .offline: "离线"
+        case .connectionFailed: "连接失败"
         case .error: "检测失败"
         }
     }
 }
 
 struct ServerStatus: Sendable {
+    static let refreshInterval: TimeInterval = 5 * 60
+
     var availability: ServerAvailability = .unknown
     var detectedSystem: ServerSystemIdentity?
     var cpuPercent: Double?
     var memoryPercent: Double?
     var diskPercent: Double?
     var checkedAt: Date?
+
+    var expiresAt: Date? { checkedAt?.addingTimeInterval(Self.refreshInterval) }
+
+    func isStale(at date: Date) -> Bool {
+        guard let expiresAt else { return false }
+        return date >= expiresAt
+    }
 }
 
 enum ServerSystemIdentity: String, Codable, Sendable, Hashable {

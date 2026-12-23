@@ -3,6 +3,29 @@
     <channel>
         <title>inchspace</title>
         <item>
+            <title>0.0.25</title>
+            <pubDate>Wed, 23 Dec 2026 08:14:20 +0800</pubDate>
+            <link>https://github.com/usust/inchspace</link>
+            <sparkle:version>25</sparkle:version>
+            <sparkle:shortVersionString>0.0.25</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>26.5</sparkle:minimumSystemVersion>
+            <description sparkle:format="markdown"><![CDATA[# inchspace 0.0.25
+
+**智能助手权限有变化。** 升级前的单次同意不会转为长期授权。首次需要授权时，可保留「每次询问」，也可分别允许助手自动查询和修改常规配置、向所选服务发送必要的脱敏结果。授权跨对话和重启保留，可在「设置 → AI → 智能助手权限」撤销。运行命令、恢复同步、切换 AI 服务等操作仍需确认。
+
+- 「AI 对话」现有 52 项工具。可直接要求助手调整启动台布局、终端字号等设置。在原对话中点「撤销」可恢复最近一批可撤销的修改，之后改过的值会跳过。退出应用后撤销记录会清除。
+- 「项目工作区」支持用现有项目作模板、调整启动顺序、对比两个项目的关联和启动设置。打开「资源引用」可查看哪些项目共用了同一项资源。
+- 「运行中心」支持按名称、分组或端口搜索任务，查看日志上下文、失败记录和耗时趋势。两次运行都保留了输出时，可逐处对比差异。终端可查找已打开的标签页。服务器状态会区分「连接失败」和「离线」，过期结果标为「待复检」。
+- 「文件同步」可按目录核对预览中的覆盖和删除项，估算传输用时，并跨历史版本查找旧文件。「自动归档」可在「整理记录」中核对并撤销整批操作。遇到冲突时会停止，已完成的撤销会保留，下次只列出剩余操作。
+- 新增「本机目录对比」，可查看两侧独有文件、容量变化和跳过原因。对比依据是路径、类型、大小和修改时间，属性相同的文件仍可能有不同内容。
+- 新增 PDF 页面尺寸检查、文本文件编码检查、图片二维码读取器和图片元数据检查。可在本机查找混用纸张的页面、定位无效字节、读取多个二维码，或检查图片中是否含有定位等信息。
+- 「开发工具箱」新增文本对比与检查、列表运算、表格转 JSON、逐行 JSON、配色检查、Cron 预览、跨时区排期和网址参数核对等功能。「Python 环境」可在 Python 3.8 及以上版本中对比包版本、生成和核对固定版本清单。
+- 新增「工作日计算器」和「传输用时估算」。节假日和调休需自行设置。「睡眠配置」可临时阻止系统因闲置而睡眠，屏幕仍可休眠。
+- 可在「设置 → 数据与备份」只读对比两份备份共有的分区，在「帮助 → 键盘快捷键」搜索操作和组合键。启动台可集中查看已知不可用的收藏并重新定位。
+]]></description>
+            <enclosure url="https://github.com/usust/inchspace/releases/download/v0.0.25/inchspace-0.0.25.dmg" length="43162763" type="application/octet-stream" sparkle:edSignature="gX++GIjLsgbQELDmfWucFn1lvZBKifyE/4mHDuJjHMPw1S+IThYKXsOGHa9Kp+2uyOnmv8SChO/kxDOpfb0hBA=="/>
+        </item>
+        <item>
             <title>0.0.24</title>
             <pubDate>Tue, 22 Dec 2026 19:14:35 +0800</pubDate>
             <link>https://github.com/usust/inchspace</link>
@@ -44,22 +67,6 @@
 - 「睡眠配置」可设置屏幕保护程序的启动时间。屏幕可能在屏保启动前休眠时，应用会提示你调整设置。
 ]]></description>
             <enclosure url="https://github.com/usust/inchspace/releases/download/v0.0.23/inchspace-0.0.23.dmg" length="35637835" type="application/octet-stream" sparkle:edSignature="xpL/AR4Z2ZDELE1xkg93JLUthsJ1yaTrrPK5poXwbynehaWCFEkF0sIbDpLL6oY4qRrBJuU+eqVV220uuZaJCg=="/>
-        </item>
-        <item>
-            <title>0.0.22</title>
-            <pubDate>Wed, 16 Dec 2026 21:07:31 +0800</pubDate>
-            <link>https://github.com/usust/inchspace</link>
-            <sparkle:version>22</sparkle:version>
-            <sparkle:shortVersionString>0.0.22</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>26.5</sparkle:minimumSystemVersion>
-            <description sparkle:format="markdown"><![CDATA[# inchspace 0.0.22
-
-- 改进「AI 对话」对 Krill 等接口的兼容性。查询运行中心任务数量、休眠设置等信息时，助手能识别更多流式工具请求格式。每次调用仍需确认，接口在结尾重复返回的同一请求只会执行一次。
-- 当模型首次回复无效时，助手会提示本次未执行工具。若工具已执行但回答中断，可先查看工具记录，避免重复操作。
-- 运行中心的任务卡片新增「重启任务」按钮。点击「重启任务」或「停止任务」会立即执行，删除任务仍需确认。
-- 修复内置终端在干净启动时可能找不到 Homebrew 命令的问题，保留已有 PATH 的优先顺序。需要加载 nvm 等工具时，可关闭「干净启动新会话」并新建终端会话。
-]]></description>
-            <enclosure url="https://github.com/usust/inchspace/releases/download/v0.0.22/inchspace-0.0.22.dmg" length="20233608" type="application/octet-stream" sparkle:edSignature="LxOHa2ZxUkr8Km1UIcYMkXPJ2mey4M8x6kzWj/2QKcsLamWXI0zEpqdO6tDP+FqhXIYd4UMbTqPy4higU0vGBg=="/>
         </item>
     </channel>
 </rss>

@@ -16,6 +16,7 @@ struct HostsView: WorkspacePage {
     @SceneStorage("hosts.columns") private var columns = TableColumnCustomization<HostEntry>()
     @State private var sortOrder = [KeyPathComparator(\HostEntry.lineIndex)]
     @State private var confirmsRestore = false
+    @State private var showsMappingReview = false
 
     private var selected: [HostEntry] {
         let ids = selection
@@ -50,6 +51,9 @@ struct HostsView: WorkspacePage {
         .appCommands {
             AppCommand("搜索 Hosts", key: "f", modifiers: .command) { searchRequest += 1 }
             if !model.isSaving {
+                if model.hasLoaded {
+                    AppCommand("复核 Hosts 重复与多地址…") { showsMappingReview = true }
+                }
                 AppCommand("新建映射", key: "n", modifiers: .command, action: newEntry)
                 AppCommand("刷新 Hosts", key: "r", modifiers: .command, action: reload)
                 AppCommand("从剪贴板导入 Hosts 映射…") { importRows(file: false) }
@@ -69,6 +73,10 @@ struct HostsView: WorkspacePage {
             HostEditorSheet(draft: draft, model: model)
         }
         .sheet(isPresented: $model.showsRaw) { rawSheet }
+        .sheet(isPresented: $showsMappingReview) {
+            let revision = model.isSaving ? nil : model.reviewRevision
+            HostsMappingReviewView(document: revision == nil ? nil : model.document).id(revision)
+        }
         .sheet(isPresented: $model.showsBackups) { backupsSheet }
         .confirmationDialog("删除 \(model.deletion.count) 条 Hosts 映射？", isPresented: Binding(get: { !model.deletion.isEmpty }, set: { if !$0 { model.deletion = [] } }), titleVisibility: .visible, presenting: model.deletion) { rows in
             Button("删除映射", role: .destructive) { apply(.delete, to: rows) }
@@ -102,6 +110,8 @@ struct HostsView: WorkspacePage {
             Button("刷新", systemImage: "arrow.clockwise", action: reload).disabled(model.isSaving)
                 .help(model.isSaving ? "正在写入 Hosts" : "重新读取 Hosts")
             Button("查看原始 Hosts", systemImage: "doc.plaintext") { model.showsRaw = true }
+            Button("复核重复与多地址…", systemImage: "list.bullet.rectangle") { showsMappingReview = true }
+                .disabled(!model.hasLoaded || model.isSaving)
             Button("查看与恢复备份", systemImage: "clock.arrow.circlepath", action: model.loadBackups).disabled(model.isSaving)
                 .help(model.isSaving ? "正在写入 Hosts" : "查看已保存的备份")
             Divider()

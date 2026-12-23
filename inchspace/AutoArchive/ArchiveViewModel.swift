@@ -174,8 +174,14 @@ final class ArchiveViewModel: ObservableObject {
     }
 
     @Published private(set) var state = ArchiveState() {
-        didSet { workspaceRevision = UUID(); rebuildEntries() }
+        didSet {
+            workspaceRevision = UUID()
+            batches = ArchiveBatchUndo.batches(in: state)
+            rebuildEntries()
+        }
     }
+    private(set) var batches: [ArchiveBatchUndo] = []
+    @Published private var activeBatchReview: ArchiveBatchUndoRequest?
     @Published private(set) var isReady = false
     @Published private(set) var loadError: String?
     @Published var onboardingStep: ArchiveOnboardingStep = .welcome
@@ -200,7 +206,7 @@ final class ArchiveViewModel: ObservableObject {
     @Published var pendingAction: ArchiveBatchRequest?
     @Published private(set) var listingReady = false
     let batch = AppBatchOperation<String>()
-    private var editingFiles = false
+    @Published private var editingFiles = false
     /// The folder the browser shows, relative to the workspace; empty for the workspace itself.
     @Published private(set) var browserFolder = ""
     /// What is in `browserFolder` right now, read from disk.
@@ -246,7 +252,9 @@ final class ArchiveViewModel: ObservableObject {
     }
     var canOrganize: Bool { hasArchiveConsent && workspaceScope != nil && isModelConfigured }
     var canCancelRun: Bool { runTask?.isCancelled == false }
-    var canInspectWorkspace: Bool {
+    var isReviewingBatch: Bool { activeBatchReview != nil }
+    var canInspectWorkspace: Bool { !isReviewingBatch && workspaceIsIdle }
+    private var workspaceIsIdle: Bool {
         if case .working = activity { return false }
         return isReady && !changingWorkspace && !isRunning && !editingFiles && !batch.running && pendingAction == nil
     }
@@ -272,15 +280,6 @@ final class ArchiveViewModel: ObservableObject {
     var screen: ArchiveScreen {
         guard isReady else { return .loading }
         return workspace != nil && isOnboarded ? .dashboard : .onboarding
-    }
-
-    /// Completed batches that still have something to undo, newest first.
-    var batches: [ArchiveAIPlan] {
-        guard let workspace else { return [] }
-        return (state.ai?.plans ?? []).filter { plan in
-            plan.files.contains { $0.status == .complete && ArchiveFileSystem.contains($0.destination, in: workspace.url) } ||
-            plan.directories.contains { $0.status == .complete && $0.rootID == workspace.id.uuidString }
-        }.sorted { $0.createdAt > $1.createdAt }
     }
 
     /// Organizing is done by the model only; without a working connection nothing starts.
@@ -493,7 +492,7 @@ final class ArchiveViewModel: ObservableObject {
     }
 
     func organize() {
-        guard !batch.running, !editingFiles, !changingWorkspace, hasArchiveConsent, workspaceScope != nil else { return }
+        guard !isReviewingBatch, !batch.running, !editingFiles, !changingWorkspace, hasArchiveConsent, workspaceScope != nil else { return }
         guard runTask == nil, let service else { rerunRequested = runTask != nil; return }
         guard let autopilot = try? configuredAutopilot(service) else { objectWillChange.send(); return }
         beginRun(autopilot)
@@ -876,9 +875,20 @@ final class ArchiveViewModel: ObservableObject {
 
     func cancelRun() { runTask?.cancel() }
 
-    private func folderChanged() {
+    func folderChanged() {
         guard isWatching else { return }
-        if runTask != nil { rerunRequested = true } else { organize() }
+        if isReviewingBatch {
+            // Keep monitoring without mutating the workspace under the review sheet.
+            // An event invalidates the confirmation and queues just one fresh pass.
+            guard !rerunRequested else { return }
+            objectWillChange.send()
+            workspaceRevision = UUID()
+            rerunRequested = true
+        } else if runTask != nil {
+            rerunRequested = true
+        } else {
+            organize()
+        }
     }
 
     func setWatching(_ enabled: Bool) {
@@ -902,46 +912,88 @@ final class ArchiveViewModel: ObservableObject {
 
     // MARK: Undo and reset
 
-    func undo(_ plan: ArchiveAIPlan) async {
-        guard canInspectWorkspace, let service else { return }
+    func reviewBatch(_ batch: ArchiveBatchUndo) -> ArchiveBatchUndoRequest? {
+        guard canInspectWorkspace, let scope = workspaceScope, scope.configuration == state.configuration,
+              batch.issue == nil, !batch.actions.isEmpty, batches.contains(batch) else { return nil }
+        let request = ArchiveBatchUndoRequest(batch: batch, scope: scope, revision: workspaceRevision)
+        activeBatchReview = request
+        return request
+    }
+
+    func canConfirmBatch(_ request: ArchiveBatchUndoRequest) -> Bool {
+        activeBatchReview == request && workspaceIsIdle && workspaceRevision == request.revision &&
+        workspaceScope == request.scope && batches.contains(request.batch)
+    }
+
+    func cancelBatchReview(_ request: ArchiveBatchUndoRequest) {
+        guard activeBatchReview?.id == request.id else { return }
+        activeBatchReview = nil
+        guard rerunRequested else { return }
+        rerunRequested = false
+        if isWatching, workspaceScope == request.scope, canOrganize, canInspectWorkspace { organize() }
+    }
+
+    func confirmBatch(_ request: ArchiveBatchUndoRequest) async {
+        guard canConfirmBatch(request), let service, !Task.isCancelled else {
+            cancelBatchReview(request)
+            return
+        }
+        // Consume the confirmation and reserve the workspace before the first actor hop.
+        editingFiles = true
+        activeBatchReview = nil
         let wasWatching = isWatching
-        stopWatching()
-        activity = .working("正在撤销…")
-        defer { if wasWatching { startWatching() } }
-        do {
-            for operation in plan.files.reversed() where operation.status == .complete {
-                try await undoOperation(operation, service: service)
+        if wasWatching { stopWatching() }
+        activity = .working("正在撤销这批整理…")
+        defer {
+            editingFiles = false
+            if wasWatching, defaults.bool(forKey: Keys.watching), workspaceScope == request.scope, canOrganize {
+                let outcome = activity
+                startWatching()
+                if !isWatching, case .failed(let undoError) = outcome, case .failed(let watchError) = activity {
+                    activity = .failed(undoError + "\n" + watchError)
+                }
             }
-            for operation in plan.directories.reversed() where operation.status == .complete {
-                try await service.undoAIDirectory(planID: plan.id, operationID: operation.id)
-            }
+        }
+        let (completed, failure) = await service.undoReviewedBatch(request)
+        let latest = await service.snapshot()
+        guard latest.configuration == request.scope.configuration, workspaceScope == request.scope,
+              await isCurrentWorkspace(request.scope) else {
+            workspaceScope = nil
+            activity = .failed("整理目录或授权已变化，请重新选择文件夹并核对整理记录。")
+            return
+        }
+        if !completed.isEmpty { fileActivity.removeAll { item in completed.contains { $0.affects(item) } } }
+        state = latest
+        if let failure {
+            let detail = completed.isEmpty ? "" : "已撤销 \(completed.count) 项，已完成的更改会保留。"
+            activity = .failed("已停止撤销。\(detail)\(failure)")
+        } else {
             activity = .idle
-        } catch { activity = .failed(error.localizedDescription) }
-        fileActivity.removeAll { item in plan.files.contains { $0.source.path == item.path || $0.destination.path == (item.record?.path ?? item.path) } }
-        state = await service.snapshot()
+        }
     }
 
     /// Puts one file back where it was, leaving the rest of its batch alone.
     func undoFile(_ entry: ArchiveFileEntry) async {
-        guard !batch.running, !isRunning, let operation = undoableOperation(for: entry) else { return }
+        guard canInspectWorkspace, let operation = undoableOperation(for: entry) else { return }
         do { try await changeFile(.undo, path: entry.path); selectedPath = operation.source.path }
         catch { activity = .failed(error.localizedDescription) }
     }
 
     func request(_ action: ArchiveBatchAction, paths: Set<String>) {
         let rows = visibleItems.filter { paths.contains($0.path) }
-        guard !rows.isEmpty, !isRunning, !batch.running, !editingFiles else { return }
+        guard !rows.isEmpty, canInspectWorkspace else { return }
         pendingAction = ArchiveBatchRequest(action: action, rows: rows)
     }
 
     func apply(_ request: ArchiveBatchRequest) {
+        guard !isReviewingBatch, !editingFiles, !changingWorkspace, !isRunning else { return }
         batch.run(ids: request.rows.map(\.path), title: request.action.title, operation: { path in
             try await self.changeFile(request.action, path: path)
         }, completion: { self.selectedPaths.subtract($0) })
     }
 
     private func changeFile(_ action: ArchiveBatchAction, path: String) async throws {
-        guard !editingFiles, !changingWorkspace, !isRunning, let service else { throw ArchiveNeedsReview("归档服务忙碌，请稍后重试。") }
+        guard !isReviewingBatch, !editingFiles, !changingWorkspace, !isRunning, let service else { throw ArchiveNeedsReview("归档服务忙碌，请稍后重试。") }
         let wasWatching = isWatching
         editingFiles = true
         stopWatching()
@@ -950,7 +1002,7 @@ final class ArchiveViewModel: ObservableObject {
             switch action {
             case .undo:
                 guard let entry = entryIndex[path], let operation = undoableOperation(for: entry) else { throw AppBatchSkip("\((path as NSString).lastPathComponent) · 没有可撤销的移动") }
-                try await undoOperation(operation, service: service)
+                try await ArchiveWorkspaceScope.$current.withValue(workspaceScope) { try await service.undoAndSettle(operation) }
                 fileActivity.removeAll { ($0.record?.path ?? $0.path) == path || $0.path == operation.source.path }
             case .retry:
                 guard entryIndex[path]?.status == .failed else { throw AppBatchSkip("\((path as NSString).lastPathComponent) · 不是失败项") }
@@ -969,22 +1021,17 @@ final class ArchiveViewModel: ObservableObject {
         } catch { state = await service.snapshot(); throw error }
     }
 
-    private func undoOperation(_ operation: ArchiveOperation, service: ArchiveService) async throws {
-        try await service.undo(operation.id)
-        // A file the user moved back must stay where they put it, with its result still recorded.
-        try await service.markSettled([operation.source.path: operation.fingerprint], removing: [operation.destination.path])
-        try await service.moveRecords(from: operation.destination.path, to: operation.source.path)
-    }
-
     func reorganizeEverything() async {
         guard canInspectWorkspace, canOrganize, let service else { return }
         do {
+            editingFiles = true
             try await service.clearSettled()
             fileActivity = []
             selectedPath = nil
             state = await service.snapshot()
+            editingFiles = false
             organize()
-        } catch { activity = .failed(error.localizedDescription) }
+        } catch { editingFiles = false; activity = .failed(error.localizedDescription) }
     }
 
     func dismissFailure() { if case .failed = activity { activity = .idle } }

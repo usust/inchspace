@@ -20,6 +20,13 @@ struct OverviewToolIcon: View {
         case .remoteFiles, .appLanguage: (ink(0x31B7FF), ink(0x0068EF))
         case .portManager, .codexChats: (ink(0xA273FF), ink(0x382BCF))
         case .developer, .fileSync: (ink(0x5BDF61), ink(0x009B35))
+        case .directoryComparison: (ink(0x38CBCC), ink(0x08778A))
+        case .pdfPageSizes: (ink(0xF67962), ink(0xBA293C))
+        case .fileEncoding: (ink(0x7EA5F2), ink(0x275598))
+        case .qrCodeReader: (ink(0x39BAA5), ink(0x006964))
+        case .imageMetadata: (ink(0x719EEB), ink(0x4944AD))
+        case .workdays: (ink(0x66D5A4), ink(0x15805A))
+        case .transferEstimate: (ink(0x48C6EB), ink(0x1756B6))
         case .archiveCleaner, .pythonEnvironments: (ink(0xFFCC56), ink(0xEE8C00))
         case .runner, .appRepair: (ink(0xFF8582), ink(0xE53358))
         case .servers, .sleepConfiguration: (ink(0x727CAE), ink(0x2D355B))
@@ -57,6 +64,12 @@ struct OverviewToolIcon: View {
             }.stroke(.white, style: StrokeStyle(lineWidth: 3.2, lineCap: .round, lineJoin: .round))
         case .remoteFiles:
             OverviewFolder(sync: false)
+        case .directoryComparison:
+            ZStack {
+                Image(systemName: "folder.fill").font(.system(size: 25)).foregroundStyle(ink(0x9CF4E9)).offset(x: -5, y: -6)
+                Image(systemName: "folder.fill").font(.system(size: 25)).foregroundStyle(.white).offset(x: 5, y: 5)
+                Image(systemName: "equal").font(.system(size: 12, weight: .heavy)).foregroundStyle(ink(0x08778A)).offset(x: 5, y: 7)
+            }
         case .radixCalculator:
             VStack(spacing: 4) {
                 Text("1010").font(.system(size: 12, weight: .bold, design: .monospaced))

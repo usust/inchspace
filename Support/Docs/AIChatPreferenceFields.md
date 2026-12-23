@@ -20,7 +20,7 @@
 | `window.showsDockIcon`、`window.showsMenuBarIcon` | 开关，均默认开启 | `AppVisibilityController` 立即应用。全局快捷键不可用时保留唤回窗口的入口 |
 | `window.position` | `lastPosition`、`screenCenter`、`nearPointer` | 下次创建主窗口时生效 |
 | `shortcuts.global`、`shortcuts.capture`、`shortcuts.selection` | 唤起、截图翻译、划词翻译。默认分别为 `opt+space`、`ctrl+opt+s`、`ctrl+opt+d` | `AppVisibilityController`、`ScreenTranslationController` 重新注册并保存 |
-| `shortcuts.search`、`shortcuts.quickVault`、`shortcuts.tool…` | 全局搜索、密码库快速查询、各工具。`none` 移除，例如 `shortcuts.toolRunner` 指运行中心 | `ToolShortcuts.assign` 或 `clear`，只变更快捷键，不触发对应动作 |
+| `shortcuts.search`、`shortcuts.quickVault`、`shortcuts.tool…` | 全局搜索、密码库快速查询、各工具。`none` 移除。`shortcuts.toolRunner` 指运行中心，`shortcuts.toolDirectoryComparison` 指本机目录对比，`shortcuts.toolPdfPageSizes` 指 PDF 页面尺寸检查，`shortcuts.toolFileEncoding` 指文本文件编码检查，`shortcuts.toolQrCodeReader` 指图片二维码读取器，`shortcuts.toolImageMetadata` 指图片元数据检查，`shortcuts.toolWorkdays` 指工作日计算器，`shortcuts.toolTransferEstimate` 指传输用时估算 | `ToolShortcuts.assign` 或 `clear`，只变更快捷键，不触发对应动作 |
 | `sidebar.pinnedTools` | 完整有序工具 ID 列表，用英文逗号分隔。`none` 清空。拒绝重复项、未知页面和固定导航入口 | `PinnedTools` 与侧栏共用存储，立即同步 |
 | `sidebar.chatHistoryVisible` | 开关，默认开启 | 与 AI 对话共用 `aiChat.historyVisible`。宽窗口直接生效，窄窗口仍按浮层交互 |
 | `overview.showFavorites` | 开关，默认关闭 | 总览工具区切换收藏或最近使用 |

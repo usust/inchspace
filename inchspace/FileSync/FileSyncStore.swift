@@ -42,7 +42,7 @@ final class FileSyncStore: ObservableObject {
     private var trustTarget: FileSyncTransferTarget?
     private var manager: ServerManager?
     private enum Lifecycle { case active, checkingTermination, terminating }
-    private var lifecycle = Lifecycle.active
+    @Published private var lifecycle = Lifecycle.active
     private var timer: AnyCancellable?
     private var workers: [UUID: Task<Void, Error>] = [:]
     private(set) var transferIDs: [UUID: UUID] = [:]
@@ -393,6 +393,23 @@ final class FileSyncStore: ObservableObject {
     func isCurrent(_ request: FileSyncPreviewRequest) -> Bool {
         guard lifecycle != .terminating, let manager, !loadFailed, !running.contains(request.task.id), !isAwaitingTrust(request.task.id) else { return false }
         return request.matches(tasks.first { $0.id == request.task.id }, servers: manager.servers)
+    }
+
+    /// A task can change and change back before SwiftUI renders the next frame.
+    /// Inspect the incoming @Published values synchronously and retire this
+    /// snapshot at the first mismatch, even if the route is later restored.
+    func observePreview(_ request: FileSyncPreviewRequest, for manager: ServerManager,
+                        onInvalidation: @escaping @MainActor () -> Void) -> AnyCancellable {
+        let id = request.task.id
+        return Publishers.CombineLatest4($tasks, $running, manager.$servers, $lifecycle)
+            .combineLatest($pendingTrust)
+            .first { [weak self, weak manager] state, trust in
+                let (tasks, running, servers, lifecycle) = state
+                guard let self, let manager, self.manager === manager, !self.loadFailed, lifecycle == .active,
+                      !running.contains(id), trust == nil || !self.isAwaitingTrust(id) else { return true }
+                return !request.matches(tasks.first { $0.id == id }, servers: servers)
+            }
+            .sink { _ in onInvalidation() }
     }
 
     /// This path has its own connection and never records an attempt, publishes a

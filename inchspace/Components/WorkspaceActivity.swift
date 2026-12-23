@@ -131,6 +131,41 @@ struct WorkspaceActivityMonitor: View {
     }
 }
 
+struct WorkspaceActivityResults {
+    enum Source: String, CaseIterable {
+        case all = "全部来源", approval = "AI 对话", sync = "文件同步", task = "命令任务"
+        case transfer = "文件传输", document = "远程编辑"
+
+        init?(_ target: WorkspaceEntry.Target) {
+            switch target {
+            case .approval: self = .approval
+            case .sync: self = .sync
+            case .task: self = .task
+            case .transfer: self = .transfer
+            case .document: self = .document
+            default: return nil
+            }
+        }
+    }
+
+    let rows: [WorkspaceEntry]
+    private var counts: [Source: Int] = [:]
+
+    // AppNavigationShell supplies the same ordered, distinct targets to the overview and toolbar.
+    init(distinctItems: [WorkspaceEntry], source: Source) {
+        counts[.all] = distinctItems.count
+        var visible: [WorkspaceEntry] = []
+        for item in distinctItems {
+            let origin = Source(item.id)
+            if let origin { counts[origin, default: 0] += 1 }
+            if source == .all || origin == source { visible.append(item) }
+        }
+        rows = WorkspaceEntry.distinguished(visible)
+    }
+
+    func count(_ source: Source) -> Int { counts[source, default: 0] }
+}
+
 struct WorkspaceActivityMenu: View {
     let items: [WorkspaceEntry]
     let review: (WorkspaceEntry.Target) -> Void
@@ -146,33 +181,62 @@ struct WorkspaceActivityMenu: View {
         .accessibilityIdentifier("workspace.activity")
         .accessibilityLabel("待处理事项，\(items.count) 项").help("待处理事项（\(items.count)）")
         .popover(isPresented: $showing, arrowEdge: .bottom) {
-            VStack(alignment: .leading, spacing: AppTokens.inlineGap) {
-                Text("待处理事项").font(.headline).accessibilityAddTraits(.isHeader).padding(.horizontal, 8)
-                if items.isEmpty {
-                    Text("暂无待处理事项").foregroundStyle(.secondary).padding(8)
-                } else {
-                    ScrollView {
-                        LazyVStack(spacing: 0) {
-                            ForEach(items) { item in
-                                Button {
-                                    showing = false
-                                    review(item.id)
-                                } label: {
-                                    HStack(spacing: AppTokens.rowGap) {
-                                        OverviewToolIcon(item.id.page, size: 32)
-                                        VStack(alignment: .leading, spacing: 3) {
-                                            Text(item.title).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
-                                            Text(item.subtitle).font(.callout).foregroundStyle(.secondary).lineLimit(1)
-                                        }
-                                        Spacer(minLength: 0)
-                                        Image(systemName: "chevron.forward").foregroundStyle(.secondary)
-                                    }.padding(8).frame(height: 56).contentShape(Rectangle())
-                                }.buttonStyle(AppCardButtonStyle()).help("\(item.title) · \(item.subtitle)")
-                            }
-                        }
-                    }.frame(height: min(336, CGFloat(items.count) * 56))
-                }
-            }.padding(AppTokens.rowGap).frame(width: 350)
+            WorkspaceActivityPanel(items: items) { target in
+                showing = false
+                review(target)
+            }
         }
+    }
+}
+
+private struct WorkspaceActivityPanel: View {
+    let items: [WorkspaceEntry]
+    let review: (WorkspaceEntry.Target) -> Void
+    @State private var source = WorkspaceActivityResults.Source.all
+    private let rowHeight: CGFloat = 56
+
+    var body: some View {
+        let results = WorkspaceActivityResults(distinctItems: items, source: source)
+        VStack(alignment: .leading, spacing: AppTokens.inlineGap) {
+            HStack {
+                Text("待处理事项").font(.headline).accessibilityAddTraits(.isHeader)
+                Spacer()
+                Picker("事项来源", selection: $source) {
+                    ForEach(WorkspaceActivityResults.Source.allCases, id: \.self) { option in
+                        Text("\(option.rawValue)（\(results.count(option))）").tag(option)
+                    }
+                }.pickerStyle(.menu).labelsHidden().fixedSize().help("按来源筛选待处理事项")
+            }.padding(.horizontal, AppTokens.inlineGap)
+            if results.rows.isEmpty {
+                HStack {
+                    Text(source == .all ? "暂无待处理事项" : "此来源暂无待处理事项").foregroundStyle(.secondary)
+                    Spacer()
+                    if source != .all { Button("查看全部") { source = .all }.buttonStyle(.link) }
+                }.padding(.horizontal, AppTokens.inlineGap).frame(height: rowHeight)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(results.rows) { item in row(item) }
+                    }
+                }
+                .frame(height: CGFloat(min(6, results.rows.count)) * rowHeight)
+                .id(source)
+            }
+        }.padding(AppTokens.rowGap).frame(width: 350)
+    }
+
+    private func row(_ item: WorkspaceEntry) -> some View {
+        Button { review(item.id) } label: {
+            HStack(spacing: AppTokens.rowGap) {
+                OverviewToolIcon(item.id.page, size: 32)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.title).fontWeight(.medium)
+                    Text(item.subtitle).font(.callout).foregroundStyle(.secondary)
+                }.lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.forward").foregroundStyle(.secondary).accessibilityHidden(true)
+            }.padding(AppTokens.inlineGap).frame(height: rowHeight).contentShape(Rectangle())
+        }.buttonStyle(AppCardButtonStyle()).help("\(item.title) · \(item.subtitle)")
+            .accessibilityLabel("\(item.title)，\(item.subtitle)")
     }
 }

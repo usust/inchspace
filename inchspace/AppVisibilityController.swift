@@ -23,7 +23,7 @@ enum WindowPositionPreference: String, Codable, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    var title: String {
+    nonisolated var title: String {
         switch self {
         case .lastPosition: "上一次位置"
         case .screenCenter: "屏幕中央"
@@ -34,7 +34,7 @@ enum WindowPositionPreference: String, Codable, CaseIterable, Identifiable {
 
 /// 可以安全地在多台 Mac 之间共享的用户偏好。
 /// Dock、菜单栏和快捷键属于设备运行方式，刻意不包含在这里。
-struct PortableAppPreferences: Codable, Equatable {
+nonisolated struct PortableAppPreferences: Codable, Equatable {
     static let currentVersion = 1
 
     var version: Int = Self.currentVersion
@@ -522,6 +522,17 @@ final class AppVisibilityController: NSObject, ObservableObject {
         menu.addItem(withTitle: "搜索工具和资源…", action: #selector(statusSearch), keyEquivalent: "")
         menu.addItem(withTitle: "密码库快速查询…", action: #selector(statusVault), keyEquivalent: "")
         appendQuickActions(to: menu)
+        let wake = TemporaryWake.shared
+        wake.checkDeadline()
+        if let session = wake.session, wake.failure != .expired {
+            let action = wake.failure == .stop ? "重试提前结束" : "提前结束"
+            let item = menu.addItem(
+                withTitle: "保持唤醒至 \(wake.endLabel(for: session)) · \(action)",
+                action: #selector(statusStopTemporaryWake(_:)),
+                keyEquivalent: ""
+            )
+            item.representedObject = session.id
+        }
         menu.addItem(.separator())
         menu.addItem(withTitle: "截图翻译…", action: #selector(statusTranslateScreen), keyEquivalent: "")
         menu.addItem(withTitle: "翻译选中的英文", action: #selector(statusTranslateSelection), keyEquivalent: "")
@@ -540,6 +551,11 @@ final class AppVisibilityController: NSObject, ObservableObject {
 
     @objc private func statusSearch() { openSearch() }
     @objc private func statusVault() { BitwardenQuickPanel.shared.toggle() }
+
+    @objc private func statusStopTemporaryWake(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? UUID else { return }
+        TemporaryWake.shared.stop(id)
+    }
 
     @objc private func statusOpenWindow() {
         showMainWindow()
@@ -911,6 +927,7 @@ final class InchspaceApplicationDelegate: NSObject, NSApplicationDelegate, Obser
 
     func applicationWillTerminate(_ notification: Notification) {
         guard presentsWorkspace else { return }
+        TemporaryWake.shared.prepareForTermination()
         terminalManager.sessions.forEach { $0.terminate() }
         ToolShortcuts.shared.suspend()
         BitwardenQuickPanel.shared.close()

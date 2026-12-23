@@ -25,6 +25,7 @@ nonisolated struct RemoteTextDifference: Sendable {
     let remote: [String]
     let local: [String]
     let segmented: Bool
+    let escapesLiteralMarkers: Bool
     private(set) var rows: [Row] = []
     private(set) var hunks: [Int] = []
     private(set) var counts: [Kind: Int] = [:]
@@ -53,12 +54,32 @@ nonisolated struct RemoteTextDifference: Sendable {
             }
             return items
         }
+        // Use one convention for both columns. Escape the opening bracket too so
+        // an existing string like ⟦↵⟧ cannot be mistaken for a literal ↵.
+        let escapesLiteralMarkers = [remote, local].contains { bytes in
+            bytes.range(of: Data("␍".utf8)) != nil || bytes.range(of: Data("↵".utf8)) != nil
+        }
         func display(_ data: Data) -> String {
-            let text = String(decoding: data, as: UTF8.self).replacingOccurrences(of: "\r", with: "␍")
-            return segmented ? text.replacingOccurrences(of: "\n", with: "↵") : text
+            let text = String(decoding: data, as: UTF8.self)
+            guard escapesLiteralMarkers || text.utf8.contains(13) || (segmented && text.utf8.contains(10)) else { return text }
+            var rendered = ""
+            rendered.reserveCapacity(data.count)
+            // Iterate scalars so CRLF and a marker with a variation selector are handled literally.
+            for scalar in text.unicodeScalars {
+                switch scalar {
+                case "\r": rendered += "␍"
+                case "\n" where segmented: rendered += "↵"
+                case "␍": rendered += "⟦␍⟧"
+                case "↵": rendered += "⟦↵⟧"
+                case "⟦" where escapesLiteralMarkers: rendered += "⟦⟦"
+                default: rendered.unicodeScalars.append(scalar)
+                }
+            }
+            return rendered
         }
         let old = pieces(remote), new = pieces(local)
-        var result = Self(remote: old.map(display), local: new.map(display), segmented: segmented)
+        var result = Self(remote: old.map(display), local: new.map(display), segmented: segmented,
+                          escapesLiteralMarkers: escapesLiteralMarkers)
         try Task.checkCancellation()
         let anchors = try orderedMatches(old, new)
         var i = 0, j = 0

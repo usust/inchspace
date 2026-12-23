@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 /// 可移植的本地配置快照；不携带当前设备的授权、可用性或选中页面。
-struct ConfigurationBackup: Codable {
+nonisolated struct ConfigurationBackup: Codable {
     static let fileExtension = "inchspacebackup"
     nonisolated static let maximumFileSize = 10 * 1024 * 1024
     private static let maximumItems = 10_000
@@ -64,6 +64,10 @@ struct ConfigurationBackup: Codable {
     }
 
     init(from decoder: Decoder) throws {
+        try self.init(from: decoder, comparing: false)
+    }
+
+    private init(from decoder: Decoder, comparing: Bool) throws {
         do {
             let values = try decoder.container(keyedBy: CodingKeys.self)
             guard try values.decode(String.self, forKey: .format) == Self.formatIdentifier else {
@@ -84,7 +88,7 @@ struct ConfigurationBackup: Codable {
             // Keep re-exported data subject to the same icon allowlist as a fresh backup.
             payload = Payload(library: decoded.library.map { LibraryDTO($0.model) }, preferences: decoded.preferences,
                               layout: decoded.layout, tools: decoded.tools)
-            try validateContents()
+            try validateContents(comparing: comparing)
         } catch let error as BackupError {
             throw error
         } catch {
@@ -116,9 +120,30 @@ struct ConfigurationBackup: Codable {
     }
 
     static func decode(_ data: Data) throws -> ConfigurationBackup {
+        try decode(Self.self, from: data)
+    }
+
+    /// Comparison must not resolve file targets named by an input document.
+    /// Keep the alternate path policy local to the read-only report.
+    nonisolated private struct ComparisonInput: Decodable {
+        let document: ConfigurationBackup
+
+        init(from decoder: Decoder) throws {
+            document = try ConfigurationBackup(from: decoder, comparing: true)
+        }
+    }
+
+    @concurrent static func comparisonSnapshot(from data: Data) async throws -> ConfigurationBackupComparison.Snapshot {
+        try Task.checkCancellation()
+        let document = try decode(ComparisonInput.self, from: data).document
+        try Task.checkCancellation()
+        return .init(document)
+    }
+
+    private static func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
         guard data.count <= maximumFileSize else { throw BackupError.tooLarge }
         do {
-            return try LaunchpadJSONCodec.decode(Self.self, from: data)
+            return try LaunchpadJSONCodec.decode(type, from: data)
         } catch let error as BackupError {
             throw error
         } catch {
@@ -177,7 +202,7 @@ struct ConfigurationBackup: Codable {
         }
     }
 
-    private func validateContents() throws {
+    private func validateContents(comparing: Bool = false) throws {
         guard exportedAt.timeIntervalSince1970.isFinite else {
             throw BackupError.invalid("导出时间无效")
         }
@@ -186,12 +211,16 @@ struct ConfigurationBackup: Codable {
               (payload.preferences?.version ?? PortableAppPreferences.currentVersion) == PortableAppPreferences.currentVersion else {
             throw BackupError.invalid("不支持此配置数据版本")
         }
-        if payload.library != nil { try Self.validate(library: library) }
+        if payload.library != nil { try Self.validate(library: library, comparing: comparing) }
         if let layout, !layout.valid { throw BackupError.invalid("导航或总览布局不正确") }
         if let tools, !tools.valid { throw BackupError.invalid("工具偏好超出允许范围") }
     }
 
     static func validate(library: LaunchpadLibrary) throws {
+        try validate(library: library, comparing: false)
+    }
+
+    private static func validate(library: LaunchpadLibrary, comparing: Bool) throws {
         guard library.version == LaunchpadLibrary.currentVersion else {
             throw BackupError.invalid("不支持此工作台数据版本")
         }
@@ -203,7 +232,8 @@ struct ConfigurationBackup: Codable {
         var items: [UUID: LaunchItem] = [:]
         for item in library.items {
             guard identifiers.insert(item.id).inserted else { throw BackupError.invalid("项目标识重复") }
-            guard targets.insert(item.target.deduplicationKey).inserted else { throw BackupError.invalid("快捷方式目标重复") }
+            let key = comparing ? comparisonKey(item.target) : item.target.deduplicationKey
+            guard targets.insert(key).inserted else { throw BackupError.invalid("快捷方式目标重复") }
             try validatePosition(page: item.pageIndex, order: item.orderIndex)
             switch (item.category, item.target) {
             case let (.website, .website(value)):
@@ -245,6 +275,22 @@ struct ConfigurationBackup: Codable {
             throw BackupError.invalid("项目的分组引用不一致")
         }
         // 根项目允许稀疏或相同布局位置：布局引擎会按容量重新排列，不能拒绝合法旧布局。
+    }
+
+    private static func comparisonKey(_ target: LaunchTarget) -> String {
+        func portablePath(_ path: String) -> String {
+            var components: [Substring] = []
+            for component in path.split(separator: "/") {
+                if component == ".." { _ = components.popLast() }
+                else if component != "." { components.append(component) }
+            }
+            return "/" + components.joined(separator: "/")
+        }
+        switch target {
+        case .directory(let path): return "directory:" + portablePath(path)
+        case .application(let id, let path) where id.isEmpty: return "application-path:" + portablePath(path ?? "")
+        default: return target.deduplicationKey
+        }
     }
 
     private static func portableURL(_ value: String) -> Bool {

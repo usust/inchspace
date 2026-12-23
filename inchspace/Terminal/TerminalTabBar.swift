@@ -5,6 +5,7 @@ struct TerminalTabBar: View {
     let sessions: [TerminalSession]
     let move: (UUID, UUID) -> Void
     let rename: (TerminalSession) -> Void
+    let findTabs: () -> Void
     let requestClose: (TerminalSession) -> Void
 
     var body: some View {
@@ -34,6 +35,8 @@ struct TerminalTabBar: View {
                 }
             }
             Menu("所有会话", systemImage: "chevron.down") {
+                Button("查找已打开的标签页…", systemImage: "magnifyingglass", action: findTabs)
+                Divider()
                 ForEach(sessions.enumerated(), id: \.element.id) { index, session in
                     let identity = if case let .ssh(_, endpoint) = session.kind { " · " + endpoint } else { "" }
                     Button("\(index + 1) · \(session.tabTitle)\(identity)", systemImage: session.id == manager.selectedSessionID ? "checkmark" : (session.isTabPinned ? "pin.fill" : session.kind.symbol)) {
@@ -42,7 +45,7 @@ struct TerminalTabBar: View {
                 }
             }
             .labelStyle(.iconOnly).menuStyle(.borderlessButton).fixedSize()
-            .help("选择终端会话")
+            .help("查找或选择已打开的终端标签页")
         }
         .frame(height: 28)
         .padding(.horizontal, 12).padding(.vertical, 6).background(AppTokens.surfaceInset)

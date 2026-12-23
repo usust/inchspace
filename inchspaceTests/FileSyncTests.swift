@@ -135,6 +135,98 @@ struct FileSyncTests {
         #expect(transport.transfers.isEmpty)
     }
 
+    @Test func previewDistinguishesZeroLengthFilesFromChangesWithoutSizes() async throws {
+        let unsized = try await FileSyncPreview.parse("*deleting old\nINCH|cd+++++++++|128|new/")
+        let emptyFile = try await FileSyncPreview.parse("INCH|>f+++++++++|0|new/empty")
+        #expect(unsized.totalBytes == 0 && !unsized.hasSourceSizes)
+        #expect(emptyFile.totalBytes == 0 && emptyFile.hasSourceSizes)
+    }
+
+    @Test func previewChecksTheExactPathAndConnectionBytesEvenForDrafts() {
+        let server = Server(name: "预览", host: "preview.invalid", user: "é", credentialID: UUID())
+        let saved = FileSyncTask(name: "任务", serverID: server.id, remotePath: "/é", localPath: "/é", excludes: "*.é")
+        var draft = saved
+        draft.remotePath = "/draft"
+        let request = FileSyncPreviewRequest(task: draft, server: server, saved: saved)
+        #expect(request.matches(saved, servers: [server]))
+        #expect(!request.matches(draft, servers: [server]))
+        for field in [\FileSyncTask.remotePath, \.localPath, \.excludes] {
+            var changed = saved
+            changed[keyPath: field] = saved[keyPath: field].decomposedStringWithCanonicalMapping
+            #expect(changed == saved)
+            #expect(!request.matches(changed, servers: [server]))
+        }
+        var changedServer = server
+        changedServer.user = "e\u{301}"
+        #expect(!request.matches(saved, servers: [changedServer]))
+        let unsaved = FileSyncPreviewRequest(task: draft, server: server, saved: nil)
+        #expect(unsaved.matches(nil, servers: [server]))
+        #expect(!unsaved.matches(saved, servers: [server]))
+    }
+
+    @Test func reviewRetiresSynchronouslyEvenIfTheSameRequestBecomesCurrentAgain() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appending(path: "destination", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let server = Server(name: "演示", host: "fixture.invalid", user: "demo", credentialID: UUID())
+        let credential = SSHCredential(id: server.credentialID, serverID: server.id, authentication: .agent)
+        let persistence = ServerPersistence(fileURL: root.appending(path: "servers.json"))
+        try persistence.save(ServerLibrary(servers: [server], credentials: [credential]))
+        let manager = ServerManager(persistence: persistence, credentialStore: SSHCredentialStore(
+            storedPassword: { _ in nil }, savePassword: { _, _ in }, deletePassword: { _ in }))
+        let transport = ManualSyncTransport()
+        let store = FileSyncStore(fileURL: root.appending(path: "sync.json")) { _ in transport }
+        let task = FileSyncTask(name: "预览", serverID: server.id, remotePath: "/test", localPath: folder.path,
+                                localBookmark: try SecurityScopedBookmarkService.makeWritableBookmark(for: folder), enabled: false)
+        try #require(store.save(task))
+        store.start(manager: manager)
+        let request = FileSyncPreviewRequest(task: task, server: server, saved: task)
+        var other = task
+        other.id = UUID()
+        other.localPath = root.appending(path: "other").path
+        let report = try await FileSyncPreview.parse("*deleting stale/item")
+        for action in ["task", "server", "quit", "remove"] {
+            let model = FileSyncPreviewReviewModel(requestID: request.id, isCurrent: {
+                store.isReady(for: manager) && store.isCurrent(request)
+            }, load: { _ in report })
+            let observation = store.observePreview(request, for: manager) { model.invalidate() }
+            defer { observation.cancel() }
+            await model.start()?.value
+            let ready = model.attempt
+            await model.openReview(ready)?.value
+            let reviewing = model.attempt
+            #expect(store.save(other))
+            #expect(store.save(task))
+            #expect(model.review?.changeCount == 1)
+            switch action {
+            case "task":
+                var changed = task
+                changed.excludes = "*.log"
+                #expect(store.save(changed))
+                #expect(store.save(task))
+            case "server":
+                var changed = server
+                changed.port += 1
+                try manager.saveServer(changed, credential: credential, password: nil, adding: false)
+                try manager.saveServer(server, credential: credential, password: nil, adding: false)
+            case "quit":
+                store.beginTerminationCheck()
+                store.cancelTerminationCheck()
+            default:
+                #expect(store.delete(task))
+                #expect(store.save(task))
+            }
+            #expect(store.isCurrent(request) && store.isReady(for: manager))
+            #expect(model.invalidated && model.review == nil && model.preview == nil)
+            model.endReview(reviewing)
+            #expect(!model.consumeRun(ready))
+            #expect(model.restart(model.attempt) == nil)
+        }
+        #expect(transport.connections == 0 && transport.transfers.isEmpty)
+        #expect(await store.prepareForTermination())
+    }
+
     @Test func dismissingLoadErrorCannotOverwriteUnreadableTasks() throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

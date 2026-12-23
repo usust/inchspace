@@ -23,6 +23,13 @@ struct ContentView: View {
     @ObservedObject var pythonEnvironmentStore: PythonEnvironmentStore
     @ObservedObject var projects: ProjectStore
     @State private var toolbox = DeveloperToolbox()
+    @State private var directoryComparison = DirectoryComparisonModel()
+    @State private var pdfPageSizes = PDFPageSizesModel()
+    @State private var fileEncoding = FileEncodingModel()
+    @State private var qrCodeReader = QRCodeReaderModel()
+    @State private var imageMetadata = ImageMetadataModel()
+    @State private var workdays = WorkdaysModel()
+    @State private var transferEstimate = TransferEstimateModel()
     @StateObject private var archiveModel = ArchiveViewModel.shared
     @State private var cleaningQueue = ArchiveCleaningQueue()
     @StateObject private var repairModel = AppRepairViewModel()
@@ -37,7 +44,7 @@ struct ContentView: View {
     private var sources: WorkspaceSources {
         WorkspaceSources(runner: runnerStore, servers: serverManager, sync: fileSyncStore,
                          launchpad: repository, remote: remoteFiles, chat: aiChat,
-                         extras: projects.extras(python: pythonEnvironmentStore, chat: aiChat))
+                         extras: projects.extras(python: pythonEnvironmentStore, chat: aiChat), toolbox: toolbox)
     }
 
     var body: some View {
@@ -134,7 +141,8 @@ struct ContentView: View {
         case .runner:
             RunnerView(store: runnerStore)
         case .pythonEnvironments:
-            PythonEnvironmentView(store: pythonEnvironmentStore, terminalManager: terminalManager)
+            PythonEnvironmentView(store: pythonEnvironmentStore, runner: runnerStore, projects: projects,
+                                  terminalManager: terminalManager)
         case .servers:
             ServerManagerView(manager: serverManager, xenStore: xenStore,
                               dependencies: ServerDependencies(sync: fileSyncStore, terminal: terminalManager, files: remoteFiles)) {
@@ -145,6 +153,12 @@ struct ContentView: View {
                 .id(remoteFiles.active.id)
         case .fileSync:
             FileSyncView(store: fileSyncStore, manager: serverManager)
+        case .directoryComparison:
+            DirectoryComparisonView(model: directoryComparison)
+        case .pdfPageSizes:
+            PDFPageSizesView(model: pdfPageSizes)
+        case .fileEncoding:
+            FileEncodingView(model: fileEncoding)
         case .environmentVariables:
             EnvironmentVariableView(service: environmentService, terminalManager: terminalManager)
         case .radixCalculator:
@@ -161,6 +175,14 @@ struct ContentView: View {
             HotspotAssistantView()
         case .screenTranslation:
             ScreenTranslationView()
+        case .qrCodeReader:
+            QRCodeReaderView(model: qrCodeReader)
+        case .imageMetadata:
+            ImageMetadataView(model: imageMetadata)
+        case .workdays:
+            WorkdaysView(model: workdays)
+        case .transferEstimate:
+            TransferEstimateView(model: transferEstimate)
         case .desktopPet:
             DesktopPetView(controller: .shared)
         case .developer:

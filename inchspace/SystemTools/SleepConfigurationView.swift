@@ -70,6 +70,7 @@ struct SleepConfigurationView: WorkspacePage {
                     .padding(.horizontal, 20).padding(.top, 16)
             }
             Form {
+                TemporaryWakeSection(wake: .shared)
                 if configuration.hasBattery {
                     Section("电池供电") {
                         timePicker("系统睡眠", value: $configuration.batterySleep)
@@ -186,5 +187,68 @@ struct SleepConfigurationView: WorkspacePage {
                 message = error.localizedDescription
             }
         }
+    }
+}
+
+/// A process-wide, temporary wake assertion. This section deliberately has no
+/// dependency on the sleep configuration draft or its loading/apply state.
+struct TemporaryWakeSection: View {
+    @ObservedObject var wake: TemporaryWake
+    @State private var minutes = 30
+
+    var body: some View {
+        Section {
+            if let session = wake.session {
+                if wake.failure == .expired {
+                    LabeledContent("状态", value: "已到期")
+                    Button("重试释放", systemImage: "arrow.clockwise") {
+                        wake.stop(session.id)
+                    }
+                    .help("重新释放已到期的保持唤醒请求")
+                } else {
+                    TimelineView(.periodic(from: .now, by: 1)) { _ in
+                        LabeledContent("剩余时间", value: remainingLabel(wake.remaining(for: session)))
+                            .monospacedDigit()
+                        LabeledContent("预计结束", value: wake.endLabel(for: session))
+                    }
+                    Button(wake.failure == .stop ? "重试提前结束" : "提前结束", systemImage: "moon.zzz") {
+                        wake.stop(session.id)
+                    }
+                    .help("释放临时保持唤醒请求")
+                }
+            } else {
+                Picker("保持时长", selection: $minutes) {
+                    ForEach(TemporaryWake.durations, id: \.self) { value in
+                        Text("\(value) 分钟").tag(value)
+                    }
+                }
+                .pickerStyle(.menu)
+                .accessibilityLabel("临时保持唤醒时长")
+                Button("开始保持唤醒", systemImage: "moon.stars") {
+                    wake.start(minutes: minutes)
+                }
+            }
+            if let failure = wake.failure {
+                Label { Text(failure.rawValue) } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                }
+            }
+        } header: {
+            Text("临时保持唤醒")
+        } footer: {
+            Text("仅防止闲置时系统自动睡眠，屏幕仍可休眠。合盖、手动睡眠与电源策略仍可能生效。关闭窗口后继续，退出寸空间时结束。")
+        }
+        .onAppear { wake.checkDeadline() }
+    }
+
+    private func remainingLabel(_ duration: Duration) -> String {
+        let components = duration.components
+        let seconds = Int(components.seconds) + (components.attoseconds > 0 ? 1 : 0)
+        let hours = seconds / 3_600
+        let minutes = (seconds % 3_600) / 60
+        let remainder = seconds % 60
+        if hours > 0 { return "\(hours) 小时 \(minutes) 分 \(remainder) 秒" }
+        if minutes > 0 { return "\(minutes) 分 \(remainder) 秒" }
+        return "\(remainder) 秒"
     }
 }

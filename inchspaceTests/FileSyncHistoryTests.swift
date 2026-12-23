@@ -48,12 +48,18 @@ struct FileSyncHistoryTests {
         #expect(try String(contentsOf: restored.appending(path: "sub/图.txt"), encoding: .utf8) == "first")
         #expect(try String(contentsOf: restored.appending(path: "before.txt"), encoding: .utf8) == "keep old")
         #expect(try String(contentsOf: fixture.edit, encoding: .utf8) == "new")
-        let single = try await history.restore(version, only: version.entries.first?.id, into: fixture.root, excluding: [])
+        let search = try await FileSyncHistorySearch.search(versions, request: .init(revision: UUID(), term: "before", page: 0))
+        let hit = try #require(search.hits.first)
+        let located = try #require(hit.resolve(in: versions))
+        let single = try await history.restore(located, only: hit.id.entry, into: fixture.root, excluding: [])
         #expect(single != restored)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: single.path) == ["before.txt"])
+        #expect(try String(contentsOf: single.appending(path: "before.txt"), encoding: .utf8) == "keep old")
         await #expect(throws: (any Error).self) { try await history.restore(version, only: nil, into: fixture.local, excluding: []) }
         await #expect(throws: (any Error).self) { try await history.restore(version, only: nil, into: fixture.privateRoot, excluding: []) }
         try await history.remove(version)
         #expect(try await history.list().isEmpty)
+        await #expect(throws: (any Error).self) { try await history.restore(located, only: hit.id.entry, into: fixture.root, excluding: []) }
     }
 
     @Test func failedAndInterruptedRunsSurviveRetentionAndUnchangedRunsAreEmpty() async throws {
@@ -120,6 +126,12 @@ struct FileSyncHistoryTests {
         let result = try await history.inventory(taskID: fixture.task)
         #expect(result.unreadable.map(\.lastPathComponent) == [damaged.lastPathComponent])
         #expect(result.versions.count == 2)
+        let query = FileSyncHistorySearch.Request(revision: UUID(), term: "图.txt", page: 0)
+        let search = try await FileSyncHistorySearch.search(result.versions, request: query)
+        #expect(search.versionCount == 2)
+        #expect(search.hits.last?.resolve(in: result.versions) == original)
+        let otherTask = try await history.inventory(taskID: UUID())
+        #expect(try await FileSyncHistorySearch.search(otherTask.versions, request: query).count == 0)
         #expect(try Data(contentsOf: manifest) == Data("{".utf8))
         let restored = try await history.restore(original, only: nil, into: fixture.root, excluding: [])
         #expect(try String(contentsOf: restored.appending(path: "sub/图.txt"), encoding: .utf8) == "first")

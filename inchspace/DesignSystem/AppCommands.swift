@@ -139,42 +139,17 @@ struct ToolNavigationCommands: Commands {
 
 struct ShortcutReferenceView: View {
     @Environment(\.dismiss) private var dismiss
-    @ObservedObject var preferences = AppVisibilityController.shared.preferences
+    @ObservedObject private var visibility = AppVisibilityController.shared
     @ObservedObject private var translation = ScreenTranslationController.shared
     @ObservedObject private var tools = ToolShortcuts.shared
 
     var body: some View {
-        VStack(alignment: .leading, spacing: AppTokens.rowGap) {
-            Text("键盘快捷键").font(AppTokens.pageTitle)
-            ScrollView {
-                VStack(alignment: .leading, spacing: AppTokens.rowGap) {
-                    LabeledContent(preferences.shortcutOpensLaunchpad ? "全局唤起启动台" : "全局显示或隐藏窗口",
-                                   value: preferences.shortcut.displayName)
-                    ForEach(TranslationShortcuts.Action.allCases, id: \.self) { action in
-                        LabeledContent(action.rawValue, value: translation.shortcuts[action].displayName)
-                    }
-                    ForEach(ToolTrigger.choices) { action in
-                        if let shortcut = tools.keys[action.id] {
-                            LabeledContent(action.title, value: shortcut.displayName + (tools.unavailable.contains(action.id) ? " · 已占用" : ""))
-                        }
-                    }
-                    LabeledContent("打开启动台", value: "⇧⌘L")
-                    LabeledContent("搜索工具和资源", value: "⇧⌘P")
-                    LabeledContent("搜索工具和资源（终端除外）", value: "⌘K")
-                    LabeledContent("选择搜索结果 / 打开 / 取消", value: "↑ ↓  /  Return  /  Esc")
-                    LabeledContent("在启动台筛选收藏", value: "直接键入  /  ⌘F")
-                    LabeledContent("显示或隐藏侧栏", value: "⌃⌘S")
-                    LabeledContent("显示或隐藏检查器", value: "⌥⌘I")
-                    LabeledContent("新建、刷新、搜索", value: "⌘N  /  ⌘R  /  ⌘F")
-                    LabeledContent("全选可见项 / 清除选择", value: "⌘A  /  ⇧⌘A")
-                    LabeledContent("执行所选项目 / 清除选择", value: "Return  /  Esc")
-                    LabeledContent("删除所选 / 复制对象", value: "Delete  /  ⌘D")
-                    LabeledContent("打开设置", value: "⌘,")
-                    LabeledContent("关闭窗口", value: "⌘W")
-                }.padding(.trailing, 10)
-            }.frame(height: 340)
-            Text("各工具可用的命令和快捷键列在菜单栏中。").font(.callout).foregroundStyle(.secondary)
-            HStack { Spacer(); Button("完成") { dismiss() }.keyboardShortcut(.defaultAction) }
-        }.padding(AppTokens.pageMargin).frame(width: 480)
+        let reference = ShortcutReference(
+            global: visibility.preferences.shortcut, opensLaunchpad: visibility.preferences.shortcutOpensLaunchpad,
+            globalUnavailable: visibility.requiresVisibleIcon, translation: translation.shortcuts,
+            captureAvailable: translation.captureKeyAvailable, selectionAvailable: translation.selectionKeyAvailable,
+            tools: tools.keys, unavailableTools: tools.unavailable
+        )
+        ShortcutReferencePanel(reference: reference) { dismiss() }
     }
 }

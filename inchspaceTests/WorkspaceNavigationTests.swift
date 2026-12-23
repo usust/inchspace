@@ -244,8 +244,193 @@ final class WorkspaceNavigationTests: XCTestCase {
 
     func testSidebarContainsEveryDestinationOnce() {
         let items = SidebarDestination.workspaceItems + ToolSection.allCases.flatMap(\.destinations)
-        XCTAssertEqual(items.count, 25)
+        XCTAssertEqual(items.count, 32)
         XCTAssertEqual(Set(items), Set(SidebarDestination.allCases))
+    }
+
+    func testLocalComparisonIsAnIndependentFileTool() {
+        XCTAssertEqual(SidebarDestination.directoryComparison.section, .files)
+        let index = WorkspaceSearchIndex()
+        let catalog = OverviewToolLibrary.toolEntries + WorkspaceEntry.toolboxEntries
+        for term in ["本机目录对比", "目录比较", "文件夹对比", "文件夹差异", "容量变化", "文件大小变化", "目录容量",
+                     "按原因核对未比较项", "未比较原因", "跳过原因", "folder diff", "directory compare"] {
+            XCTAssertEqual(index.matches(term, entries: catalog).first?.id, .tool(.directoryComparison), term)
+            XCTAssertEqual(SettingsSearchEntry.matches(term).first?.target, .tool(.directoryComparison), term)
+        }
+        XCTAssertEqual(PinnedTools(rawValue: "directoryComparison").destinations, [.directoryComparison])
+        XCTAssertTrue(ToolTrigger.choices.contains(.tool(.directoryComparison)))
+        XCTAssertEqual(index.matches("diff", entries: catalog).first?.id, .toolboxMode(.comparison))
+    }
+
+    func testResourceUsageSearchOpensProjectsWithoutOpeningAnyResource() {
+        let index = WorkspaceSearchIndex()
+        let catalog = OverviewToolLibrary.toolEntries + WorkspaceEntry.toolboxEntries
+        for term in ["项目资源引用", "资源引用", "共用资源", "资源关联项目"] {
+            XCTAssertEqual(index.matches(term, entries: catalog).first?.id, .tool(.projects), term)
+            let match = SettingsSearchEntry.matches(term).first
+            XCTAssertEqual(match?.target, .tool(.projects), term)
+            XCTAssertNil(match?.action, term)
+        }
+    }
+
+    func testFailureSearchOpensRunnerAndSettingsOpensTheFullHistory() {
+        let index = WorkspaceSearchIndex()
+        let catalog = OverviewToolLibrary.toolEntries + WorkspaceEntry.toolboxEntries
+        for term in ["按任务排查失败", "失败排查", "启动失败", "运行失败"] {
+            XCTAssertEqual(index.matches(term, entries: catalog).first?.id, .tool(.runner), term)
+            XCTAssertEqual(SettingsSearchEntry.matches(term).first?.target, .tool(.runner), term)
+        }
+    }
+
+    func testPDFPageSizesAreAnIndependentReadOnlyFileTool() {
+        XCTAssertEqual(SidebarDestination.pdfPageSizes.section, .files)
+        let index = WorkspaceSearchIndex()
+        let catalog = OverviewToolLibrary.toolEntries + WorkspaceEntry.toolboxEntries
+        for term in ["PDF 页面尺寸检查", "PDF尺寸", "纸张大小", "纸张尺寸", "横竖混排", "A4", "MediaBox", "cropbox", "PDF page size"] {
+            XCTAssertEqual(index.matches(term, entries: catalog).first?.id, .tool(.pdfPageSizes), term)
+            let match = SettingsSearchEntry.matches(term).first
+            XCTAssertEqual(match?.target, .tool(.pdfPageSizes), term)
+            XCTAssertNil(match?.action)
+            XCTAssertNil(match?.petQuery)
+        }
+        XCTAssertEqual(PinnedTools(rawValue: "pdfPageSizes").destinations, [.pdfPageSizes])
+        XCTAssertTrue(ToolTrigger.choices.contains(.tool(.pdfPageSizes)))
+        let model = PDFPageSizesModel()
+        XCTAssertFalse(model.isBusy)
+        XCTAssertFalse(model.isChoosing)
+        XCTAssertNil(model.report)
+    }
+
+    func testFileEncodingInspectsASelectedFileAndLeavesPasteInspectionSearchIntact() {
+        XCTAssertEqual(SidebarDestination.fileEncoding.section, .files)
+        let index = WorkspaceSearchIndex()
+        let catalog = OverviewToolLibrary.toolEntries + WorkspaceEntry.toolboxEntries
+        for term in ["文本文件编码检查", "文件编码", "文本编码", "文件 BOM", "UTF-16", "UTF32", "零字节", "无效序列", "file encoding"] {
+            XCTAssertEqual(index.matches(term, entries: catalog).first?.id, .tool(.fileEncoding), term)
+            let match = SettingsSearchEntry.matches(term).first
+            XCTAssertEqual(match?.target, .tool(.fileEncoding), term)
+            XCTAssertNil(match?.action)
+            XCTAssertNil(match?.petQuery)
+        }
+        for term in ["文本检查", "BOM", "UTF-8"] {
+            XCTAssertEqual(index.matches(term, entries: catalog).first?.id, .toolboxMode(.inspection), term)
+            XCTAssertEqual(SettingsSearchEntry.matches(term).first?.target, .toolboxMode(.inspection), term)
+        }
+        XCTAssertEqual(PinnedTools(rawValue: "fileEncoding").destinations, [.fileEncoding])
+        XCTAssertTrue(ToolTrigger.choices.contains(.tool(.fileEncoding)))
+        let model = FileEncodingModel()
+        XCTAssertFalse(model.isChoosing || model.isBusy)
+        XCTAssertNil(model.report)
+    }
+
+    func testQRCodeReaderOpensAsAProductivityToolAndHasNoAutomaticInput() {
+        XCTAssertEqual(SidebarDestination.qrCodeReader.section, .productivity)
+        let index = WorkspaceSearchIndex()
+        let catalog = OverviewToolLibrary.toolEntries + WorkspaceEntry.toolboxEntries
+        for term in ["图片二维码读取器", "二维码", "扫码", "识别二维码", "二维码识别", "图片扫码", "QR", "qr code", "QRCode"] {
+            XCTAssertEqual(index.matches(term, entries: catalog).first?.id, .tool(.qrCodeReader), term)
+            let match = SettingsSearchEntry.matches(term).first
+            XCTAssertEqual(match?.target, .tool(.qrCodeReader), term)
+            XCTAssertNil(match?.petQuery)
+            XCTAssertNil(match?.action)
+        }
+        XCTAssertEqual(SettingsSearchEntry.matches("剪贴板智能识别").first?.page, .desktopPet)
+        XCTAssertEqual(PinnedTools(rawValue: "qrCodeReader").destinations, [.qrCodeReader])
+        XCTAssertTrue(ToolTrigger.choices.contains(.tool(.qrCodeReader)))
+    }
+
+    func testReviewAndLookupSearchResultsOnlyNavigateToTheParentPage() {
+        let index = WorkspaceSearchIndex()
+        let catalog = OverviewToolLibrary.toolEntries + WorkspaceEntry.toolboxEntries
+        let cases: [(SidebarDestination, [String])] = [
+            (.terminal, ["查找已打开的标签页", "查找标签页", "终端标签", "标签页查找"]),
+            (.environmentVariables, ["查看引用关系", "变量引用", "引用链", "环境变量依赖"]),
+            (.autoArchive, ["核对整批", "归档撤销", "撤销整批", "整批撤销", "整理记录"])
+        ]
+        for (page, terms) in cases {
+            for term in terms {
+                XCTAssertEqual(index.matches(term, entries: catalog).first?.id, .tool(page), term)
+                let match = SettingsSearchEntry.matches(term).first
+                XCTAssertEqual(match?.target, .tool(page), term)
+                XCTAssertNil(match?.action)
+            }
+        }
+    }
+
+    func testImageMetadataIsSearchableAndOpensWithoutSelectingAnImage() {
+        XCTAssertEqual(SidebarDestination.imageMetadata.section, .productivity)
+        let index = WorkspaceSearchIndex()
+        let catalog = OverviewToolLibrary.toolEntries + WorkspaceEntry.toolboxEntries
+        for term in ["图片元数据检查", "图片元数据", "照片元数据", "图片隐私", "照片隐私", "照片定位", "EXIF", "GPS", "iptc", "image metadata"] {
+            XCTAssertEqual(index.matches(term, entries: catalog).first?.id, .tool(.imageMetadata), term)
+            let match = SettingsSearchEntry.matches(term).first
+            XCTAssertEqual(match?.target, .tool(.imageMetadata), term)
+            XCTAssertNil(match?.petQuery)
+            XCTAssertNil(match?.action)
+        }
+        XCTAssertEqual(index.matches("压缩包清理", entries: catalog).first?.id, .tool(.archiveCleaner))
+        XCTAssertEqual(index.matches("图片扫码", entries: catalog).first?.id, .tool(.qrCodeReader))
+        XCTAssertEqual(PinnedTools(rawValue: "imageMetadata").destinations, [.imageMetadata])
+        XCTAssertTrue(ToolTrigger.choices.contains(.tool(.imageMetadata)))
+        let model = ImageMetadataModel()
+        XCTAssertFalse(model.isChoosing)
+        XCTAssertFalse(model.isBusy)
+        XCTAssertNil(model.report)
+    }
+
+    func testTimeIntervalSearchUsesTheExistingToolboxDestination() {
+        XCTAssertTrue(SidebarDestination.toolbox.summary.contains("时间间隔核对"))
+        for term in ["时间间隔核对", "时间差", "time intervals", "时间戳与跨时区排期"] {
+            XCTAssertEqual(OverviewToolLibrary.matches(term).first, .toolbox, term)
+        }
+    }
+
+    func testWorkdaysOpensAPrivateProductivityDraftWithoutRunningACalculation() {
+        XCTAssertEqual(SidebarDestination.workdays.section, .productivity)
+        let index = WorkspaceSearchIndex()
+        let catalog = OverviewToolLibrary.toolEntries + WorkspaceEntry.toolboxEntries
+        for term in ["工作日计算器", "工作天数", "工作日", "休息日", "调休", "补班", "周末", "business days", "workdays",
+                     "工作日推算", "推算日期", "倒推工期", "截止日", "第几个工作日", "统计区间"] {
+            XCTAssertEqual(index.matches(term, entries: catalog).first?.id, .tool(.workdays), term)
+            let match = SettingsSearchEntry.matches(term).first
+            XCTAssertEqual(match?.target, .tool(.workdays), term)
+            XCTAssertNil(match?.petQuery)
+            XCTAssertNil(match?.action)
+        }
+        XCTAssertEqual(PinnedTools(rawValue: "workdays").destinations, [.workdays])
+        XCTAssertTrue(ToolTrigger.choices.contains(.tool(.workdays)))
+        let model = WorkdaysModel()
+        XCTAssertFalse(model.processing)
+        XCTAssertEqual(model.mode, .range)
+        XCTAssertFalse(model.hasResult)
+        XCTAssertEqual(model.restWeekdays, [6, 7])
+        XCTAssertEqual(index.matches("日期", entries: catalog).first?.id, .toolboxMode(.time))
+        XCTAssertEqual(index.matches("Cron", entries: catalog).first?.id, .toolboxMode(.cron))
+    }
+
+    func testTransferEstimateAndSyncReviewSearchOnlyOpenTheirTools() {
+        let index = WorkspaceSearchIndex()
+        let catalog = OverviewToolLibrary.toolEntries + WorkspaceEntry.toolboxEntries
+        XCTAssertEqual(SidebarDestination.transferEstimate.section, .productivity)
+        for term in ["传输用时估算", "估算用时", "所需速率", "带宽估算", "传输时间", "下载时间", "上传时间",
+                     "网速换算", "Mbps", "MB/s", "MiB/s", "Gbps", "transfer time", "bandwidth"] {
+            XCTAssertEqual(index.matches(term, entries: catalog).first?.id, .tool(.transferEstimate), term)
+            let match = SettingsSearchEntry.matches(term).first
+            XCTAssertEqual(match?.target, .tool(.transferEstimate), term)
+            XCTAssertNil(match?.action)
+        }
+        for term in ["核对全部目录", "目录核对", "同步预览", "预览变更", "同步用时", "同步耗时估算"] {
+            XCTAssertEqual(index.matches(term, entries: catalog).first?.id, .tool(.fileSync), term)
+            let match = SettingsSearchEntry.matches(term).first
+            XCTAssertEqual(match?.target, .tool(.fileSync), term)
+            XCTAssertNil(match?.action)
+        }
+        XCTAssertEqual(PinnedTools(rawValue: "transferEstimate").destinations, [.transferEstimate])
+        XCTAssertTrue(ToolTrigger.choices.contains(.tool(.transferEstimate)))
+        let model = TransferEstimateModel()
+        XCTAssertEqual(model.mode, .duration)
+        XCTAssertFalse(model.canCalculate)
+        XCTAssertNil(model.output)
     }
 
     func testRadixCalculatorIsSearchableAndPinnable() {

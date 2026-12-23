@@ -1,11 +1,35 @@
 import SwiftUI
 
 struct ProjectResource: Identifiable {
+    struct Status {
+        let text: String
+        let severity: AppSeverity
+        var symbol: String?
+    }
+
     let id: ProjectReference
     var entry: WorkspaceEntry
-    var status: String?
+    var status: Status?
     var problem = false
-    var failed = false
+
+    static func command(_ task: RunnerTask, group: String?, state: RunnerTaskState) -> Self {
+        Self(id: .init(kind: .task, objectID: task.id), entry: .command(task, group: group),
+             status: .init(text: state.title, severity: state.severity, symbol: state.symbol), problem: state == .failed)
+    }
+
+    static func sync(_ task: FileSyncTask, server: String?, active: Bool, awaitingTrust: Bool, hasIssue: Bool) -> Self {
+        let failed = !awaitingTrust && !active && task.lastFailure != nil
+        let status: Status?
+        if awaitingTrust { status = .init(text: "待确认服务器身份", severity: .pending) }
+        else if active && hasIssue { status = .init(text: "同步中 · 检查监听", severity: .warning) }
+        else if active { status = .init(text: "同步中", severity: .inProgress) }
+        else if failed { status = .init(text: "同步失败", severity: .error) }
+        else if hasIssue { status = .init(text: "检查监听", severity: .warning) }
+        else { status = nil }
+        // A live transfer can still have an outstanding watcher issue.
+        return Self(id: .init(kind: .sync, objectID: task.id), entry: .sync(task, server: server),
+                    status: status, problem: awaitingTrust || failed || hasIssue)
+    }
 
     // Native menus may discard a multi-line SwiftUI label. Keep the distinguishing text in the title.
     var menuTitle: String { "\(entry.title) · \(entry.subtitle)" }
@@ -23,6 +47,12 @@ struct ProjectResource: Identifiable {
     }
 }
 
+private struct ProjectEditorRequest: Identifiable {
+    let draft: WorkspaceProject
+    var templateName: String?
+    var id: UUID { draft.id }
+}
+
 struct ProjectWorkspaceView: WorkspacePage {
     @ObservedObject var store: ProjectStore
     @ObservedObject var launchpad: LaunchpadRepository
@@ -33,10 +63,45 @@ struct ProjectWorkspaceView: WorkspacePage {
     let chat: AIChatStore
     let settings: TerminalAISettings
     @Environment(\.workspaceActivity) private var activity
-    @State private var editing: WorkspaceProject?
+    @State private var editing: ProjectEditorRequest?
     @State private var deleting: WorkspaceProject?
     @State private var plan: ProjectLaunchPlan?
+    @State private var comparison: ProjectComparison?
+    @State private var usage: ProjectResourceUsageSheet.Request?
     @State private var launchTask: Task<Void, Never>?
+
+    private var reviewing: Bool { comparison != nil || usage != nil }
+    private var hasPresentation: Bool { editing != nil || plan != nil || deleting != nil || reviewing }
+
+    private var canManage: Bool {
+        !store.loadFailed && store.launching == nil && launchTask == nil && !hasPresentation
+    }
+
+    private func compareProject(_ id: UUID) {
+        guard canManage else { return }
+        comparison = ProjectComparison(sourceID: id, in: store, catalog: catalog)
+    }
+
+    private var usageSnapshot: ProjectResourceUsage.Snapshot {
+        .init(projects: store.projects, launchpad: launchpad, runner: runner, sync: sync,
+              servers: servers, python: python, chat: chat)
+    }
+
+    private func showResourceUsage() {
+        guard canManage, !store.projects.isEmpty else { return }
+        usage = .init(snapshot: usageSnapshot)
+    }
+
+    private func createProject() {
+        guard canManage else { return }
+        editing = .init(draft: WorkspaceProject())
+    }
+
+    private func createProject(from id: UUID) {
+        guard canManage, store.selectedID == id, let source = store.projects.first(where: { $0.id == id }) else { return }
+        let title = WorkspaceProject.displayNames(store.projects)[id] ?? source.name
+        editing = .init(draft: source.templateDraft(among: store.projects), templateName: title)
+    }
 
     private var catalog: [ProjectResource] {
         let issues = Set(activity.items.map(\.id))
@@ -47,22 +112,15 @@ struct ProjectWorkspaceView: WorkspacePage {
             guard case let .shortcut(id, _) = entry.id else { return nil }
             let missing = unavailable.contains(id)
             return ProjectResource(id: .init(kind: .shortcut, objectID: id), entry: entry,
-                                   status: missing ? "需重新定位" : nil, problem: missing)
+                                   status: missing ? .init(text: "需重新定位", severity: .warning) : nil, problem: missing)
         }
         rows += runner.tasks.map { task in
-            let state = runner.snapshots[task.id]?.state ?? .stopped
-            return ProjectResource(id: .init(kind: .task, objectID: task.id),
-                                   entry: .command(task, group: task.groupID.flatMap { groups[$0] }),
-                                   status: state.title, problem: state == .failed, failed: state == .failed)
+            ProjectResource.command(task, group: task.groupID.flatMap { groups[$0] },
+                                    state: runner.snapshots[task.id]?.state ?? .stopped)
         }
         rows += sync.tasks.map { task in
-            let active = sync.running.contains(task.id)
-            let trust = sync.isAwaitingTrust(task.id)
-            let failed = !trust && !active && task.lastFailure != nil
-            let status = trust ? "待确认服务器身份" : active ? "同步中" : failed ? "同步失败" : issues.contains(.sync(task.id)) ? "检查监听" : nil
-            return ProjectResource(id: .init(kind: .sync, objectID: task.id),
-                                   entry: .sync(task, server: hosts[task.serverID]),
-                                   status: status, problem: trust || failed || issues.contains(.sync(task.id)), failed: failed)
+            ProjectResource.sync(task, server: hosts[task.serverID], active: sync.running.contains(task.id),
+                                 awaitingTrust: sync.isAwaitingTrust(task.id), hasIssue: issues.contains(.sync(task.id)))
         }
         rows += servers.servers.map { server in
             ProjectResource(id: .init(kind: .server, objectID: server.id),
@@ -75,7 +133,8 @@ struct ProjectWorkspaceView: WorkspacePage {
         rows += chat.sortedSessions.filter { !$0.info.isBlank }.map { session in
             ProjectResource(id: .init(kind: .conversation, objectID: session.id),
                             entry: .init(id: .conversation(session.id), title: session.info.title, subtitle: "AI 对话"),
-                            status: session.approval == nil ? nil : "等待确认", problem: session.approval != nil)
+                            status: session.approval == nil ? nil : .init(text: "等待确认", severity: .pending),
+                            problem: session.approval != nil)
         }
         return ProjectResource.distinguished(rows)
     }
@@ -96,40 +155,67 @@ struct ProjectWorkspaceView: WorkspacePage {
                                        description: Text("新建项目，关联启动台收藏、任务、服务器、Python 环境与对话。"))
             } else {
                 let names = WorkspaceProject.displayNames(store.projects)
-                HStack(spacing: 0) {
-                    List(selection: Binding(get: { store.selectedID }, set: { id in
-                        if let id, id != store.selectedID { activity.review(.project(id)) }
-                    })) {
-                        ForEach(store.projects) { project in
-                            let name = names[project.id] ?? project.name
-                            Label(name, systemImage: project.pinned ? "pin.fill" : "folder")
-                                .lineLimit(1).truncationMode(.middle).tag(project.id).help(name)
-                        }
-                    }.listStyle(.inset).frame(minWidth: 160, idealWidth: 208, maxWidth: 245)
-                    Divider()
-                    if let current = store.projects.first(where: { $0.id == store.selectedID }) {
-                        detail(current, title: names[current.id] ?? current.name)
-                    } else { ContentUnavailableView("选择项目", systemImage: "folder") }
+                GeometryReader { geometry in
+                    let width = geometry.size.width
+                    let sidebarWidth = min(245, max(160, (width * 0.29).rounded()))
+                    HStack(spacing: 0) {
+                        List(selection: Binding(get: { store.selectedID }, set: { id in
+                            if let id, id != store.selectedID { activity.review(.project(id)) }
+                        })) {
+                            ForEach(store.projects) { project in
+                                let name = names[project.id] ?? project.name
+                                Label(name, systemImage: project.pinned ? "pin.fill" : "folder")
+                                    .lineLimit(1).truncationMode(.middle).tag(project.id).help(name)
+                            }
+                        }.listStyle(.inset).frame(width: sidebarWidth)
+                        Divider()
+                        if let current = store.projects.first(where: { $0.id == store.selectedID }) {
+                            detail(current, title: names[current.id] ?? current.name, compact: width - sidebarWidth < 510)
+                        } else { ContentUnavailableView("选择项目", systemImage: "folder") }
+                    }
                 }
             }
         }
+        .disabled(reviewing)
         .appWindowToolbar(.projects, subtitle: "\(store.projects.count) 个项目 · 打开项目只查看状态") {
-            Button("新建项目", systemImage: "plus") { editing = WorkspaceProject() }
-                .appPrimaryToolbarAction().disabled(store.loadFailed || store.launching != nil)
+            Button("资源引用…", systemImage: "link", action: showResourceUsage)
+                .labelStyle(.titleAndIcon).disabled(!canManage || store.projects.isEmpty)
+                .help("查看哪些项目引用了同一资源，以及各项目的启动顺序")
+            Button("新建项目", systemImage: "plus", action: createProject)
+                .appPrimaryToolbarAction().disabled(!canManage)
         }
         .appCommands {
-            if !store.loadFailed && store.launching == nil { AppCommand("新建项目", key: "n") { editing = WorkspaceProject() } }
+            if canManage {
+                AppCommand("新建项目", key: "n", action: createProject)
+                if !store.projects.isEmpty { AppCommand("资源引用…", action: showResourceUsage) }
+                if let id = store.selectedID { AppCommand("项目关联对比…") { compareProject(id) } }
+            }
         }
         .task { await chat.start(settings: settings) }
-        .onDisappear { launchTask?.cancel() }
+        .onDisappear { launchTask?.cancel(); usage = nil }
         .onChange(of: store.selectedID) { _, _ in launchTask?.cancel() }
-        .preference(key: WorkspaceEditorPresented.self, value: editing != nil || plan != nil)
-        .sheet(item: $editing) { project in
-            ProjectEditor(draft: project, catalog: catalog, save: saveProject)
+        .preference(key: WorkspaceEditorPresented.self, value: hasPresentation)
+        .sheet(item: $usage) { request in
+            let current = usage?.id == request.id && !store.loadFailed && store.launching == nil &&
+                launchTask == nil && request.snapshot == usageSnapshot
+            ProjectResourceUsageSheet(request: request, isCurrent: current) {
+                if usage?.id == request.id { usage = nil }
+            }
+            .id(request.id)
+        }
+        .sheet(item: $comparison) { request in
+            ProjectComparisonView(comparison: request, isCurrent: request.isCurrent(in: store, catalog: catalog), select: { id in
+                comparison?.select(id, requestID: request.id, in: store, catalog: catalog) == true
+            }, close: {
+                if comparison?.id == request.id { comparison = nil }
+            })
+        }
+        .sheet(item: $editing) { request in
+            ProjectEditor(draft: request.draft, templateName: request.templateName, catalog: catalog, save: saveProject)
         }
         .sheet(item: $plan) { current in
             ProjectLaunchReview(plan: current) {
-                guard launchTask == nil else { return }
+                guard launchTask == nil, !reviewing else { return }
                 plan = nil
                 launchTask = Task {
                     defer { launchTask = nil }
@@ -140,6 +226,7 @@ struct ProjectWorkspaceView: WorkspacePage {
         .confirmationDialog("删除“\(deleting?.name ?? "")”？", isPresented: Binding(
             get: { deleting != nil }, set: { if !$0 { deleting = nil } }), titleVisibility: .visible, presenting: deleting) { project in
             Button("删除项目", role: .destructive) {
+                guard !reviewing else { return }
                 attempt {
                     try store.remove(project.id)
                     if let id = store.selectedID { activity.recordProjectSelection(id) }
@@ -149,35 +236,48 @@ struct ProjectWorkspaceView: WorkspacePage {
         } message: { _ in Text("仅移除这个项目及其关联。已保存的资源和正在运行的任务都会保留。") }
     }
 
-    private func detail(_ project: WorkspaceProject, title: String) -> some View {
+    private func detail(_ project: WorkspaceProject, title: String, compact: Bool) -> some View {
         let resources = Dictionary(catalog.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let count = project.resources.filter { resources[$0]?.problem != false }.count
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack {
+        let startup = project.orderedStartup
+        let numbers = Dictionary(uniqueKeysWithValues: startup.enumerated().map { ($0.element, $0.offset + 1) })
+        let header = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: AppTokens.inlineGap)) : AnyLayout(HStackLayout())
+        return VStack(alignment: .leading, spacing: AppTokens.rowGap) {
+            header {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(title).font(.title2.bold()).lineLimit(1).truncationMode(.middle).help(title)
                     Text("\(project.resources.count) 项资源 · \(count) 项待处理").font(.callout).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button("编辑") { editing = project }
-                Menu {
-                    Button(project.pinned ? "从总览取消固定" : "固定到总览") {
-                        var updated = project
-                        updated.pinned.toggle()
-                        attempt { try store.save(updated) }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: AppTokens.inlineGap) {
+                    Button("编辑") { if canManage { editing = .init(draft: project) } }.fixedSize()
+                    Menu {
+                        Button("项目关联对比…", systemImage: "rectangle.split.2x1") { compareProject(project.id) }
+                        Button("以此为模板新建…", systemImage: "doc.on.doc") {
+                            createProject(from: project.id)
+                        }
+                        Button(project.pinned ? "从总览取消固定" : "固定到总览") {
+                            guard canManage else { return }
+                            var updated = project
+                            updated.pinned.toggle()
+                            attempt { try store.save(updated) }
+                        }
+                        Divider()
+                        Button("删除项目…", role: .destructive) { if canManage { deleting = project } }
+                    } label: { Image(systemName: "ellipsis") }.menuIndicator(.hidden).fixedSize().accessibilityLabel("更多项目操作")
+                    if compact { Spacer(minLength: 0) }
+                    if !startup.isEmpty {
+                        Button("启动 \(startup.count) 项…", systemImage: "play.fill") {
+                            guard canManage else { return }
+                            if let index = startup.firstIndex(where: { resolve($0) == nil }) {
+                                let ref = startup[index]
+                                let name = resources[ref]?.entry.title ?? "\(ref.kind.page.title) · 关联失效"
+                                let remedy = ref.kind == .task && resources[ref] != nil ? "请检查运行状态、工作目录和 Python 环境。" : "请重新定位或编辑项目中的关联。"
+                                store.notice = "无法启动第 \(index + 1) 项“\(name)”。\(remedy)"
+                            } else { attempt { plan = try ProjectLaunchPlan(project: project, resolve: resolve) } }
+                        }.buttonStyle(.borderedProminent).fixedSize()
                     }
-                    Button("删除项目…", role: .destructive) { deleting = project }
-                } label: { Image(systemName: "ellipsis") }.menuIndicator(.hidden).fixedSize().accessibilityLabel("更多项目操作")
-                if !project.startup.isEmpty {
-                    Button("启动 \(project.startup.count) 项…", systemImage: "play.fill") {
-                        if let ref = project.resources.first(where: { project.startup.contains($0) && resolve($0) == nil }) {
-                            let name = resources[ref]?.entry.title ?? "\(ref.kind.page.title) · 关联失效"
-                            let remedy = ref.kind == .task && resources[ref] != nil ? "请检查运行状态、工作目录和 Python 环境。" : "请重新定位或编辑项目中的关联。"
-                            store.notice = "无法启动“\(name)”。\(remedy)"
-                        } else { attempt { plan = try ProjectLaunchPlan(project: project, resolve: resolve) } }
-                    }.buttonStyle(.borderedProminent)
                 }
-            }.disabled(store.launching != nil)
+            }.disabled(!canManage)
             Divider()
             if project.resources.isEmpty {
                 ContentUnavailableView("还没有关联资源", systemImage: "link", description: Text("点按编辑，从现有工具中选择资源与启动项。"))
@@ -189,23 +289,16 @@ struct ProjectWorkspaceView: WorkspacePage {
                                 Button { activity.review(row.entry.id) } label: {
                                     HStack(spacing: 12) {
                                         OverviewToolIcon(ref.kind.page, size: 32)
-                                        VStack(alignment: .leading, spacing: 3) {
-                                            Text(row.entry.title).fontWeight(.medium)
-                                            Text(row.entry.subtitle).font(.callout).foregroundStyle(.secondary)
-                                        }.lineLimit(1)
-                                        Spacer(minLength: 0)
-                                        if project.startup.contains(ref) { Image(systemName: "play.circle").help("已加入启动项") }
-                                        if let status = row.status {
-                                            Text(status).lineLimit(1).fixedSize().foregroundStyle(row.failed ? Color.red : row.problem ? .orange : .secondary)
-                                        }
+                                        ProjectResourceSummary(reference: ref, resource: row, startupNumber: numbers[ref], compact: compact)
                                         Image(systemName: "chevron.forward").foregroundStyle(.tertiary)
                                     }.padding(12).appSurface()
                                 }.buttonStyle(AppCardButtonStyle()).help(row.menuTitle)
                             } else {
-                                HStack {
-                                    Label("\(ref.kind.page.title) · 关联失效", systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
-                                    Spacer()
-                                    Button("重新关联…") { editing = project }.disabled(store.launching != nil)
+                                HStack(spacing: AppTokens.rowGap) {
+                                    OverviewToolIcon(ref.kind.page, size: 32)
+                                    ProjectResourceSummary(reference: ref, resource: nil, startupNumber: numbers[ref], compact: compact)
+                                    Button("重新关联…") { if canManage { editing = .init(draft: project) } }
+                                        .fixedSize().disabled(!canManage)
                                 }.padding(12).appSurface()
                             }
                         }
@@ -248,69 +341,100 @@ struct ProjectWorkspaceView: WorkspacePage {
     }
 
     private func saveProject(_ draft: WorkspaceProject) throws {
+        guard !reviewing else { throw ProjectError.invalid }
         try store.save(draft)
         // Saving already selected it. Record history without posting a delayed navigation request.
         activity.recordProjectSelection(draft.id)
     }
 }
 
+private struct ProjectResourceSummary: View {
+    let reference: ProjectReference
+    let resource: ProjectResource?
+    var startupNumber: Int?
+    var compact = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(resource?.entry.title ?? reference.kind.page.title).fontWeight(.medium).truncationMode(.middle)
+            if startupNumber != nil || resource != nil {
+                HStack(spacing: AppTokens.inlineGap) {
+                    if let startupNumber {
+                        Text("启动项 \(startupNumber)").fontWeight(.medium).monospacedDigit().fixedSize()
+                            .accessibilityLabel("第 \(startupNumber) 个启动项")
+                    }
+                    if let resource { Text(resource.entry.subtitle).foregroundStyle(.secondary).truncationMode(.middle) }
+                }.font(.callout)
+            }
+            if compact { badge }
+        }.lineLimit(1)
+        Spacer(minLength: 0)
+        if !compact { badge }
+    }
+
+    @ViewBuilder private var badge: some View {
+        if resource == nil {
+            AppStatusBadge("关联失效", severity: .warning).fixedSize()
+        } else if let status = resource?.status {
+            AppStatusBadge(status.text, severity: status.severity, symbol: status.symbol).fixedSize()
+        }
+    }
+}
+
 private struct ProjectEditor: View {
+    private enum Page { case resources, startup }
+
     @State var draft: WorkspaceProject
+    var templateName: String?
     let catalog: [ProjectResource]
     let save: (WorkspaceProject) throws -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var page: Page = .resources
     @State private var query = ""
     @State private var error: String?
 
     var body: some View {
-        let known = Set(catalog.map(\.id))
-        let filtered = catalog.filter { query.isEmpty || $0.entry.title.localizedCaseInsensitiveContains(query) || $0.entry.subtitle.localizedCaseInsensitiveContains(query) }
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("项目设置").font(.title2.bold())
+                if let templateName {
+                    Text("从模板新建项目").font(.title2.bold()).fixedSize()
+                    Text(templateName).lineLimit(1).truncationMode(.middle).help(templateName).foregroundStyle(.secondary)
+                } else {
+                    Text("项目设置").font(.title2.bold())
+                }
                 Spacer()
-                Toggle("固定到总览", isOn: $draft.pinned)
+                Toggle("固定到总览", isOn: $draft.pinned).fixedSize()
             }
             TextField("项目名称", text: $draft.name).textFieldStyle(.roundedBorder)
-            TextField("筛选收藏、服务器、任务、环境和对话", text: $query).textFieldStyle(.roundedBorder)
-            Text("先关联资源，再勾选需要一起启动的项目。每次启动前都会显示清单。")
-                .font(.callout).foregroundStyle(.secondary)
-            List {
-                ForEach(draft.resources.filter { !known.contains($0) }) { ref in
-                    let replacements = ProjectResource.replacements(for: ref, in: draft, catalog: catalog)
-                    HStack {
-                        Text("\(ref.kind.page.title) · 关联失效").foregroundStyle(.orange)
-                        Spacer()
-                        if replacements.isEmpty {
-                            Text("暂无可关联的同类资源").font(.callout).foregroundStyle(.secondary)
-                        } else {
-                            Menu("重新关联") {
-                                ForEach(replacements) { row in
-                                    Button(row.menuTitle) { draft.replace(ref, with: row.id) }
-                                }
-                            }.fixedSize()
-                        }
-                        Button("移除") { draft.setLinked(false, ref) }
+            HStack {
+                Picker("项目设置", selection: $page) {
+                    Text("关联资源").tag(Page.resources)
+                    Text("启动顺序（\(draft.startup.count)）").tag(Page.startup)
+                }.pickerStyle(.segmented).labelsHidden().fixedSize()
+                Spacer(minLength: AppTokens.inlineGap)
+                if page == .resources {
+                    // Filtering is live. Keep Return in the search field instead of saving the sheet.
+                    LocalToolSearchField(prompt: "筛选收藏、服务器、任务、环境和对话", text: $query,
+                                         findTitle: "搜索可关联的项目资源",
+                                         onCancel: { if query.isEmpty { dismiss() } else { query = "" } }, onSubmit: {})
+                }
+            }.frame(height: 26)
+            Text(instructions).font(.callout).foregroundStyle(.secondary)
+            Group {
+                if page == .resources {
+                    resourceList
+                } else if draft.startup.isEmpty {
+                    ContentUnavailableView {
+                        Label("还没有启动项", systemImage: "list.number")
+                    } description: {
+                        Text("关联启动台收藏或命令任务，然后勾选「一起启动」。")
+                    } actions: {
+                        Button("选择关联资源") { query = ""; page = .resources }
                     }
+                } else {
+                    ProjectStartupOrder(draft: $draft, catalog: catalog)
                 }
-                ForEach(filtered) { row in
-                    let linked = draft.resources.contains(row.id)
-                    HStack(spacing: 8) {
-                        Toggle(isOn: Binding(get: { linked }, set: { draft.setLinked($0, row.id) })) {
-                            Text(row.entry.title).lineLimit(1)
-                        }
-                        Text(row.entry.subtitle).font(.callout).foregroundStyle(.secondary).lineLimit(1)
-                        Spacer()
-                        if row.id.kind == .shortcut && row.problem { Text("需重新定位").font(.callout).foregroundStyle(.orange) }
-                        if linked && row.id.launchable {
-                            Toggle("一起启动", isOn: Binding(get: { draft.startup.contains(row.id) }, set: { on in
-                                if on { draft.startup.insert(row.id) } else { draft.startup.remove(row.id) }
-                            })).disabled(row.id.kind == .shortcut && row.problem && !draft.startup.contains(row.id))
-                        }
-                    }.padding(.vertical, 3).help(row.menuTitle)
-                }
-                if filtered.isEmpty { Text(catalog.isEmpty ? "请先在对应工具中添加资源。" : "没有匹配的资源").foregroundStyle(.secondary) }
-            }.listStyle(.inset).frame(height: 245)
+            }.frame(maxWidth: .infinity).frame(height: 245)
             if let error { Text(error).foregroundStyle(.red) }
             HStack {
                 Text("已关联 \(draft.resources.count) 项 · 启动 \(draft.startup.count) 项").foregroundStyle(.secondary)
@@ -322,6 +446,115 @@ private struct ProjectEditor: View {
             }
         }.padding(22).frame(width: 575)
     }
+
+    private var instructions: String {
+        if page == .startup { return "按清单顺序发起启动，不等待命令执行结束。可在「关联资源」中更改启动项。" }
+        if templateName != nil { return "两个项目共用关联的资源。需要一起启动的收藏和任务，请重新勾选。" }
+        return "先关联资源，再勾选「一起启动」。启动前会显示确认清单。"
+    }
+
+    private var resourceList: some View {
+        let known = Set(catalog.map(\.id))
+        let filtered = catalog.filter { query.isEmpty || $0.entry.title.localizedCaseInsensitiveContains(query) || $0.entry.subtitle.localizedCaseInsensitiveContains(query) }
+        return List {
+            ForEach(draft.resources.filter { !known.contains($0) }) { ref in
+                let replacements = ProjectResource.replacements(for: ref, in: draft, catalog: catalog)
+                HStack {
+                    Text("\(ref.kind.page.title) · 关联失效").foregroundStyle(.orange)
+                    Spacer()
+                    if replacements.isEmpty {
+                        Text("暂无可关联的同类资源").font(.callout).foregroundStyle(.secondary)
+                    } else {
+                        Menu("重新关联") {
+                            ForEach(replacements) { row in
+                                Button(row.menuTitle) { draft.replace(ref, with: row.id) }
+                            }
+                        }.fixedSize()
+                    }
+                    Button("移除") { draft.setLinked(false, ref) }
+                }
+            }
+            ForEach(filtered) { row in
+                let linked = draft.resources.contains(row.id)
+                HStack(spacing: 8) {
+                    Toggle(isOn: Binding(get: { linked }, set: { draft.setLinked($0, row.id) })) {
+                        Text(row.entry.title).lineLimit(1)
+                    }
+                    Text(row.entry.subtitle).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                    Spacer()
+                    if row.id.kind == .shortcut && row.problem { AppStatusBadge("需重新定位", severity: .warning).fixedSize() }
+                    if linked && row.id.launchable {
+                        Toggle("一起启动", isOn: Binding(get: { draft.startup.contains(row.id) }, set: { on in
+                            if on { draft.startup.insert(row.id) } else { draft.startup.remove(row.id) }
+                        }))
+                        .accessibilityLabel("一起启动 · \(row.menuTitle)")
+                        .disabled(row.id.kind == .shortcut && row.problem && !draft.startup.contains(row.id))
+                    }
+                }.padding(.vertical, 3).help(row.menuTitle)
+            }
+            if filtered.isEmpty { Text(catalog.isEmpty ? "请先在对应工具中添加资源。" : "没有匹配的资源").foregroundStyle(.secondary) }
+        }.listStyle(.inset)
+    }
+}
+
+private struct ProjectStartupOrder: View {
+    private struct Move: Hashable {
+        let reference: ProjectReference
+        let offset: Int
+    }
+
+    @Binding var draft: WorkspaceProject
+    let catalog: [ProjectResource]
+    @FocusState private var focus: Move?
+    @State private var moved: ProjectReference?
+
+    var body: some View {
+        let startup = draft.orderedStartup
+        let resources = Dictionary(catalog.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        ScrollViewReader { proxy in
+            List {
+                ForEach(startup.enumerated(), id: \.element.id) { index, ref in
+                    let row = resources[ref]
+                    let name = row?.menuTitle ?? "\(ref.kind.page.title) · 关联失效"
+                    HStack(spacing: AppTokens.inlineGap) {
+                        Text("\(index + 1)").font(.headline).monospacedDigit().frame(minWidth: 24, alignment: .trailing)
+                            .accessibilityLabel("第 \(index + 1) 项")
+                        ProjectResourceSummary(reference: ref, resource: row)
+                        moveButton(ref, name: name, index: index, count: startup.count, by: -1)
+                        moveButton(ref, name: name, index: index, count: startup.count, by: 1)
+                    }
+                    .frame(minHeight: AppTokens.minRowHeight)
+                    .alignmentGuide(.listRowSeparatorLeading) { _ in 24 + AppTokens.inlineGap }
+                    .help(name).id(ref)
+                }
+            }
+            .listStyle(.inset)
+            .onChange(of: startup) { _, _ in
+                if let moved { proxy.scrollTo(moved) }
+            }
+        }
+    }
+
+    private func moveButton(_ ref: ProjectReference, name: String, index: Int, count: Int, by offset: Int) -> some View {
+        let title = offset < 0 ? "上移" : "下移"
+        let move = Move(reference: ref, offset: offset)
+        let destination = index + offset
+        return Button {
+            let wasFocused = focus == move
+            moved = ref
+            draft.moveStartup(ref, by: offset)
+            if wasFocused {
+                let next = (0..<count).contains(destination + offset) ? offset : -offset
+                focus = Move(reference: ref, offset: next)
+            }
+            AccessibilityNotification.Announcement("\(name)已移至第 \(destination + 1) 项，共 \(count) 项").post()
+        } label: {
+            Label("\(title) · \(name)", systemImage: offset < 0 ? "chevron.up" : "chevron.down")
+                .labelStyle(.iconOnly).frame(width: 28, height: 28).contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless).focused($focus, equals: move)
+        .disabled(!(0..<count).contains(destination)).help(title)
+    }
 }
 
 private struct ProjectLaunchReview: View {
@@ -331,12 +564,12 @@ private struct ProjectLaunchReview: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("启动“\(plan.project.name)”").font(.title2.bold()).lineLimit(1)
-            Text("将按顺序打开收藏或运行已保存的命令。如有失败，保留已启动的项目并停止后续操作。")
+            Text("按清单顺序发起启动，不等待命令执行结束。某项未能启动时，保留已启动的项目并停止后续操作。")
                 .foregroundStyle(.secondary)
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    ForEach(plan.actions) { row in
-                        Text(row.action.name).font(.headline)
+                    ForEach(plan.actions.enumerated(), id: \.element.id) { index, row in
+                        Text("\(index + 1). \(row.action.name)").font(.headline).monospacedDigit()
                         Text(row.action.summary).font(.system(.callout, design: .monospaced))
                             .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                         Divider()

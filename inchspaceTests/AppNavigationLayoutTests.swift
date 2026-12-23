@@ -212,6 +212,57 @@ final class AppNavigationLayoutTests: XCTestCase {
         XCTAssertEqual(window.title, SidebarDestination.remoteFiles.title)
     }
 
+    func testToolboxSearchWaitsForDirtyPageConfirmationAndCanSwitchInPlace() throws {
+        let navigation = PageNavigationFixture()
+        let model = DeveloperToolbox()
+        model.input = "[123]"
+        navigation.routeCenter = NotificationCenter()
+        navigation.sources = try makeSearchSources(toolbox: model)
+        navigation.selection = .environmentVariables
+        navigation.dirtyPage = .environmentVariables
+        let window = makeWindow(for: navigation)
+        defer { window.close() }
+        window.orderBack(nil)
+        waitForLayout(in: window) { navigation.appearances.last == .environmentVariables }
+
+        func submit(_ text: String) throws {
+            let field = try XCTUnwrap(toolbarSearchFields(in: window).first)
+            field.stringValue = text
+            XCTAssertTrue(field.sendAction(field.action, to: field.target))
+            waitForLayout(in: window) { navigation.libraryVisible }
+            XCTAssertEqual(field.delegate?.control?(field, textView: NSTextView(),
+                doCommandBy: #selector(NSResponder.insertNewline(_:))), true)
+        }
+        func choose(_ title: String) throws {
+            waitForLayout(in: window) { window.attachedSheet != nil }
+            XCTAssertEqual(navigation.selection, .environmentVariables)
+            XCTAssertEqual(model.mode, .json)
+            let sheet = try XCTUnwrap(window.attachedSheet?.contentView)
+            let button = try XCTUnwrap(descendants(of: sheet).compactMap { $0 as? NSButton }.first { $0.title == title })
+            button.performClick(nil)
+            waitForLayout(in: window) { window.attachedSheet == nil && !navigation.libraryVisible }
+        }
+
+        try submit("CSV")
+        try choose("继续编辑")
+        XCTAssertEqual(navigation.selection, .environmentVariables)
+        XCTAssertEqual(model.mode, .json)
+        // A settings search delivers the same typed target through the window's notification center.
+        let target = try XCTUnwrap(SettingsSearchEntry.matches("ISO 8601").first?.target)
+        WorkspaceRoute.review(target, center: navigation.routeCenter)
+        try choose("放弃更改并打开开发工具箱")
+        waitForLayout(in: window) { navigation.appearances.last == .toolbox && model.mode == .time }
+        model.isoTime = "unfinished"
+        try submit("列表运算")
+        waitForLayout(in: window) { !navigation.libraryVisible && model.mode == .lists }
+        try submit("开发工具箱")
+        waitForLayout(in: window) { !navigation.libraryVisible }
+        XCTAssertEqual(model.mode, .lists)
+        XCTAssertEqual(navigation.appearances, [.environmentVariables, .toolbox])
+        XCTAssertEqual(model.isoTime, "unfinished")
+        XCTAssertEqual(model.json, "[123]")
+    }
+
     func testOversizedDetailDoesNotMoveSidebarWhenWindowShrinks() {
         let host = NSHostingView(rootView: AppNavigationShell(selection: .constant(.pythonEnvironments)) { _ in
             HStack {
@@ -333,6 +384,8 @@ final class AppNavigationLayoutTests: XCTestCase {
 
 private final class PageNavigationFixture: ObservableObject {
     @Published var selection: SidebarDestination = .overview
+    var sources: WorkspaceSources?
+    var routeCenter = NotificationCenter.default
     var dirtyPage: SidebarDestination?
     var visits: [SidebarDestination: Int] = [:]
     var appearances: [SidebarDestination] = []
@@ -344,7 +397,7 @@ private struct PageNavigationHost: View {
     @ObservedObject var navigation: PageNavigationFixture
 
     var body: some View {
-        AppNavigationShell(selection: $navigation.selection) { destination in
+        AppNavigationShell(selection: $navigation.selection, routeCenter: navigation.routeCenter, sources: navigation.sources) { destination in
             RouteFixturePage(destination: destination, navigation: navigation)
         }
     }

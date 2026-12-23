@@ -64,6 +64,17 @@ final class ProjectAndToolboxTests: XCTestCase {
         XCTAssertFalse(bytes.contains("/example"))
     }
 
+    func testToolboxUtilitiesCanBeFoundInToolAndSettingsSearch() {
+        let index = WorkspaceSearchIndex()
+        let catalog = SidebarDestination.allCases.map(WorkspaceEntry.tool)
+        for query in ["文本对比", "文本 差异", "diff", "COMPARE", "CSV", "TSV", "表格转 JSON", "制表符",
+                      "列表运算", "列表去重", "交集", "差集", "并集", "ISO 8601", "iso8601", "毫秒", "时区"] {
+            XCTAssertTrue(SidebarDestination.toolbox.matches(query), query)
+            XCTAssertTrue(index.matches(query, entries: catalog, from: .overview).contains { $0.id == .tool(.toolbox) }, query)
+            XCTAssertTrue(SettingsSearchEntry.matches(query).contains { $0.page == .toolbox }, query)
+        }
+    }
+
     func testJSONFormatPreservesEscapesAndNumberSpelling() throws {
         let raw = #"{"large":123456789012345678901,"s":"quote\" [a] ,","list":[1e-7,true,false,{}]}"#
         let pretty = try DeveloperToolbox.formatJSON(raw, pretty: true)

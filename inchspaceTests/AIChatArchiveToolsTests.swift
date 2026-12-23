@@ -31,7 +31,8 @@ final class AIChatArchiveToolsTests: XCTestCase {
         let defaults: UserDefaults
     }
 
-    private func fixture(consent: Bool = true, bookmark: Bool = true, watching: Bool = false, paired: Bool = true) async throws -> Fixture {
+    private func fixture(consent: Bool = true, bookmark: Bool = true, watching: Bool = false,
+                         paired: Bool = true, removedFolder: Bool = false) async throws -> Fixture {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defaults.set(true, forKey: "archive.autopilot.onboarded")
         defaults.set(consent, forKey: "archive.autopilot.aiConsent")
@@ -46,6 +47,15 @@ final class AIChatArchiveToolsTests: XCTestCase {
                                    bookmark: bookmark ? try SecurityScopedBookmarkService.makeWritableBookmark(for: workspace) : nil,
                                    directoryPermission: .init(canCreate: true, canRemoveEmpty: true))
         try await service.configure(.init(folders: [folder], stableSeconds: 0))
+        if removedFolder {
+            try FileManager.default.createDirectory(at: workspace.appending(path: "Empty"), withIntermediateDirectories: false)
+            let context = try await service.prepareContext(paths: [])
+            let action = ArchiveAIDirectoryRequest(action: .removeEmpty, rootID: folder.id.uuidString,
+                                                   relativePath: "Empty", reason: "清理")
+            let preview = try await service.previewAI(.init(summary: "整理", directories: [action], files: []), contextID: context.id)
+            let plan = try await service.applyAI(preview.id)
+            XCTAssertEqual(plan.status, .complete)
+        }
         let planner = ArchiveStagePlanner(audit: { _ in .init(folders: []) }, review: { [weak self] request in
             self?.reviews += 1
             return Dictionary(uniqueKeysWithValues: request.files.map {
@@ -284,5 +294,112 @@ final class AIChatArchiveToolsTests: XCTestCase {
         model.cancelRun()
         try await waitForIdle(model)
         XCTAssertEqual(reviews, 0)
+    }
+
+    func testWatchingDefersChangesAndInvalidatesReviewUntilItCloses() async throws {
+        let f = try await fixture(watching: true, removedFolder: true)
+        let model = f.tools.model
+        defer { model.setWatching(false) }
+        let batch = try XCTUnwrap(model.batches.first)
+        let request = try XCTUnwrap(model.reviewBatch(batch))
+        let reads = keys.reads
+        XCTAssertTrue(model.isWatching)
+        XCTAssertTrue(try f.tools.targets(for: .archiveOrganize).isEmpty)
+        model.organize()
+        XCTAssertFalse(model.isRunning)
+        XCTAssertTrue(model.canConfirmBatch(request))
+        model.folderChanged()
+        let invalidated = model.workspaceRevision
+        model.folderChanged()
+        XCTAssertEqual(model.workspaceRevision, invalidated)
+        XCTAssertEqual(keys.reads, reads)
+        XCTAssertFalse(model.canConfirmBatch(request))
+        XCTAssertFalse(model.isRunning)
+        XCTAssertTrue(model.isWatching)
+        model.cancelBatchReview(request)
+        XCTAssertTrue(model.isRunning)
+        let afterStart = keys.reads
+        XCTAssertGreaterThan(afterStart, reads)
+        try await waitForIdle(model)
+        XCTAssertEqual(keys.reads, afterStart)
+        XCTAssertFalse(ArchiveFileSystem.exists(workspace.appending(path: "Empty")))
+        XCTAssertEqual(model.batches.first?.id, batch.id)
+    }
+
+    func testPausingWhileReviewIsOpenDropsDeferredEventsAndRefusesTheConfirmation() async throws {
+        let f = try await fixture(watching: true, removedFolder: true)
+        let model = f.tools.model
+        defer { model.setWatching(false) }
+        let request = try XCTUnwrap(model.reviewBatch(try XCTUnwrap(model.batches.first)))
+        let reads = keys.reads
+        model.folderChanged()
+        let pause = try XCTUnwrap(f.tools.targets(for: .archivePause).first)
+        _ = try await f.tools.execute(.archivePause, target: pause)
+        await model.confirmBatch(request)
+        XCTAssertFalse(model.isRunning)
+        XCTAssertFalse(model.isReviewingBatch)
+        XCTAssertFalse(model.isWatching)
+        XCTAssertFalse(f.defaults.bool(forKey: "archive.autopilot.watching"))
+        XCTAssertEqual(keys.reads, reads)
+        XCTAssertFalse(ArchiveFileSystem.exists(workspace.appending(path: "Empty")))
+    }
+
+    func testConfirmedBatchRestoresMonitoringWithoutStartingAnotherPass() async throws {
+        let f = try await fixture(watching: true, removedFolder: true)
+        let model = f.tools.model
+        defer { model.setWatching(false) }
+        let batch = try XCTUnwrap(model.batches.first)
+        let request = try XCTUnwrap(model.reviewBatch(batch))
+        let reads = keys.reads
+        let first = Task { await model.confirmBatch(request) }
+        let second = Task { await model.confirmBatch(request) }
+        await first.value
+        await second.value
+        XCTAssertTrue(model.isWatching)
+        XCTAssertTrue(f.defaults.bool(forKey: "archive.autopilot.watching"))
+        XCTAssertEqual(model.activity, .idle)
+        XCTAssertFalse(model.isRunning)
+        XCTAssertTrue(model.canInspectWorkspace)
+        XCTAssertTrue(model.batches.isEmpty)
+        XCTAssertTrue(try ArchiveDirectoryFileSystem.isEmpty(workspace.appending(path: "Empty")))
+        XCTAssertEqual(keys.reads, reads)
+    }
+
+    func testCancelledConfirmationDoesNotConsumeALaterReviewOrStopMonitoring() async throws {
+        let f = try await fixture(watching: true, removedFolder: true)
+        let model = f.tools.model
+        defer { model.setWatching(false) }
+        let batch = try XCTUnwrap(model.batches.first)
+        let request = try XCTUnwrap(model.reviewBatch(batch))
+        let cancelled = Task { await model.confirmBatch(request) }
+        cancelled.cancel()
+        await cancelled.value
+        let next = try XCTUnwrap(model.reviewBatch(batch))
+        await model.confirmBatch(request)
+        model.cancelBatchReview(request)
+        XCTAssertTrue(model.canConfirmBatch(next))
+        XCTAssertTrue(model.isWatching)
+        XCTAssertFalse(ArchiveFileSystem.exists(workspace.appending(path: "Empty")))
+        model.cancelBatchReview(next)
+        XCTAssertFalse(model.isRunning)
+    }
+
+    func testQueuedWatcherDeliveryCannotCrossAStopAndRestart() async throws {
+        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var delivered: [String] = []
+        // FSEvents can also deliver the absolute path of the newly created workspace.
+        // Compare only the two synthetic callbacks across the restart.
+        let watcher = ArchiveFolderWatcher(changedPaths: { paths in
+            delivered.append(contentsOf: paths.filter { $0 == "old" || $0 == "current" })
+        })
+        defer { watcher.stop() }
+        XCTAssertTrue(watcher.start(url: workspace))
+        watcher.enqueue(["old"])
+        watcher.stop()
+        XCTAssertTrue(watcher.start(url: workspace))
+        watcher.enqueue(["current"])
+        for _ in 0..<100 where !delivered.contains("current") { try await Task.sleep(for: .milliseconds(2)) }
+        XCTAssertEqual(delivered, ["current"])
     }
 }

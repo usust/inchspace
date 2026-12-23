@@ -83,7 +83,7 @@ struct AppNavigationShell<Detail: View>: View {
     private var searchResults: [WorkspaceEntry] {
         let query = toolLibrary.searchTerm
         guard !query.isEmpty else { return [] }
-        let catalog = OverviewToolLibrary.toolEntries + (sources?.resources ?? [])
+        let catalog = sources?.searchCatalog ?? OverviewToolLibrary.toolEntries
         return searchIndex.matches(query, entries: catalog, kind: toolLibrary.kind, from: selection, recent: viewed.targets)
     }
 

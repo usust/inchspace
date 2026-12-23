@@ -57,7 +57,7 @@ final class RunnerStore: ObservableObject {
             do { history = try RunnerHistory.load(from: persistence.historyURL, taskIDs: Set(snapshots.keys)) }
             catch {
                 historyUnreadable = true
-                historyError = "无法读取运行历史，已保留原文件。可修复后重新打开应用，或清空全部历史重新记录。"
+                historyError = "无法读取运行历史，已保留原文件。可在修复后重新打开应用，或选择「全部任务」并重置全部历史。"
             }
         } catch {
             let failure = RunnerError.processFailed("无法读取任务库，已保留原文件。请检查权限或恢复配置后重新打开应用。\n\(error.localizedDescription)")
@@ -229,7 +229,7 @@ final class RunnerStore: ObservableObject {
     }
 
     func delete(_ id: UUID) {
-        guard snapshots[id]?.state != .running, snapshots[id]?.state != .paused else {
+        guard snapshots[id]?.state.isActive != true, !isStopping(id) else {
             present(RunnerError.processFailed("请先停止任务，再将它删除。"))
             return
         }

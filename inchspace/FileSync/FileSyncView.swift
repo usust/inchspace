@@ -186,11 +186,13 @@ struct FileSyncView: WorkspacePage {
         }
         .sheet(isPresented: presentsSheet, onDismiss: { editing = nil }) {
             if let preview {
-                FileSyncPreviewSheet(store: store, manager: manager, request: preview, close: { self.preview = nil }, run: {
-                    guard store.isCurrent(preview) else { return }
+                FileSyncPreviewSheet(store: store, manager: manager, request: preview, close: {
+                    if self.preview?.id == preview.id { self.preview = nil }
+                }, run: {
+                    guard self.preview?.id == preview.id, store.isReady(for: manager), store.isCurrent(preview) else { return }
                     self.preview = nil
                     store.run(preview.task.id)
-                })
+                }).id(preview.id)
             } else if let history {
                 FileSyncHistorySheet(store: store, scope: history, close: { self.history = nil })
             } else if store.showsEditor {
@@ -393,7 +395,9 @@ private struct FileSyncEditor: View {
             Button("启用并保存", role: .destructive, action: save)
         } message: { Text("\(task.localPath) 中远程不存在的文件会被删除，请确认这里是任务专用的文件夹。") }
         .sheet(item: $preview) { request in
-            FileSyncPreviewSheet(store: store, manager: manager, request: request, close: { preview = nil })
+            FileSyncPreviewSheet(store: store, manager: manager, request: request, close: {
+                if preview?.id == request.id { preview = nil }
+            })
         }
     }
 

@@ -10,6 +10,7 @@ struct ConfigurationBackupSettingsSection: View {
     @ObservedObject var repository: LaunchpadRepository
     @ObservedObject var preferences: AppWindowPreferences
     @State private var isChoosingFile = false
+    @State private var comparing = false
     @State private var isBusy = false
     @State private var preview: ImportPreview?
     @State private var pendingImport: (ConfigurationBackup, Set<ConfigurationBackup.Section>)?
@@ -22,26 +23,34 @@ struct ConfigurationBackupSettingsSection: View {
     @State private var messageTitle = "配置备份"
     private let coordinator = ConfigurationImportCoordinator()
 
+    private var occupied: Bool {
+        isBusy || comparing || isChoosingFile || preview != nil || choosesExportSections || pendingExport || pendingImport != nil
+    }
+
     var body: some View {
         Group {
             Section("配置备份") {
                 LabeledContent("选择要备份的内容") {
-                    Button("导出配置…") { choosesExportSections = true }.disabled(isBusy)
+                    Button("导出配置…") { choosesExportSections = true }.disabled(occupied)
                 }
                 LabeledContent("从备份恢复") {
-                    Button("导入配置…") { isChoosingFile = true }.disabled(isBusy)
+                    Button("导入配置…") { isChoosingFile = true }.disabled(occupied)
+                }
+                LabeledContent("只读查看配置差异") {
+                    Button("对比两份备份…") { comparing = true }.disabled(occupied)
                 }
                 Text("可单独迁移启动台、通用设置、导航与总览布局、工具偏好。导入前会保存所选分区的本机恢复备份。")
                     .font(.callout).foregroundStyle(.secondary)
                 if isBusy { ProgressView("正在处理配置…").controlSize(.small) }
             }
             Section("恢复记录") {
-                LabeledContent("导入前的本机备份") { Button("在访达中查看", action: revealRecoveryDirectory) }
+                LabeledContent("导入前的本机备份") { Button("在访达中查看", action: revealRecoveryDirectory).disabled(occupied) }
             }
             if let message {
                 Section { AppBanner(messageTitle + "\n" + message, severity: messageSeverity) }
             }
         }
+        .sheet(isPresented: $comparing) { ConfigurationBackupComparisonView() }
         .fileImporter(
             isPresented: $isChoosingFile,
             allowedContentTypes: [.inchspaceBackup],

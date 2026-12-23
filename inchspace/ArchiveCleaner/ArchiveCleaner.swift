@@ -59,11 +59,49 @@ nonisolated enum ArchiveCleaner {
     }
 
     static func preview(_ source: URL, limits: Limits) throws -> (total: Int, matched: Int) {
+        try scan(source, limits: limits) { _ in }
+    }
+
+    static let sampleByteLimit = 192
+
+    /// Only the local in-place review needs names. Count-only callers do not collect paths.
+    static func review(_ source: URL, limits: Limits) throws -> (total: Int, matched: Int, samples: [String]) {
+        let limit = 3
+        var files: [String] = [], directories: [String] = []
+        let counts = try scan(source, limits: limits) { path in
+            guard files.count < limit else { return }
+            if path.hasSuffix("/") {
+                if directories.count < limit { directories.append(sample(path)) }
+            } else {
+                files.append(sample(path))
+            }
+        }
+        // As in verifyChanges, prefer files over directory records and count duplicates.
+        return (counts.total, counts.matched, files + directories.prefix(limit - files.count))
+    }
+
+    /// Keep both the enclosing path and file name, without retaining the entire tar listing.
+    private static func sample(_ path: String) -> String {
+        let bytes = path.utf8
+        guard bytes.count > sampleByteLimit else { return path }
+        let available = sampleByteLimit - "…".utf8.count
+        var left = bytes.index(bytes.startIndex, offsetBy: available / 2)
+        var right = bytes.index(bytes.endIndex, offsetBy: -(available - available / 2))
+        while bytes[left] & 0xc0 == 0x80 { bytes.formIndex(before: &left) }
+        while bytes[right] & 0xc0 == 0x80 { bytes.formIndex(after: &right) }
+        return String(decoding: bytes[..<left], as: UTF8.self) + "…" + String(decoding: bytes[right...], as: UTF8.self)
+    }
+
+    private static func scan(_ source: URL, limits: Limits, onMatch: (String) -> Void) throws -> (total: Int, matched: Int) {
         let paths = try entries(in: source, limits: limits)
         var matched = 0
-        for path in paths {
+        for entry in paths {
             try Task.checkCancellation()
-            if isMetadata(String(path)) { matched += 1 }
+            let path = String(entry)
+            if isMetadata(path) {
+                matched += 1
+                onMatch(path)
+            }
         }
         try limits.validateSource()
         return (paths.count, matched)

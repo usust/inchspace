@@ -4,6 +4,7 @@ import SwiftUI
 struct WorkspaceEntry: Identifiable, Equatable {
     enum Target: Hashable, Codable {
         case tool(SidebarDestination)
+        case toolboxMode(DeveloperToolbox.Mode)
         case server(UUID), task(UUID), sync(UUID), shortcut(UUID, LaunchItemCategory)
         case document(UUID), transfer(UUID), approval(UUID)
         case project(UUID), python(UUID), conversation(UUID)
@@ -11,6 +12,7 @@ struct WorkspaceEntry: Identifiable, Equatable {
         var page: SidebarDestination {
             switch self {
             case .tool(let tool): tool
+            case .toolboxMode: .toolbox
             case .server: .servers
             case .task: .runner
             case .sync: .fileSync
@@ -24,7 +26,7 @@ struct WorkspaceEntry: Identifiable, Equatable {
 
         var kind: WorkspaceSearchKind {
             switch self {
-            case .tool: .tool
+            case .tool, .toolboxMode: .tool
             case .server: .server
             case .task: .task
             case .sync: .sync
@@ -43,7 +45,7 @@ struct WorkspaceEntry: Identifiable, Equatable {
 
         var canRemember: Bool {
             switch self {
-            case .tool, .approval, .document, .transfer: false
+            case .tool, .toolboxMode, .approval, .document, .transfer: false
             default: true
             }
         }
@@ -55,6 +57,10 @@ struct WorkspaceEntry: Identifiable, Equatable {
 
     static func tool(_ tool: SidebarDestination) -> Self {
         Self(id: .tool(tool), title: tool.title, subtitle: tool.summary)
+    }
+
+    static let toolboxEntries = DeveloperToolbox.Mode.allCases.map { mode in
+        Self(id: .toolboxMode(mode), title: mode.navigationTitle, subtitle: SidebarDestination.toolbox.title)
     }
 
     static func server(_ server: Server, group: String?) -> Self {
@@ -121,7 +127,10 @@ enum WorkspaceSearchKind: String, CaseIterable, Identifiable {
         var hits: [(entry: WorkspaceEntry, score: Int)] = []
         for (entry, title, context) in names where kind == .all || kind == entry.id.kind {
             let score: Int
-            if title == term { score = entry.id.kind == .tool ? 600 : 400 }
+            if case .toolboxMode(let mode) = entry.id {
+                guard let match = mode.searchScore(words: words) else { continue }
+                score = match
+            } else if title == term { score = entry.id.kind == .tool ? 600 : 400 }
             else if title.hasPrefix(term) { score = 300 }
             else if words.allSatisfy({ title.contains($0) }) { score = 200 }
             else if words.allSatisfy({ title.contains($0) || context.contains($0) }) { score = 100 }
@@ -132,6 +141,9 @@ enum WorkspaceSearchKind: String, CaseIterable, Identifiable {
             let local = from == .workspace && entry.id.page == .workspace && entry.id.kind != .tool && score >= 300 ? 120 : 0
             hits.append((entry, score + local + boost))
         }
+        if hits.contains(where: { if case .toolboxMode = $0.entry.id { true } else { false } }) {
+            hits.removeAll { $0.entry.id == .tool(.toolbox) }
+        }
         let result = hits.sorted { $0.score > $1.score }.map(\.entry)
         if cache.count >= 16 { cache.removeAll(keepingCapacity: true) }
         cache[key] = result
@@ -141,11 +153,15 @@ enum WorkspaceSearchKind: String, CaseIterable, Identifiable {
 
 extension LaunchpadLibrary {
     var searchCatalog: [WorkspaceEntry] {
+        shortcutCatalog(for: items, includingAvailability: true)
+    }
+
+    func shortcutCatalog(for shortcuts: [LaunchItem], includingAvailability: Bool) -> [WorkspaceEntry] {
         let names = Dictionary(groups.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
         let context = distinguishingContext
-        return items.map { item in
+        return shortcuts.map { item in
             let group = item.groupID.flatMap { names[$0] }
-            let subtitle = [item.category.sectionTitle, group, context[item.id], item.isAvailable ? nil : "目标不可用"]
+            let subtitle = [item.category.sectionTitle, group, context[item.id], includingAvailability && !item.isAvailable ? "目标不可用" : nil]
                 .compactMap { $0 }.joined(separator: " · ")
             return WorkspaceEntry(id: .shortcut(item.id, item.category), title: item.name, subtitle: subtitle)
         }
@@ -235,6 +251,8 @@ struct WorkspaceSources {
     let remote: RemoteFileWorkspace
     var chat: AIChatStore? = nil
     var extras: WorkspaceExtras? = nil
+    // The menu bar can retain a copy of these sources after the window closes.
+    weak var toolbox: DeveloperToolbox? = nil
 
     var resources: [WorkspaceEntry] {
         let hosts = Dictionary(servers.servers.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
@@ -253,13 +271,18 @@ struct WorkspaceSources {
         return result
     }
 
+    var searchCatalog: [WorkspaceEntry] {
+        OverviewToolLibrary.toolEntries + (toolbox == nil ? [] : WorkspaceEntry.toolboxEntries) + resources
+    }
+
     func search(_ query: String, from page: SidebarDestination) -> [WorkspaceEntry] {
-        WorkspaceSearchIndex().matches(query, entries: OverviewToolLibrary.toolEntries + resources, from: page)
+        WorkspaceSearchIndex().matches(query, entries: searchCatalog, from: page)
     }
 
     func isValid(_ target: WorkspaceEntry.Target) -> Bool {
         switch target {
         case .tool: true
+        case .toolboxMode: toolbox != nil
         case .server(let id): servers.servers.contains { $0.id == id }
         case .task(let id): runner.tasks.contains { $0.id == id }
         case .sync(let id): sync.tasks.contains { $0.id == id }
@@ -273,10 +296,13 @@ struct WorkspaceSources {
 
     /// No search or notification action starts a process, accepts a prompt, or opens an external target.
     func route(to target: WorkspaceEntry.Target) -> WorkspaceRoute {
-        WorkspaceRoute(destination: target.page, target: target, isStillValid: { isValid(target) }) {
+        // A mode switch stays on one page in Back/Forward history.
+        let historyTarget: WorkspaceEntry.Target = target.page == .toolbox ? .tool(.toolbox) : target
+        return WorkspaceRoute(destination: target.page, target: historyTarget, isStillValid: { isValid(target) }) {
             guard isValid(target) else { return }
             switch target {
             case .tool: break
+            case .toolboxMode(let mode): toolbox?.mode = mode
             case .server(let id): servers.requestedServerReview = id
             case .task(let id): runner.requestedLogTaskID = id
             case .sync(let id): sync.requestedReview = .init(id: id, retry: false)

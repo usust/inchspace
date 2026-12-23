@@ -6,71 +6,54 @@ struct RunnerDashboardView: View {
     let editTask: (RunnerTask) -> Void
     let showLogs: (UUID) -> Void
     @Binding var revealedID: UUID?
+    @Environment(\.workspaceProjects) private var projects
+    @Environment(\.workspaceActivity) private var activity
     @SceneStorage("runner.favoritesOnly") private var favoritesOnly = false
+    @State private var projectLinks: RunnerTaskProjects?
+    @State private var deletingTask: RunnerTaskDeletionRequest?
     @State private var groupDraft: RunnerGroupDraft?
     @State private var deletingGroup: RunnerTaskGroup?
     @State private var collapsedGroups: Set<UUID?> = []
+    @State private var filteredCollapsedGroups: Set<UUID?> = []
+    @State private var filter = RunnerTaskFilter()
     @State private var showingHistory = false
+    @FocusState private var searching: Bool
 
     private let columns = [GridItem(.adaptive(minimum: 266, maximum: 410), spacing: 12, alignment: .top)]
 
     var body: some View {
-        let sections = store.taskSections(favoritesOnly: favoritesOnly, including: revealedID)
-        ScrollViewReader { proxy in
-            ScrollView {
-                VStack(alignment: .leading, spacing: AppTokens.cardPadding) {
-                    HStack(spacing: AppTokens.cardPadding) {
-                        machineOverview
-                        if store.tasks.contains(where: \.isFavorite) {
-                            Toggle("仅看收藏", isOn: $favoritesOnly).toggleStyle(.checkbox).fixedSize()
-                        }
-                        Button("运行历史", systemImage: "clock.arrow.circlepath") { showingHistory = true }
-                            .buttonStyle(WorkspaceOutlineButtonStyle()).fixedSize()
-                        Button("新建分组", systemImage: "folder.badge.plus") { groupDraft = RunnerGroupDraft() }
-                            .buttonStyle(WorkspaceOutlineButtonStyle()).fixedSize()
-                    }
-                    if let error = store.historyError { AppBanner(error, severity: .error) }
-                    if !store.tasks.isEmpty && sections.lazy.flatMap(\.tasks).allSatisfy(hasNeverRun) {
-                        Text("首次运行后，可在任务日志中查看输出和退出码。").font(.caption).foregroundStyle(.secondary)
-                    }
-                    ForEach(sections) { section in
-                        VStack(alignment: .leading, spacing: AppTokens.inlineGap) {
-                            if !store.taskGroups.isEmpty { sectionHeader(section) }
-                            if !section.tasks.isEmpty && (store.taskGroups.isEmpty || !collapsed(section)) {
-                                taskGrid(section.tasks)
-                            }
-                        }
-                    }
-                    if store.tasks.isEmpty { emptyTasks }
+        let results = currentResults
+        VStack(spacing: 0) {
+            controls(results)
+            if let id = revealedID, let name = RunnerHistoryTaskNames(tasks: store.tasks, groups: store.taskGroups)[id] {
+                HStack {
+                    let prefix = results.extraID == id ? "筛选外临时显示" : "临时定位到"
+                    Label("\(prefix)“\(name)”", systemImage: "scope").lineLimit(1).truncationMode(.middle).help(name)
+                    Spacer()
+                    Button("恢复筛选") { revealedID = nil }.buttonStyle(.link).fixedSize()
                 }
-                .padding(.horizontal, AppTokens.compactMargin)
-                .padding(.vertical, AppTokens.cardPadding)
-                .frame(maxWidth: AppTokens.browserWidth, alignment: .leading)
-                .frame(maxWidth: .infinity)
+                .padding(.horizontal, AppTokens.compactMargin).frame(height: 36).background(.bar)
             }
-            .safeAreaInset(edge: .top, spacing: 0) {
-                if let task = store.tasks.first(where: { $0.id == revealedID }) {
-                    HStack {
-                        Label("临时定位到“\(task.name)”", systemImage: "scope").lineLimit(1)
-                        Spacer()
-                        Button("恢复筛选") { revealedID = nil }.buttonStyle(.link)
-                    }
-                    .padding(.horizontal, AppTokens.compactMargin).frame(height: 36).background(.bar)
-                }
+            Divider()
+            taskList(results)
+        }
+        .frame(maxWidth: AppTokens.browserWidth).frame(maxWidth: .infinity)
+        .onChange(of: store.tasks.isEmpty) { _, empty in
+            if empty { filter = RunnerTaskFilter() }
+        }
+        .background {
+            // Task metrics and log updates do not require a new project index.
+            if let projects, !projects.loadFailed {
+                Color.clear.onReceive(projects.$projects) { projectLinks = RunnerTaskProjects($0) }
+                    .onDisappear { projectLinks = nil }
             }
-            .task(id: revealedID) {
-                guard let revealedID else { return }
-                await Task.yield()
-                if !Task.isCancelled { proxy.scrollTo(revealedID, anchor: .center) }
-            }
-            .onChange(of: favoritesOnly) { _, _ in revealedID = nil }
         }
         .sheet(isPresented: $showingHistory) { RunnerHistoryView(store: store) }
         .preference(key: WorkspaceEditorPresented.self, value: groupDraft != nil)
         .sheet(item: $groupDraft) { draft in
             RunnerGroupEditor(draft: draft, tasks: store.tasks, groups: store.taskGroups) { edited in
                 try store.saveGroup(edited)
-                if let groupID = edited.groupID { collapsedGroups.remove(groupID) }
+                if let groupID = edited.groupID { expand(groupID) }
                 if favoritesOnly && !store.tasks.contains(where: { $0.isFavorite && edited.taskIDs.contains($0.id) }) {
                     favoritesOnly = false
                 }
@@ -84,11 +67,134 @@ struct RunnerDashboardView: View {
             Button("删除分组", role: .destructive) {
                 store.deleteGroup(group.id)
                 collapsedGroups.remove(group.id)
-                collapsedGroups.remove(nil)
+                filteredCollapsedGroups.remove(group.id)
+                expand(nil)
             }
         } message: { _ in
             Text("组内任务会移到“未分组”。正在运行的任务会继续运行。")
         }
+        .confirmationDialog(deletingTask?.title ?? "删除任务？", isPresented: Binding(
+            get: { deletingTask != nil }, set: { if !$0 { deletingTask = nil } }
+        ), titleVisibility: .visible, presenting: deletingTask) { request in
+            Button("删除任务", role: .destructive) { request.confirm(store: store, projects: projects) }
+            Button("取消", role: .cancel) {}
+        } message: { request in Text(request.message) }
+    }
+
+    private var currentResults: RunnerTaskResults {
+        filter.results(in: store, favoritesOnly: favoritesOnly, revealing: revealedID)
+    }
+
+    private var dialogPresented: Bool {
+        showingHistory || groupDraft != nil || deletingTask != nil || deletingGroup != nil || store.presentedError != nil
+    }
+
+    private func controls(_ results: RunnerTaskResults) -> some View {
+        VStack(spacing: AppTokens.rowGap) {
+            HStack(spacing: AppTokens.cardPadding) {
+                machineOverview
+                Button("运行历史", systemImage: "clock.arrow.circlepath") { showingHistory = true }
+                    .buttonStyle(WorkspaceOutlineButtonStyle()).fixedSize()
+                Button("新建分组", systemImage: "folder.badge.plus") { groupDraft = RunnerGroupDraft() }
+                    .buttonStyle(WorkspaceOutlineButtonStyle()).fixedSize()
+            }
+            if !store.tasks.isEmpty || filter.active {
+                HStack(spacing: AppTokens.inlineGap) {
+                    LocalToolSearchField(prompt: "任务名、分组或端口", text: $filter.query, findTitle: "搜索命令任务",
+                                         onCancel: clearFilters, onSubmit: {
+                        guard !dialogPresented, let id = currentResults.onlyMatch else { return }
+                        showLogs(id)
+                    }, literalInput: true)
+                    .focused($searching)
+                    .accessibilityHint("仅有一项匹配时，按回车查看日志")
+                    Picker("任务状态", selection: $filter.status) {
+                        ForEach(RunnerTaskFilter.Status.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }.pickerStyle(.menu).labelsHidden().fixedSize()
+                        .help("活动中包括正在启动、运行中和已暂停的任务")
+                    if store.tasks.contains(where: \.isFavorite) {
+                        Toggle("仅看收藏", isOn: $favoritesOnly).toggleStyle(.checkbox).fixedSize()
+                    }
+                    Spacer(minLength: 0)
+                    Text("匹配 \(results.count)/\(store.tasks.count)").font(.callout).foregroundStyle(.secondary)
+                        .monospacedDigit().fixedSize().accessibilityLabel("匹配 \(results.count) 项任务，共 \(store.tasks.count) 项")
+                    Button("清除筛选", action: clearFilters).buttonStyle(.link).fixedSize()
+                        // Let the native field and the input method handle Esc while editing.
+                        .disabled(filter == .init()).keyboardShortcut(searching ? nil : .cancelAction)
+                        .help("清除关键词和状态筛选，保留收藏条件（Esc）")
+                }
+                .disabled(dialogPresented)
+            }
+        }
+        .padding(.horizontal, AppTokens.compactMargin).padding(.vertical, AppTokens.rowGap)
+    }
+
+    private func clearFilters() {
+        guard !dialogPresented else { return }
+        filter = RunnerTaskFilter()
+    }
+
+    private func taskList(_ results: RunnerTaskResults) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: AppTokens.cardPadding) {
+                    if let error = store.historyError { AppBanner(error, severity: .error) }
+                    if !filter.active && results.count > 0 && results.sections.lazy.flatMap(\.tasks).allSatisfy(hasNeverRun) {
+                        Text("首次运行后，可在任务日志中查看输出和退出码。").font(.caption).foregroundStyle(.secondary)
+                    }
+                    ForEach(results.sections) { section in
+                        VStack(alignment: .leading, spacing: AppTokens.inlineGap) {
+                            if !store.taskGroups.isEmpty { sectionHeader(section, matches: results.matches(in: section)) }
+                            if !section.tasks.isEmpty && (store.taskGroups.isEmpty || !collapsed(section)) {
+                                taskGrid(section.tasks)
+                            }
+                        }
+                    }
+                    if store.tasks.isEmpty { emptyTasks }
+                    else if results.sections.isEmpty {
+                        AppEmptyState("没有匹配的任务", symbol: "magnifyingglass",
+                                      description: "请检查关键词、任务状态和收藏条件。",
+                                      actionTitle: "查看全部任务") {
+                            clearFilters()
+                            favoritesOnly = false
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                }
+                .padding(.horizontal, AppTokens.compactMargin)
+                .padding(.vertical, AppTokens.cardPadding)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .id("runner.tasks.top")
+            }
+            .task(id: revealedID) {
+                guard let revealedID else { return }
+                await Task.yield()
+                if !Task.isCancelled { proxy.scrollTo(revealedID, anchor: .center) }
+            }
+            .onChange(of: filter) { resetPosition(proxy) }
+            .onChange(of: favoritesOnly) { resetPosition(proxy) }
+        }
+    }
+
+    private func resetPosition(_ proxy: ScrollViewProxy) {
+        filteredCollapsedGroups = []
+        revealedID = nil
+        proxy.scrollTo("runner.tasks.top", anchor: .top)
+    }
+
+    private func review(_ link: RunnerTaskProjects.Link, for taskID: UUID) {
+        guard let target = link.target(for: taskID, store: store, projects: projects) else {
+            store.presentedError = RunnerPresentedError(RunnerError.processFailed("任务或项目关联已变更，请重新选择关联项目。"))
+            return
+        }
+        activity.review(target)
+    }
+
+    private func requestDeletion(_ task: RunnerTask) {
+        guard let request = RunnerTaskDeletionRequest(task: task, store: store, projects: projects) else {
+            store.presentedError = RunnerPresentedError(RunnerError.processFailed("任务已变更或仍在运行，请在任务停止后重新核对。"))
+            return
+        }
+        deletingTask = request
     }
 
     private func hasNeverRun(_ task: RunnerTask) -> Bool {
@@ -97,20 +203,28 @@ struct RunnerDashboardView: View {
     }
 
     private func collapsed(_ section: RunnerTaskSection) -> Bool {
-        collapsedGroups.contains(section.id) && !section.tasks.contains { $0.id == revealedID }
+        let groups = filter.active ? filteredCollapsedGroups : collapsedGroups
+        return groups.contains(section.id) && !section.tasks.contains { $0.id == revealedID }
     }
 
-    private func sectionHeader(_ section: RunnerTaskSection) -> some View {
+    private func expand(_ groupID: UUID?) {
+        if filter.active { filteredCollapsedGroups.remove(groupID) }
+        else { collapsedGroups.remove(groupID) }
+    }
+
+    private func sectionHeader(_ section: RunnerTaskSection, matches: [RunnerTask]) -> some View {
         let collapsed = collapsed(section)
+        let summary = matches.isEmpty && !section.tasks.isEmpty ? "仅临时定位" : store.statusSummary(for: matches)
         return HStack(spacing: AppTokens.inlineGap) {
             Button {
                 if section.tasks.isEmpty, let group = section.group {
                     editGroup(group)
                 } else if collapsed {
-                    collapsedGroups.remove(section.id)
+                    expand(section.id)
                 } else {
                     if section.tasks.contains(where: { $0.id == revealedID }) { revealedID = nil }
-                    collapsedGroups.insert(section.id)
+                    if filter.active { filteredCollapsedGroups.insert(section.id) }
+                    else { collapsedGroups.insert(section.id) }
                 }
             } label: {
                 HStack(spacing: AppTokens.inlineGap) {
@@ -120,8 +234,7 @@ struct RunnerDashboardView: View {
                     Image(systemName: section.group == nil ? "tray" : "folder")
                         .foregroundStyle(section.group == nil ? Color.secondary : Color.accentColor)
                     Text(section.title).font(AppTokens.sectionTitle).lineLimit(1).help(section.title)
-                    Text(store.statusSummary(for: section.tasks))
-                        .font(.callout).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+                    Text(summary).font(.callout).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).help(summary)
                     Spacer(minLength: 0)
                 }.contentShape(Rectangle())
             }
@@ -134,7 +247,7 @@ struct RunnerDashboardView: View {
                     Button("选择任务…") { editGroup(group) }.buttonStyle(.link)
                 }
                 Button("在“\(group.name)”中新建任务", systemImage: "plus") {
-                    collapsedGroups.remove(group.id)
+                    expand(group.id)
                     addTask(group.id)
                 }
                 .labelStyle(.iconOnly).buttonStyle(.borderless).frame(width: 28, height: 28)
@@ -161,8 +274,10 @@ struct RunnerDashboardView: View {
                     task: task,
                     snapshot: store.snapshots[task.id] ?? RunnerTaskSnapshot(id: task.id),
                     groups: store.taskGroups,
+                    projects: projectLinks?[task.id],
+                    reviewProject: { review($0, for: task.id) },
                     move: { groupID in
-                        collapsedGroups.remove(groupID)
+                        expand(groupID)
                         store.moveTask(task.id, to: groupID)
                     },
                     createGroup: { groupDraft = RunnerGroupDraft(taskIDs: [task.id]) },
@@ -175,7 +290,7 @@ struct RunnerDashboardView: View {
                     duplicate: { store.duplicate(task) },
                     reveal: { store.revealDirectory(for: task) },
                     favorite: { store.toggleFavorite(task.id) },
-                    delete: { store.delete(task.id) }
+                    delete: { requestDeletion(task) }
                 )
                 .overlay {
                     if task.id == revealedID {
@@ -212,6 +327,8 @@ private struct RunnerTaskCard: View {
     let task: RunnerTask
     let snapshot: RunnerTaskSnapshot
     let groups: [RunnerTaskGroup]
+    let projects: [RunnerTaskProjects.Link]?
+    let reviewProject: (RunnerTaskProjects.Link) -> Void
     let move: (UUID?) -> Void
     let createGroup: () -> Void
     let start: () -> Void
@@ -224,8 +341,6 @@ private struct RunnerTaskCard: View {
     let reveal: () -> Void
     let favorite: () -> Void
     let delete: () -> Void
-
-    @State private var confirmsDeletion = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: AppTokens.rowGap) {
@@ -269,9 +384,6 @@ private struct RunnerTaskCard: View {
         .onTapGesture(count: 2, perform: logs)
         .contextMenu { actions }
         .accessibilityHint("按回车或双击查看任务日志")
-        .confirmationDialog("删除“\(task.name)”？", isPresented: $confirmsDeletion, titleVisibility: .visible) {
-            Button("删除任务", role: .destructive, action: delete)
-        } message: { Text("将移除此任务的配置与运行记录，工作目录及文件会保留。") }
     }
 
     private var header: some View {
@@ -328,6 +440,15 @@ private struct RunnerTaskCard: View {
     @ViewBuilder private var actions: some View {
         Button("查看日志", systemImage: "doc.text", action: logs)
         Button(showsDetails ? "收起详情" : "运行详情", systemImage: "info.circle") { showsDetails.toggle() }
+        if let projects, !projects.isEmpty {
+            Menu("关联项目（\(projects.count)）", systemImage: "folder") {
+                ForEach(projects) { project in
+                    Button(project.title) { reviewProject(project) }
+                }
+            }
+        } else {
+            Text(projects == nil ? "关联项目不可用" : "暂无关联项目")
+        }
         if isActive && snapshot.state != .starting {
             Button(snapshot.state == .paused ? "继续" : "暂停", action: pause)
         }
@@ -346,7 +467,7 @@ private struct RunnerTaskCard: View {
             Button("新建分组…", systemImage: "folder.badge.plus", action: createGroup)
         }
         Button(task.isFavorite ? "取消收藏" : "收藏", systemImage: "star", action: favorite)
-        Button("删除任务…", role: .destructive) { confirmsDeletion = true }
+        Button("删除任务…", role: .destructive, action: delete).disabled(isActive)
     }
 
     private var isActive: Bool { snapshot.state.isActive }

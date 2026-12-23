@@ -25,7 +25,7 @@ final class PythonEnvironmentLayoutTests: XCTestCase {
             let split = AppSplit(storageKey: "test.python.\(UUID().uuidString)", ideal: 320, minLeading: 240, minTrailing: 420) {
                 List(0..<30, id: \.self) { index in Text("Python 环境 \(index)") }.listStyle(.inset)
             } trailing: {
-                PythonEnvironmentDetailView(environment: environment, opening: false, onOpen: { _ in }, onCopy: {}, onEdit: {}, onPackages: {}, onScript: {}, onRemove: {})
+                PythonEnvironmentDetailView(environment: environment, opening: false, onOpen: { _ in }, onCopy: {}, onEdit: {}, onPackages: {}, onScript: {}, onReview: {}, onRemove: {})
             }
             let host = NSHostingView(rootView: split.frame(width: width, height: 560))
             host.frame = CGRect(x: 0, y: 0, width: width, height: 560)

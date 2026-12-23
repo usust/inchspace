@@ -48,10 +48,9 @@ nonisolated struct PythonSelectionSummary: Sendable {
     }
 }
 
-nonisolated struct PythonInstalledPackage: Decodable, Identifiable, Sendable {
+nonisolated struct PythonInstalledPackage: Decodable, Sendable {
     let name: String
     let version: String
-    var id: String { name }
 }
 
 nonisolated enum PythonEnvironmentError: LocalizedError {

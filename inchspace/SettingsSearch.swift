@@ -21,6 +21,11 @@ struct SettingsSearchEntry: Identifiable {
     var hint: String?
     var petQuery: String?
     var action: ToolSettingsRequest.Action?
+    var toolboxMode: DeveloperToolbox.Mode?
+    var target: WorkspaceEntry.Target? {
+        if let toolboxMode { return .toolboxMode(toolboxMode) }
+        return page.map(WorkspaceEntry.Target.tool)
+    }
     var id: String { (tab?.rawValue ?? page?.rawValue ?? "") + "." + title }
     var symbol: String { tab?.symbol ?? page?.systemImage ?? "gearshape" }
 
@@ -35,14 +40,17 @@ struct SettingsSearchEntry: Identifiable {
         .init(tab: .ai, anchor: "assistantPermissions", title: "智能助手权限", terms: "自动管理 每次询问 授权 工具 分享 撤销 AI 对话"),
         .init(tab: .ai, anchor: "providers", title: "AI 服务与模型", terms: "新增提供商 详情 模型 ID 服务类型 OpenAI Ollama DeepSeek API Key 密钥 Base URL 服务器地址"),
         .init(tab: .ai, anchor: "safety", title: "上下文与安全", terms: "终端上下文 最近输出 敏感信息遮盖 命令授权 命令执行"),
-        .init(tab: .backup, anchor: "backup", title: "数据与备份", terms: "导入 导出 配置备份 选择模块 恢复 启动台 本机 布局 工具偏好"),
+        .init(tab: .backup, anchor: "backup", title: "数据与备份", terms: "导入 导出 配置备份 选择模块 恢复 启动台 本机 布局 工具偏好 备份对比 对比两份备份 备份差异 比较备份"),
         .init(tab: .updates, anchor: "updates", title: "关于和软件更新", terms: "检查更新 自动检查更新 当前版本 在线更新 Xen 集群支持范围"),
         .init(page: .bitwarden, title: "密码库解锁设置", terms: "在此 Mac 自动解锁 锁屏或睡眠时锁定 闲置后锁定 主密码 钥匙串", hint: "打开密码库页 · 页头的解锁设置"),
-        .init(page: .runner, title: "运行历史", terms: "任务运行与历史 保留输出 比较 耗时", hint: "打开运行历史 · 选择任务可设置保留输出", action: .runnerHistory),
+        .init(page: .runner, title: "运行历史", terms: "任务运行与历史 保留输出 比较 耗时 按任务排查失败 失败排查 启动失败 运行失败", hint: "打开运行历史 · 选择任务可设置保留输出", action: .runnerHistory),
+        .init(page: .runner, title: "任务搜索", terms: "搜索任务 任务状态 任务分组", hint: "打开命令任务页 · 按名称、分组或端口筛选", action: .runnerDashboard),
         .init(page: .runner, title: "绑定 Python 环境", terms: "解释器 虚拟环境", hint: "打开命令任务页 · 选择任务后编辑", action: .runnerDashboard),
         .init(page: .overview, title: "自定义总览", terms: "总览显示选项 模块顺序 显示 隐藏 固定项目", hint: "调整总览模块的顺序和可见性", action: .overviewLayout),
         .init(page: .fileSync, title: "同步版本保护", terms: "保留 恢复 覆盖或删除前保护本地文件 本地历史版本 监听", hint: "打开文件同步页 · 选择任务后查看历史版本"),
-        .init(page: .autoArchive, title: "归档排除规则", terms: "持续监视 排除目录 永不整理此文件夹 文件名 大小 文件类型", hint: "打开自动归档页 · 选择目录后打开排除规则")
+        .init(page: .autoArchive, title: "归档排除规则", terms: "持续监视 排除目录 永不整理此文件夹 文件名 大小 文件类型", hint: "打开自动归档页 · 选择目录后打开排除规则"),
+        .init(page: .autoArchive, title: "核对整批撤销", terms: "撤销整批 归档撤销 整理记录", hint: "打开自动归档页 · 在检查器的整理记录中核对"),
+        .init(page: .environmentVariables, title: "查看引用关系", terms: "变量引用 引用链 环境变量依赖", hint: "打开环境变量页 · 选择单个变量后打开变量操作")
     ]
 
     static func matches(_ text: String) -> [Self] {
@@ -52,6 +60,18 @@ struct SettingsSearchEntry: Identifiable {
         var result = entries.filter { entry in
             let context = [entry.tab?.title ?? entry.page?.title ?? "", entry.title, entry.terms].joined(separator: " ")
             return words.allSatisfy { context.localizedCaseInsensitiveContains($0) }
+        }
+        let lowercased = words.map { $0.lowercased() }
+        let modes = DeveloperToolbox.Mode.allCases.compactMap { mode in
+            mode.searchScore(words: lowercased).map { (mode: mode, score: $0) }
+        }.sorted { $0.score > $1.score }
+        for match in modes {
+            let hint = switch match.mode {
+            case .url: "在 URL 编码页点「核对网址参数…」"
+            case .time: "在时间戳页点「时间间隔核对…」或「跨时区排期…」"
+            default: "打开开发工具箱"
+            }
+            result.append(.init(page: .toolbox, title: match.mode.navigationTitle, hint: hint, toolboxMode: match.mode))
         }
         let pet = PetAlertSettings.search(query)
         if pet.mail || !pet.kinds.isEmpty || !PetSettingsSection.matches(query).isEmpty {
@@ -65,7 +85,15 @@ struct SettingsSearchEntry: Identifiable {
                 result.append(.init(page: page, title: page.title))
             }
         }
-        return result.sorted { $0.title.localizedCaseInsensitiveContains(query) && !$1.title.localizedCaseInsensitiveContains(query) }
+        // The generated pet label includes the query itself. It shouldn't outrank an exact
+        // alias such as HEX just because an artist's name contains those three letters.
+        func priority(_ entry: Self) -> Int {
+            if entry.petQuery != nil { return 1 }
+            if entry.title.localizedCaseInsensitiveContains(query) { return 3 }
+            if let mode = entry.toolboxMode { return (mode.searchScore(words: lowercased) ?? 0) >= 350 ? 2 : 0 }
+            return entry.page?.hasExactAlias(query) == true ? 2 : 0
+        }
+        return result.sorted { priority($0) > priority($1) }
     }
 }
 

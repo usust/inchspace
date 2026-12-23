@@ -11,6 +11,7 @@ struct EnvironmentVariableView: WorkspacePage {
     @State private var pendingDefinitions: [EnvironmentBatchDefinition] = []
     @State private var remaining: Set<EnvironmentBatchDefinition> = []
     @State private var pendingImport: [(name: String, value: String)] = []
+    @State private var preparingImport = false
     @State private var importTarget: URL?
     @SceneStorage("environment.search") private var search = ""
     @SceneStorage("environment.source") private var sourceID = "all"
@@ -22,6 +23,18 @@ struct EnvironmentVariableView: WorkspacePage {
         return model.filteredVariables.filter { ids.contains($0.id) }
     }
     private var selected: EnvironmentVariable? { selection.count == 1 ? selectedRows.first : nil }
+    private var showingReferences: Bool { model.referenceLookup != nil }
+    private var canOpenReferences: Bool {
+        model.canOpenReferences && !batch.running && !preparingImport && pendingImport.isEmpty && pendingDefinitions.isEmpty
+    }
+    private var referenceSheet: Binding<EnvironmentReferenceLookup?> {
+        let id = model.referenceLookup?.id
+        return Binding(get: { model.referenceLookup }, set: { if $0 == nil, let id { model.closeReferences(id) } })
+    }
+    private var hasSheet: Bool {
+        showingReferences || newEditorPresented.wrappedValue || model.showsPathManager || !pendingImport.isEmpty
+            || !pendingDefinitions.isEmpty || model.pendingDeletion != nil
+    }
     private var importURL: URL { importTarget ?? model.service.homeDirectory.appending(path: ".zprofile") }
     private var newEditorPresented: Binding<Bool> {
         Binding(get: { model.showsEditor && model.editingVariable == nil }, set: { if !$0 { model.showsEditor = false } })
@@ -35,6 +48,7 @@ struct EnvironmentVariableView: WorkspacePage {
     }
 
     var pageContent: some View {
+        let revision = model.referenceRevision
         AppPage(.browser) {
             VStack(spacing: 0) {
                 if let issue = model.scanIssues.first {
@@ -54,29 +68,41 @@ struct EnvironmentVariableView: WorkspacePage {
                 } else {
                     AppBatchBar(count: selection.count, clear: { selection.removeAll() }) {
                         AppCopyButton("复制 export 行") { model.export(selectedRows, shell: true) }
-                        Menu("变量操作") { if let selected { contextMenu(for: selected) }; groupActions(selectedRows) }
+                        Menu("变量操作") { if let selected { contextMenu(for: selected, ids: selection) }; groupActions(selectedRows) }
                     }.disabled(batch.running)
                 }
             }
         }
         .appInspector(isPresented: $showsInspector, storageKey: "environment.inspectorWidth", selectionKey: selection) { inspector }
         .appWindowToolbar(.environmentVariables, subtitle: "Shell 配置与 PATH") { toolbarActions }
+        .disabled(showingReferences)
         .appCommands {
-            if !selection.isEmpty {
+            if canOpenReferences, let name = selected?.name {
+                AppCommand("查看引用关系…") {
+                    guard selection == [name] else { return }
+                    openReferences([name], revision: revision)
+                }
+            }
+            if !showingReferences, !selection.isEmpty {
                 AppCommand("为所选 \(selection.count) 个变量创建副本", key: "d") { duplicate(selectedRows) }
-                AppCommand("复制 \(selection.count) 个变量为 export 行") { model.copy(model.export(selectedRows, shell: true)) }
+                AppCommand("复制 \(selection.count) 个变量为 export 行") {
+                    guard !showingReferences else { return }
+                    model.copy(model.export(selectedRows, shell: true))
+                }
                 AppCommand("删除所选 \(selection.count) 个变量…") { requestDeletion(selection) }
                 AppCommand("启用所选 \(selection.count) 个变量") { execute(.enable, ids: selection) }
                 AppCommand("禁用所选 \(selection.count) 个变量") { execute(.disable, ids: selection) }
             }
-            AppCommand("从剪贴板导入变量…") { prepareImport(file: false) }
-            AppCommand("从 .env 文件导入…") { prepareImport(file: true) }
-            AppCommand("新建变量", key: "n", action: model.newVariable)
-            AppCommand("搜索变量", key: "f", action: { searchRequest += 1 })
-            AppCommand("重新加载", key: "r", action: model.reload)
-            AppCommand("显示或隐藏检查器", key: "i", modifiers: [.command, .option], action: { showsInspector.toggle() })
-            if let file = reloadFiles.first, reloadFiles.count == 1 {
-                AppCommand("复制重新加载命令 · ~/\(file.lastPathComponent)", action: { model.copyReload(for: file) })
+            if !showingReferences {
+                AppCommand("从剪贴板导入变量…") { prepareImport(file: false) }
+                AppCommand("从 .env 文件导入…") { prepareImport(file: true) }
+                AppCommand("新建变量", key: "n", action: model.newVariable)
+                AppCommand("搜索变量", key: "f") { if !showingReferences { searchRequest += 1 } }
+                AppCommand("重新加载", key: "r") { if !showingReferences { model.reload() } }
+                AppCommand("显示或隐藏检查器", key: "i", modifiers: [.command, .option]) { if !showingReferences { showsInspector.toggle() } }
+                if let file = reloadFiles.first, reloadFiles.count == 1 {
+                    AppCommand("复制重新加载命令 · ~/\(file.lastPathComponent)") { if !showingReferences { model.copyReload(for: file) } }
+                }
             }
         }
         .task {
@@ -87,18 +113,27 @@ struct EnvironmentVariableView: WorkspacePage {
         .onChange(of: model.searchText) { _, value in search = value }
         .onChange(of: model.sourceFilter) { _, value in sourceID = value.id; revealedName = nil; model.showsEditor = false }
         .onChange(of: selection) { _, _ in
+            model.invalidateReferences()
             revealedName = nil
             if model.editingVariable?.id != selected?.id, model.editingVariable != nil { model.showsEditor = false }
         }
         .onChange(of: showsInspector) { _, visible in if !visible { revealedName = nil } }
         .onChange(of: model.variables) { _, _ in revealedName = nil }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in revealedName = nil }
-        .onDisappear { revealedName = nil }
+        .onDisappear {
+            revealedName = nil
+            if let id = model.referenceLookup?.id { model.closeReferences(id) }
+        }
         .task(id: revealedName) {
             guard revealedName != nil else { return }
             do { try await Task.sleep(for: .seconds(15)); revealedName = nil } catch { }
         }
         .preference(key: UnsavedInlineEdits.self, value: !model.drafts.isEmpty)
+        .preference(key: WorkspaceEditorPresented.self, value: hasSheet)
+        .sheet(item: referenceSheet) { lookup in
+            EnvironmentReferencesView(lookup: lookup, isCurrent: model.referenceRevision == lookup.id,
+                                      close: { model.closeReferences(lookup.id) })
+        }
         .sheet(isPresented: newEditorPresented) { environmentEditor }
         .sheet(isPresented: $model.showsPathManager) {
             if let source = model.pathSource {
@@ -184,7 +219,7 @@ struct EnvironmentVariableView: WorkspacePage {
                             }
                         }
                     }
-                    Section("操作") { Menu("变量操作") { contextMenu(for: selected) } }
+                    Section("操作") { Menu("变量操作") { contextMenu(for: selected, ids: selection) } }
                 }
                 .formStyle(.grouped)
             }
@@ -265,9 +300,9 @@ struct EnvironmentVariableView: WorkspacePage {
         .appTable()
         .contextMenu(forSelectionType: String.self) { ids in
             let rows = model.filteredVariables.filter { ids.contains($0.id) }
-            if rows.count == 1, let variable = rows.first {
+            if ids.count == 1, let variable = rows.first {
                 Button("查看详情") { selection = [variable.id]; showsInspector = true }
-                contextMenu(for: variable)
+                contextMenu(for: variable, ids: ids)
             }
             if !rows.isEmpty { groupActions(rows) }
             else {
@@ -275,11 +310,11 @@ struct EnvironmentVariableView: WorkspacePage {
                 Button("新建变量", action: model.newVariable)
                 Button("重新加载", action: model.reload)
             }
-        } primaryAction: { ids in if ids.count == 1 { selection = ids; showsInspector = true } }
+        } primaryAction: { ids in if !showingReferences, ids.count == 1 { selection = ids; showsInspector = true } }
         .focused($listFocused)
         .onChange(of: batch.result) { _, result in if result != nil { listFocused = true } }
-        .appSelection($selection, visible: rows.map(\.id), ready: model.hasLoaded)
-        .onKeyPress(.return) { guard selected != nil else { return .ignored }; showsInspector = true; return .handled }
+        .appSelection($selection, visible: rows.map(\.id), ready: model.hasLoaded, enabled: !showingReferences)
+        .onKeyPress(.return) { guard !showingReferences, selected != nil else { return .ignored }; showsInspector = true; return .handled }
         .onDeleteCommand { requestDeletion(selection) }
         .overlay {
             if rows.isEmpty {
@@ -295,15 +330,28 @@ struct EnvironmentVariableView: WorkspacePage {
     }
 
     private func edit(_ variable: EnvironmentVariable, source: EnvironmentVariableSource) {
+        guard !showingReferences else { return }
         revealedName = nil
         selection = [variable.id]
         showsInspector = true
         model.edit(variable, source: source)
     }
 
+    private func openReferences(_ ids: Set<String>, revision: UUID) {
+        guard canOpenReferences, model.referenceRevision == revision else { return }
+        revealedName = nil
+        model.openReferences(for: ids, revision: revision)
+    }
+
     @ViewBuilder
-    private func contextMenu(for variable: EnvironmentVariable) -> some View {
+    private func contextMenu(for variable: EnvironmentVariable, ids: Set<String>) -> some View {
         let sources = model.editableSources(for: variable)
+        if ids.count == 1, !sources.isEmpty {
+            let revision = model.referenceRevision
+            Button("查看引用关系…", systemImage: "arrow.triangle.branch") {
+                openReferences(ids, revision: revision)
+            }.disabled(!canOpenReferences)
+        }
         if variable.variableType == .path {
             ForEach(sources.filter(\.isEnabled)) { source in
                 Button("管理 PATH · \(source.displayName)") { model.pathSource = source; model.showsPathManager = true }
@@ -365,6 +413,7 @@ struct EnvironmentVariableView: WorkspacePage {
     }
 
     private func requestDeletion(_ ids: Set<String>) {
+        guard !showingReferences else { return }
         if ids.count == 1, let row = model.filteredVariables.first(where: { ids.contains($0.id) }) { model.pendingDeletion = row }
         else { pendingDefinitions = model.definitions(for: ids, change: .delete) }
     }
@@ -376,13 +425,14 @@ struct EnvironmentVariableView: WorkspacePage {
     }
 
     private func execute(_ change: EnvironmentBatchChange, ids: Set<String>) {
+        guard !showingReferences else { return }
         let definitions = model.definitions(for: ids, change: change)
         if definitions.isEmpty { model.showToast("所选变量已经处于目标状态"); return }
         run(change, definitions)
     }
 
     private func run(_ change: EnvironmentBatchChange, _ definitions: [EnvironmentBatchDefinition]) {
-        guard !batch.running else { return }
+        guard !showingReferences, !batch.running else { return }
         let groups = sourceGroups(definitions)
         remaining = Set(definitions)
         let title = change == .delete ? "删除变量" : (change == .enable ? "启用变量" : "禁用变量")
@@ -401,7 +451,7 @@ struct EnvironmentVariableView: WorkspacePage {
     }
 
     private func duplicate(_ rows: [EnvironmentVariable]) {
-        guard !batch.running, !rows.isEmpty else { return }
+        guard !showingReferences, !batch.running, !rows.isEmpty else { return }
         let definitions = model.copyDefinitions(for: rows)
         let names = model.service.copyNames(for: Set(rows.map(\.name)))
         remaining = Set(definitions)
@@ -421,10 +471,13 @@ struct EnvironmentVariableView: WorkspacePage {
     }
 
     private func prepareImport(file: Bool) {
+        guard !showingReferences, !preparingImport else { return }
         let url = file ? ConfigurationTextFile.choose() : nil
         if file && url == nil { return }
         let paste = file ? "" : (NSPasteboard.general.string(forType: .string) ?? "")
+        preparingImport = true
         Task {
+            defer { preparingImport = false }
             do {
                 pendingImport = try await Task.detached { try ShellEnvironmentParser.declarations(url.map(ConfigurationTextFile.read) ?? paste) }.value
                 if case .file(let selected) = model.sourceFilter { importTarget = selected } else { importTarget = nil }

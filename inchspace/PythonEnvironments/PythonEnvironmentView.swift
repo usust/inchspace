@@ -4,7 +4,10 @@ import UniformTypeIdentifiers
 
 struct PythonEnvironmentView: WorkspacePage {
     @ObservedObject var store: PythonEnvironmentStore
+    @ObservedObject var runner: RunnerStore
+    @ObservedObject var projects: ProjectStore
     let terminalManager: TerminalManager
+    @Environment(\.isEnabled) private var enabled
     @SceneSelection<UUID>("python.selection") private var selection
     @FocusState private var listFocused: Bool
     @StateObject private var batch = AppBatchOperation<UUID>()
@@ -16,7 +19,7 @@ struct PythonEnvironmentView: WorkspacePage {
     @State private var editor: PythonEnvironmentEditorMode?
     @State private var packagesEnvironment: PythonEnvironment?
     @State private var scriptEnvironment: PythonEnvironment?
-    @State private var removing: [PythonEnvironment] = []
+    @State private var review: PythonEnvironmentReview?
     @State private var discovered: [PythonEnvironment] = []
     @State private var showsDiscovery = false
     @State private var discovering = false
@@ -36,6 +39,10 @@ struct PythonEnvironmentView: WorkspacePage {
         return filtered.filter { ids.contains($0.id) }
     }
     private var selected: PythonEnvironment? { selection.count == 1 ? selectedRows.first : nil }
+    private var hasPresentation: Bool {
+        review != nil || editor != nil || packagesEnvironment != nil || scriptEnvironment != nil || showsDiscovery
+    }
+    private var busy: Bool { batch.running || opening || discovering }
 
     var pageContent: some View {
         AppPage(.browser) { environmentBrowser }
@@ -45,18 +52,24 @@ struct PythonEnvironmentView: WorkspacePage {
                                      onAdd: { editor = .add }, onCreate: { editor = .create })
         }
         .appCommands {
-            if !selectedRows.isEmpty {
+            if !selectedRows.isEmpty && !hasPresentation {
                 AppCommand("在内置终端打开 \(selection.count) 个环境") { launch(selectedRows, target: .builtIn) }
                 AppCommand("在系统终端打开 \(selection.count) 个环境") { launch(selectedRows, target: .system) }
                 AppCommand("复制 \(selection.count) 条激活命令", key: "d") { copyActivations(selectedRows) }
-                AppCommand("移除 \(selection.count) 个环境登记…") { removing = selectedRows }
+                if !busy {
+                    AppCommand("查看环境关联…") { presentImpact(selectedRows, .inspect) }
+                    AppCommand("移除 \(selection.count) 个环境登记…") { presentImpact(selectedRows, .remove) }
+                }
             }
-            AppCommand("新建环境", key: "n", action: { editor = .create })
-            AppCommand("搜索环境", key: "f", action: { compactDetail = false; searchRequest += 1 })
-            AppCommand("添加已有环境", action: { editor = .add })
-            if !discovering { AppCommand("扫描文件夹", action: discover) }
-            AppCommand("显示或隐藏检查器", key: "i", modifiers: [.command, .option], action: toggleInspector)
+            if !hasPresentation {
+                AppCommand("新建环境", key: "n", action: { editor = .create })
+                AppCommand("搜索环境", key: "f", action: { compactDetail = false; searchRequest += 1 })
+                AppCommand("添加已有环境", action: { editor = .add })
+                if !discovering { AppCommand("扫描文件夹", action: discover) }
+                AppCommand("显示或隐藏检查器", key: "i", modifiers: [.command, .option], action: toggleInspector)
+            }
         }
+        .preference(key: WorkspaceEditorPresented.self, value: hasPresentation)
         .onChange(of: store.environments.map(\.id)) { _, ids in selection.formIntersection(ids) }
         .onChange(of: store.requestedEnvironment, initial: true) { _, id in
             guard let id else { return }
@@ -89,12 +102,58 @@ struct PythonEnvironmentView: WorkspacePage {
         .alert("操作未完成", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
             Button("好", role: .cancel) { errorMessage = nil }
         } message: { Text(errorMessage ?? "") }
-        .confirmationDialog("移除 \(removing.count) 个 Python 环境登记？", isPresented: Binding(get: { !removing.isEmpty }, set: { if !$0 { removing = [] } }), titleVisibility: .visible, presenting: removing) { rows in
-            Button("移除登记", role: .destructive) {
-                batch.run(groups: [rows.map(\.id)], title: "移除环境登记", operation: { ids in try store.remove(ids: Set(ids)); return [:] }, completion: { selection.subtract($0) })
-            }
-            Button("取消", role: .cancel) {}
-        } message: { rows in Text(AppBatchConfirmation.message(names: rows.map(\.name), consequence: "只移除列表中的登记，保留环境目录与已装模块、项目文件。")) }
+        .sheet(item: $review) { request in
+            PythonEnvironmentImpactView(review: request, close: {
+                if review?.id == request.id { review = nil }
+            }, confirm: { acknowledged in remove(request, acknowledged: acknowledged) })
+        }
+        .onChange(of: reviewIsCurrent) { _, current in if !current { expireReview() } }
+        .onDisappear { review = nil }
+    }
+
+    private var reviewIsCurrent: Bool {
+        guard let review else { return true }
+        return enabled && !busy && review.matches(selection: selection, visible: Set(filtered.map(\.id))) &&
+            review.impact.isCurrent(ids: review.impact.ids, store: store, runner: runner, projects: projects)
+    }
+
+    private func expireReview() {
+        review = nil
+        notice = "环境、选择或关联已变化，请重新核对。"
+    }
+
+    private func presentImpact(_ rows: [PythonEnvironment], _ purpose: PythonEnvironmentReview.Purpose,
+                               contextIDs: Set<UUID>? = nil) {
+        guard enabled, !busy, !hasPresentation else { return }
+        let ids = contextIDs ?? selection
+        guard !ids.isEmpty, ids == Set(rows.map(\.id)), filtered.filter({ ids.contains($0.id) }) == rows,
+              let impact = PythonEnvironmentImpact(ids: ids, store: store, runner: runner, projects: projects) else {
+            expireReview()
+            return
+        }
+        notice = nil
+        review = PythonEnvironmentReview(impact: impact, purpose: purpose, fromContextMenu: contextIDs != nil)
+    }
+
+    private func remove(_ request: PythonEnvironmentReview, acknowledged: Bool) {
+        guard review?.id == request.id, request.canConfirm(acknowledged: acknowledged) else { return }
+        guard enabled, !busy, request.matches(selection: selection, visible: Set(filtered.map(\.id))) else {
+            expireReview()
+            return
+        }
+        // Consume the approval before writing. A failure must start a fresh review.
+        review = nil
+        batch.dismiss()
+        do {
+            let ids = request.impact.ids
+            try request.impact.remove(ids: ids, store: store, runner: runner, projects: projects,
+                                      acknowledgingUnknown: acknowledged)
+            selection.subtract(ids)
+            notice = "已移除 \(ids.count) 条登记，环境目录与已安装模块已保留。"
+        } catch {
+            // Persistence errors are already visible in the store's banner.
+            if store.errorMessage == nil { notice = error.localizedDescription }
+        }
     }
 
     private var environmentBrowser: some View {
@@ -163,7 +222,8 @@ struct PythonEnvironmentView: WorkspacePage {
                 onEdit: { editor = .edit(selected) },
                 onPackages: { packagesEnvironment = selected },
                 onScript: { scriptEnvironment = selected },
-                onRemove: { removing = [selected] }
+                onReview: { presentImpact([selected], .inspect) },
+                onRemove: { presentImpact([selected], .remove) }
             )
             .id("\(selected.id)-\(selected.path)-\(selected.workingDirectory)")
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -173,6 +233,9 @@ struct PythonEnvironmentView: WorkspacePage {
                 Section("已选择 \(rows.count) 个环境") {
                     Button("在内置终端打开", systemImage: "terminal") { launch(rows, target: .builtIn) }.disabled(batch.running || opening)
                     Button("复制激活命令", systemImage: "doc.on.doc") { copyActivations(rows) }
+                    Button("查看环境关联…", systemImage: "point.3.connected.trianglepath.dotted") {
+                        presentImpact(rows, .inspect)
+                    }.disabled(busy)
                 }
                 Section("环境配置中的 Python 版本") {
                     if let summary {
@@ -219,7 +282,7 @@ struct PythonEnvironmentView: WorkspacePage {
                     Button("打开终端") { open(environment, target: environment.terminalTarget) }
                     Button("编辑环境") { editor = .edit(environment) }
                 }
-                if !rows.isEmpty { environmentActions(rows) }
+                if !rows.isEmpty { environmentActions(rows, contextIDs: ids) }
                 else {
                     Button("全选可见环境") { selection = Set(filtered.map(\.id)) }
                     Button("新建环境") { editor = .create }
@@ -228,9 +291,9 @@ struct PythonEnvironmentView: WorkspacePage {
             } primaryAction: { ids in inspect(ids) }
             .focused($listFocused)
             .onChange(of: batch.result) { _, result in if result != nil { listFocused = true } }
-            .appSelection($selection, visible: filtered.map(\.id))
+            .appSelection($selection, visible: filtered.map(\.id), enabled: !hasPresentation)
             .onKeyPress(.return) { guard !selection.isEmpty else { return .ignored }; inspect(selection); return .handled }
-            .onDeleteCommand { removing = selectedRows }
+            .onDeleteCommand { if !selectedRows.isEmpty { presentImpact(selectedRows, .remove) } }
             .overlay {
                 if filtered.isEmpty {
                     AppEmptyState("没有匹配的环境", symbol: "magnifyingglass", description: "更改环境名称或路径关键词。", actionTitle: "清除搜索", action: { search = "" })
@@ -239,12 +302,16 @@ struct PythonEnvironmentView: WorkspacePage {
         }
     }
 
-    @ViewBuilder private func environmentActions(_ rows: [PythonEnvironment]) -> some View {
+    @ViewBuilder private func environmentActions(_ rows: [PythonEnvironment], contextIDs: Set<UUID>? = nil) -> some View {
         Button("在内置终端打开 \(rows.count) 个环境") { launch(rows, target: .builtIn) }
         Button("在系统终端打开 \(rows.count) 个环境") { launch(rows, target: .system) }
         Button("复制 \(rows.count) 条激活命令") { copyActivations(rows) }
         Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting(rows.map { URL(fileURLWithPath: $0.path) }) }
-        Button("移除 \(rows.count) 个登记…", role: .destructive) { removing = rows }
+        Divider()
+        Button("查看环境关联…") { presentImpact(rows, .inspect, contextIDs: contextIDs) }.disabled(busy)
+        Button("移除 \(rows.count) 个登记…", role: .destructive) {
+            presentImpact(rows, .remove, contextIDs: contextIDs)
+        }.disabled(busy)
     }
 
     private func inspect(_ ids: Set<UUID>) {
@@ -349,6 +416,7 @@ struct PythonEnvironmentDetailView: View {
     let onEdit: () -> Void
     let onPackages: () -> Void
     let onScript: () -> Void
+    let onReview: () -> Void
     let onRemove: () -> Void
     @State private var inspection: PythonEnvironmentInspection?
     @State private var issue: String?
@@ -401,11 +469,12 @@ struct PythonEnvironmentDetailView: View {
                 Spacer(minLength: 4)
                 Menu {
                     Button("编辑环境", systemImage: "pencil", action: onEdit)
+                    Button("查看环境关联…", systemImage: "point.3.connected.trianglepath.dotted", action: onReview)
                     Button("在访达中显示", systemImage: "folder") {
                         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: environment.path)])
                     }
                     Divider()
-                    Button("移除记录…", role: .destructive, action: onRemove)
+                    Button("移除登记…", role: .destructive, action: onRemove)
                 } label: { Label("环境操作", systemImage: "ellipsis").labelStyle(.iconOnly) }
                 .menuStyle(.button)
             }
@@ -435,7 +504,8 @@ struct PythonEnvironmentDetailView: View {
             Button(action: onPackages) {
                 HStack(spacing: AppTokens.rowGap) {
                     AppIconTile(symbol: "square.stack.3d.up", size: 32)
-                    Text(packageCount.map { "已安装模块 · \($0)" } ?? "已安装模块").font(.headline).monospacedDigit()
+                    Text(packageCount.map { "已安装模块 · \($0) 条记录" } ?? "已安装模块").font(.headline).monospacedDigit()
+                        .help("查看分发包名称和版本，设置基准后可比较变化")
                     Spacer()
                     Image(systemName: "chevron.right").foregroundStyle(.secondary)
                 }

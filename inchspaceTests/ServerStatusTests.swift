@@ -47,7 +47,14 @@ final class ServerStatusTests: XCTestCase {
             XCTFail("缺少跳板机时不应读取目标凭据")
             return ""
         })
-        let connection = try SSHConnectionManager.prepare(server: target, credential: credential, jumpHost: gateway, forProbe: true) { id in
+        var writes: [URL] = []
+        let connection = try SSHConnectionManager.prepare(server: target, credential: credential, jumpHost: gateway, forProbe: true,
+                                                          writeHelper: { _, url, options in
+            XCTAssertEqual(options, [.atomic, .completeFileProtection])
+            writes.append(url)
+            // Exercise the real file mode and cleanup without requiring system file protection in the test host.
+            try Data().write(to: url, options: .withoutOverwriting)
+        }) { id in
             XCTAssertEqual(id, target.id)
             return "test-only"
         }
@@ -60,6 +67,31 @@ final class ServerStatusTests: XCTestCase {
         XCTAssertFalse(connection.arguments.contains("-J"))
         XCTAssertEqual(connection.environment["SSH_ASKPASS_REQUIRE"], "force")
         XCTAssertEqual(connection.arguments.last, "test@private.invalid")
+        XCTAssertEqual(writes.count, 1)
+        let marker = try XCTUnwrap(writes.first)
+        XCTAssertEqual(connection.environment["SSH_ASKPASS"], marker.path)
+        XCTAssertTrue(try Data(contentsOf: marker).isEmpty)
+        let attributes = try FileManager.default.attributesOfItem(atPath: marker.path)
+        XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o700)
+        connection.resource.finish()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+    }
+
+    func testProtectedWriteDenialCleansUpAndAbortsWithoutRetrying() throws {
+        let target = Server(name: "主机", host: "private.invalid", user: "test", credentialID: UUID())
+        let credential = SSHCredential(id: target.credentialID, serverID: target.id, authentication: .password)
+        var writes: [URL] = []
+        XCTAssertThrowsError(try SSHConnectionManager.prepare(server: target, credential: credential, jumpHost: nil, forProbe: true,
+                                                             writeHelper: { _, url, options in
+            XCTAssertEqual(options, [.atomic, .completeFileProtection])
+            writes.append(url)
+            try Data().write(to: url, options: .withoutOverwriting)
+            throw CocoaError(.fileWriteNoPermission)
+        }, password: { _ in "test-only" })) { error in
+            XCTAssertEqual((error as? CocoaError)?.code, .fileWriteNoPermission)
+        }
+        XCTAssertEqual(writes.count, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(writes.first).path))
     }
 
     func testCancelledCheckRestoresPreviousStatus() async throws {

@@ -7,8 +7,12 @@ enum TerminalTestSupport {
         let suiteName = "TerminalTestSupport.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         testCase.addTeardownBlock { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
-        let settings = TerminalAISettings(defaults: defaults, keyStore: EmptyKeyStore())
-        return TerminalManager(preferences: preferences, aiSettings: settings)
+        return TerminalManager(preferences: preferences, aiSettings: makeSettings(defaults: defaults))
+    }
+
+    // Isolating UserDefaults alone still reads the system Keychain during initialization.
+    static func makeSettings(defaults: UserDefaults) -> TerminalAISettings {
+        TerminalAISettings(defaults: defaults, keyStore: EmptyKeyStore())
     }
 
     private struct EmptyKeyStore: TerminalAIKeyStore {

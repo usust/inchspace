@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import CoreGraphics
 import Foundation
@@ -57,11 +58,14 @@ final class ScreenTranslationJob: ObservableObject, Identifiable {
     @Published private(set) var blocks: [ScreenTextBlock]
     @Published private(set) var phase: Phase
 
-    init(text: String) {
+    convenience init(text: String) {
+        self.init(blocks: ScreenTextBlock(text).map { [$0] } ?? [])
+    }
+
+    init(blocks: [ScreenTextBlock]) {
         image = nil
-        let block = ScreenTextBlock(text)
-        blocks = block.map { [$0] } ?? []
-        phase = block == nil ? .failed("没有找到英文，请重新选择或粘贴要翻译的英文。") : .translating
+        self.blocks = blocks
+        phase = blocks.isEmpty ? .failed("没有找到英文，请重新选择或粘贴要翻译的英文。") : .translating
     }
 
     init(image: CGImage) {
@@ -82,7 +86,32 @@ final class ScreenTranslationJob: ObservableObject, Identifiable {
         return .init(source: .init(identifier: "en"), target: .init(identifier: "zh-Hans"))
     }
 
-    var translatedText: String { blocks.compactMap(\.chinese).joined(separator: "\n\n") }
+    enum CopyFormat: String {
+        case original = "原文", translated = "译文", bilingual = "双语对照"
+    }
+
+    var translatedText: String { copyText(.translated) ?? "" }
+
+    func copyText(_ format: CopyFormat) -> String? {
+        guard !blocks.isEmpty, phase != .recognizing, format == .original || phase == .ready else { return nil }
+        var paragraphs: [String] = []
+        for block in blocks {
+            // ScreenTextBlock validates and trims the original at recognition time.
+            if format == .original { paragraphs.append(block.source); continue }
+            guard let text = block.chinese, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            paragraphs.append(format == .translated ? text : block.source + "\n" + text)
+        }
+        return paragraphs.joined(separator: "\n\n")
+    }
+
+    func copy(_ format: CopyFormat, to pasteboard: NSPasteboard) -> Bool {
+        // Build the whole item before taking ownership of the clipboard. A missing
+        // paragraph must leave the user's previous content untouched.
+        let item = NSPasteboardItem()
+        guard let text = copyText(format), item.setString(text, forType: .string) else { return false }
+        let change = pasteboard.clearContents()
+        return pasteboard.writeObjects([item]) && pasteboard.changeCount == change
+    }
 
     func recognize() async {
         guard let image, phase == .recognizing else { return }
@@ -110,6 +139,7 @@ final class ScreenTranslationJob: ObservableObject, Identifiable {
     }
 
     func finish(_ responses: [TranslationSession.Response]) {
+        guard phase == .translating, !blocks.isEmpty else { return }
         var translations: [String: String] = [:]
         for response in responses {
             if let id = response.clientIdentifier { translations[id] = response.targetText }

@@ -161,6 +161,12 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     var lastError: String? { activePane.lastError }
     var isRunning: Bool { panes.contains(where: \.isRunning) }
 
+    // Mounting a canvas queues startIfNeeded. A new split can still be waiting
+    // for its first mount, including one hidden behind a maximized sibling.
+    var canSwitchWithoutStarting: Bool {
+        !panes.isEmpty && panes.allSatisfy { startedPaneIDs.contains($0.id) && !closingPaneIDs.contains($0.id) }
+    }
+
     func startIfNeeded() {
         startIfNeeded(activePane)
     }

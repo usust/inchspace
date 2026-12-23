@@ -4,6 +4,8 @@ nonisolated final class EnvironmentVariableService {
     static let managedStartMarker = "# >>> inchspace Environment Variables >>>"
     static let managedEndMarker = "# <<< inchspace Environment Variables <<<"
     static let supportedFileNames = [".profile", ".bash_profile", ".bashrc", ".zprofile", ".zshrc"]
+    private static let nameStart = CharacterSet.letters.union(CharacterSet(charactersIn: "_"))
+    private static let nameBody = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_"))
 
     let homeDirectory: URL
     private static let writeLock = NSLock()
@@ -12,6 +14,7 @@ nonisolated final class EnvironmentVariableService {
     private let updatesEnvironmentStore: Bool
     private(set) var scanIssues: [EnvironmentScanIssue] = []
     private(set) var dependentNames: [String: Set<String>] = [:]
+    private(set) var fileReferences = EnvironmentReferences()
     private var declaredNames = Set<String>()
 
     init(
@@ -33,11 +36,8 @@ nonisolated final class EnvironmentVariableService {
     }
 
     static func isValidVariableName(_ name: String) -> Bool {
-        guard let first = name.unicodeScalars.first,
-              CharacterSet.letters.union(CharacterSet(charactersIn: "_")).contains(first) else { return false }
-        return name.unicodeScalars.dropFirst().allSatisfy {
-            CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_")).contains($0)
-        }
+        guard let first = name.unicodeScalars.first, nameStart.contains(first) else { return false }
+        return name.unicodeScalars.dropFirst().allSatisfy(nameBody.contains)
     }
 
     func listEnvironmentVariables() -> [EnvironmentVariable] {
@@ -45,6 +45,8 @@ nonisolated final class EnvironmentVariableService {
         dependentNames = [:]
         declaredNames = Set(processEnvironment.keys)
         var grouped: [String: [EnvironmentVariableSource]] = [:]
+        var declarations: [String: Set<String>] = [:]
+        var pathContributors = Set<String>()
         for (name, value) in processEnvironment {
             grouped[name, default: []].append(EnvironmentVariableSource(
                 fileURL: nil,
@@ -69,8 +71,12 @@ nonisolated final class EnvironmentVariableService {
             }
             declaredNames.formUnion(parsed.declaredNames)
             for definition in parsed.definitions {
+                // The keys here are exclusively file-backed definitions, even when a
+                // variable with the same name also exists in the process environment.
+                declarations[definition.name, default: []].formUnion(definition.references)
                 if definition.isEnabled, definition.isExportedToPath {
                     dependentNames[definition.name, default: []].insert("PATH")
+                    pathContributors.insert(definition.name)
                 }
                 let source = EnvironmentVariableSource(
                     fileURL: url,
@@ -85,6 +91,8 @@ nonisolated final class EnvironmentVariableService {
             }
             inherit(parsed, into: &inherited)
         }
+        fileReferences = EnvironmentReferences(declarations: declarations, pathContributors: pathContributors,
+                                               incomplete: !scanIssues.isEmpty)
 
         let values = grouped.map { name, sources -> EnvironmentVariable in
             let effective = name == "PATH" ? (inherited["PATH"] ?? "")

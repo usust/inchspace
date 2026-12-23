@@ -27,6 +27,7 @@ struct AppSidebar: View {
     let close: (SidebarDestination) -> Void
     @AppStorage(PinnedTools.storageKey) private var pins = PinnedTools()
     @State private var compact = false
+    @State private var organizingPins = false
     @Environment(\.overviewLibrary) private var library
     @Environment(\.openSettings) private var openSettings
     @Environment(\.colorScheme) private var scheme
@@ -63,6 +64,7 @@ struct AppSidebar: View {
             .padding(.horizontal, AppTokens.cardPadding)
             GeometryReader { region in
                 let count = items.visibleFavorites(height: region.size.height, row: rowHeight, heading: headingHeight, opened: openPages.count)
+                let visible = Array(items.favorites.prefix(count))
                 let quickHeight = CGFloat(items.shortcuts.count + count) * rowHeight + (items.favorites.isEmpty ? 0 : headingHeight)
                 VStack(spacing: 0) {
                     List {
@@ -72,8 +74,8 @@ struct AppSidebar: View {
                                 .overlay(alignment: .bottomTrailing) {
                                     if count < items.favorites.count { moreFavorites(Array(items.favorites.dropFirst(count))) }
                                 }
-                            ForEach(items.favorites.prefix(count)) { row($0) }
-                                .onMove { offsets, index in pins.move(from: offsets, to: index) }
+                            ForEach(visible) { row($0) }
+                                .onMove { offsets, index in pins.move(from: offsets, to: index, in: visible) }
                         }
                     }
                     .listStyle(.plain).scrollContentBackground(.hidden)
@@ -98,20 +100,22 @@ struct AppSidebar: View {
                            startPoint: .topLeading, endPoint: .bottomTrailing).ignoresSafeArea()
         }
         .navigationSplitViewColumnWidth(min: 200, ideal: Self.idealWidth, max: 300)
+        .sheet(isPresented: $organizingPins) { PinnedToolsEditor() }
     }
 
     private func moreFavorites(_ remaining: [SidebarDestination]) -> some View {
         Menu("更多 \(remaining.count) 项") {
+            Button("整理工具收藏…", systemImage: "list.bullet") { organizingPins = true }
+                .accessibilityIdentifier("workspace.sidebar.organizePins")
+            Divider()
             ForEach(remaining) { item in
                 Button(item.title, systemImage: rowSymbol(item)) { selection = item }
             }
             Divider()
-            Menu("整理收藏") {
+            Menu("调整单项") {
                 ForEach(remaining) { item in
                     Menu(item.title) {
-                        Button("移到首位") {
-                            if let index = pins.destinations.firstIndex(of: item) { pins.move(from: [index], to: 0) }
-                        }
+                        Button("移到首位") { pins.move(item, .first) }
                         pinMenu(item)
                     }
                 }
@@ -202,8 +206,8 @@ struct AppSidebar: View {
         if item.section != nil {
             if let index = pins.destinations.firstIndex(of: item) {
                 Button("取消固定", systemImage: "pin.slash") { pins.unpin(item) }
-                if index > 0 { Button("向上移动") { pins.move(from: [index], to: index - 1) } }
-                if index + 1 < pins.destinations.count { Button("向下移动") { pins.move(from: [index], to: index + 2) } }
+                if index > 0 { Button("向上移动") { pins.move(item, .up) } }
+                if index + 1 < pins.destinations.count { Button("向下移动") { pins.move(item, .down) } }
             } else {
                 Button("固定到收藏", systemImage: "pin") { pins.pin(item) }
             }

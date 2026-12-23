@@ -200,31 +200,34 @@ struct ArchiveWorkbenchView: View {
         .onChange(of: model.searchText) { _, value in savedSearch = value }
         .onChange(of: model.selectedPaths) { _, value in savedPaths = value }
         .appWindowToolbar(.autoArchive, subtitle: subtitle) { toolbarActions }
+        .preference(key: WorkspaceEditorPresented.self, value: model.isReviewingBatch)
         .appCommands {
-            if !model.selectedPaths.isEmpty {
-                AppCommand("在访达中显示 \(model.selectedPaths.count) 项") { model.revealSelection(model.selectedPaths) }
-                if model.selectedItems.contains(where: { $0.entry.flatMap(model.undoableOperation(for:)) != nil }) {
-                    AppCommand("撤销所选 \(model.selectedPaths.count) 项的整理…") { model.request(.undo, paths: model.selectedPaths) }
+            if !model.isReviewingBatch {
+                if !model.selectedPaths.isEmpty {
+                    AppCommand("在访达中显示 \(model.selectedPaths.count) 项") { model.revealSelection(model.selectedPaths) }
+                    if model.selectedItems.contains(where: { $0.entry.flatMap(model.undoableOperation(for:)) != nil }) {
+                        AppCommand("撤销所选 \(model.selectedPaths.count) 项的整理…") { model.request(.undo, paths: model.selectedPaths) }
+                    }
+                    if model.selectedItems.contains(where: { $0.status == .failed }) {
+                        AppCommand("重试所选失败文件…") { model.request(.retry, paths: model.selectedPaths) }
+                    }
+                    if model.selectedItems.contains(where: { !$0.isDirectory && $0.status != .completed && $0.status != .skipped }) {
+                        AppCommand("标记所选 \(model.selectedPaths.count) 项跳过…") { model.request(.skip, paths: model.selectedPaths) }
+                    }
                 }
-                if model.selectedItems.contains(where: { $0.status == .failed }) {
-                    AppCommand("重试所选失败文件…") { model.request(.retry, paths: model.selectedPaths) }
+                if model.isRunning || canActivate {
+                    AppCommand(model.isRunning ? "停止本次整理" : "开始整理", action: runOrStop)
                 }
-                if model.selectedItems.contains(where: { !$0.isDirectory && $0.status != .completed && $0.status != .skipped }) {
-                    AppCommand("标记所选 \(model.selectedPaths.count) 项跳过…") { model.request(.skip, paths: model.selectedPaths) }
-                }
+                AppCommand("搜索文件", key: "f", action: { searchRequest += 1 })
+                AppCommand("显示或隐藏检查器", key: "i", modifiers: [.command, .option], action: toggleInspector)
+                if canToggleWatching { AppCommand(model.isWatching ? "暂停监视" : "恢复监视", action: toggleWatching) }
+                AppCommand("整理规范", action: { if !model.isRunning { editsConvention = true } })
+                if model.canInspectWorkspace { AppCommand("排除规则…") { editsExclusions = true } }
+                AppCommand("模型设置", action: model.openModelSettings)
+                if model.canInspectWorkspace && model.canOrganize { AppCommand("重新整理全部…", action: { confirmsReorganize = true }) }
+                if let folder = model.workspace { AppCommand("在访达中显示文件夹", action: { model.reveal(folder.url) }) }
+                AppCommand("更换文件夹", action: model.chooseFolder)
             }
-            if model.isRunning || canActivate {
-                AppCommand(model.isRunning ? "停止本次整理" : "开始整理", action: runOrStop)
-            }
-            AppCommand("搜索文件", key: "f", action: { searchRequest += 1 })
-            AppCommand("显示或隐藏检查器", key: "i", modifiers: [.command, .option], action: toggleInspector)
-            if canToggleWatching { AppCommand(model.isWatching ? "暂停监视" : "恢复监视", action: toggleWatching) }
-            AppCommand("整理规范", action: { if !model.isRunning { editsConvention = true } })
-            if model.canInspectWorkspace { AppCommand("排除规则…") { editsExclusions = true } }
-            AppCommand("模型设置", action: model.openModelSettings)
-            if model.canInspectWorkspace && model.canOrganize { AppCommand("重新整理全部…", action: { confirmsReorganize = true }) }
-            if let folder = model.workspace { AppCommand("在访达中显示文件夹", action: { model.reveal(folder.url) }) }
-            AppCommand("更换文件夹", action: model.chooseFolder)
         }
         .sheet(isPresented: $compactInspector) {
             VStack(spacing: 0) {
@@ -441,7 +444,7 @@ private struct ArchiveSideColumn: View {
                 .disabled(!model.fileExists(entry))
             if model.undoableOperation(for: entry) != nil {
                 Button("撤销此文件", systemImage: "arrow.uturn.backward") { Task { await model.undoFile(entry) } }
-                    .disabled(model.isRunning)
+                    .disabled(!model.canInspectWorkspace)
                     .help("把这个文件放回原来的位置和名称")
             }
         }
@@ -481,42 +484,63 @@ private struct ArchiveSideColumn: View {
 
 private struct ArchiveHistoryPanel: View {
     @ObservedObject var model: ArchiveViewModel
+    @State private var request: ArchiveBatchUndoRequest?
 
     var body: some View {
         Section("整理记录") {
             if model.batches.isEmpty {
-                Text("还没有整理记录").foregroundStyle(.secondary)
+                Text("暂无可撤销的批次").foregroundStyle(.secondary)
             } else {
-                ForEach(model.batches) { plan in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            AppTableDate(date: plan.createdAt)
-                            Text(detail(plan)).font(.caption).foregroundStyle(.secondary)
+                ForEach(model.batches) { batch in
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            AppTableDate(date: batch.createdAt)
+                            Spacer(minLength: 4)
+                            if batch.issue != nil {
+                                AppStatusBadge("无法撤销", severity: .warning).fixedSize()
+                            } else {
+                                Button("核对整批…") {
+                                    guard request == nil, let review = model.reviewBatch(batch) else { return }
+                                    request = review
+                                }
+                                .disabled(!model.canInspectWorkspace || model.workspaceScope == nil)
+                                .fixedSize().help("核对整个批次，不受当前选择或搜索限制")
+                            }
                         }
-                        Spacer(minLength: 4)
-                        Button("撤销") { Task { await model.undo(plan) } }
-                            .disabled(model.isRunning).help("撤销这批归档操作")
+                        Text(batch.issue ?? detail(batch)).font(.callout).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
         }
+        .sheet(item: .constant(request), onDismiss: { [displayed = request] in
+            if let displayed { cancel(displayed) }
+        }) { value in
+            ArchiveBatchUndoReviewView(model: model, request: value, confirm: {
+                guard request?.id == value.id, model.canConfirmBatch(value) else { return }
+                request = nil
+                Task { await model.confirmBatch(value) }
+            }, cancel: { cancel(value) })
+        }
+        .onDisappear { if let request { cancel(request) } }
     }
 
-    private func detail(_ plan: ArchiveAIPlan) -> String {
-        let files = plan.files.filter { $0.status == .complete }
-        let renamed = files.filter { $0.source.deletingLastPathComponent() == $0.destination.deletingLastPathComponent() }
-        let created = plan.directories.filter { $0.action == .create && $0.status == .complete }.count
-        let folders = plan.directories.filter { $0.action == .move && $0.status == .complete }.count
-        var parts: [String] = []
-        if let only = files.first, files.count == 1 {
-            parts.append(renamed.count == 1 ? "改名：\(only.source.lastPathComponent) → \(only.destination.lastPathComponent)"
-                         : "移动：\(only.source.lastPathComponent) → \(only.destination.deletingLastPathComponent().lastPathComponent)")
-        } else {
-            if renamed.count > 0 { parts.append("改名 \(renamed.count) 个文件") }
-            if files.count > renamed.count { parts.append("移动 \(files.count - renamed.count) 个文件") }
+    private func cancel(_ value: ArchiveBatchUndoRequest) {
+        guard request?.id == value.id else { return }
+        request = nil
+        model.cancelBatchReview(value)
+    }
+
+    private func detail(_ batch: ArchiveBatchUndo) -> String {
+        let files = batch.actions.reduce(into: 0) { count, action in
+            if case .file = action { count += 1 }
         }
-        if folders > 0 { parts.append("调整 \(folders) 个文件夹") }
-        if created > 0 { parts.append("新建 \(created) 个文件夹") }
+        let folders = batch.actions.count - files
+        var parts: [String] = []
+        if files > 0 { parts.append("\(files) 个文件") }
+        if folders > 0 { parts.append("\(folders) 个文件夹") }
+        if batch.alreadyUndone > 0 { parts.append("已撤销 \(batch.alreadyUndone) 项") }
+        if batch.skipped > 0 { parts.append("跳过 \(batch.skipped) 项") }
         return parts.isEmpty ? "没有可撤销的更改" : parts.joined(separator: "，")
     }
 }

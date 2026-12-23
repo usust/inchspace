@@ -98,20 +98,34 @@ struct RadixBitEditor: View {
     @Bindable var register: RadixRegister
     let columns: Int
     let compact: Bool
+    @State private var showingReader = false
 
     var body: some View {
+        let slice = RadixBitSlice(register)
         VStack(alignment: .leading, spacing: compact ? 6 : 9) {
-            HStack(spacing: 10) {
+            HStack(spacing: AppTokens.inlineGap) {
                 Button {
                     register.showsBits.toggle()
                 } label: {
                     Label("二进制位", systemImage: register.showsBits ? "chevron.down" : "chevron.right")
                         .font(.headline).contentShape(Rectangle())
                 }
-                .buttonStyle(.plain).help(register.showsBits ? "收起位编辑器" : "展开位编辑器")
-                Text("\(register.width) 位中有 \(register.bits.nonzeroBitCount) 位为 1")
-                    .font(.caption).foregroundStyle(.secondary).monospacedDigit()
-                Spacer()
+                .buttonStyle(.plain).fixedSize().help(register.showsBits ? "收起位编辑器" : "展开位编辑器")
+                ViewThatFits(in: .horizontal) {
+                    Text("\(register.width) 位中有 \(register.bits.nonzeroBitCount) 位为 1")
+                    Text("\(register.bits.nonzeroBitCount) 位为 1")
+                    Color.clear.frame(width: 0, height: 0)
+                }
+                .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                Spacer(minLength: 0)
+                Button("读取位段…") { showingReader = true }
+                    .fixedSize().disabled(slice == nil)
+                    .help(slice == nil ? "请先完成有效的整数算式" : "从当前值中读取一段连续的二进制位")
+                    .accessibilityIdentifier("radix.bit.read")
+                    .popover(isPresented: $showingReader) {
+                        if let slice { RadixBitReader(register: register, selection: slice) }
+                    }
+                    .onChange(of: slice) { showingReader = false }
                 if register.showsBits {
                     Button("全置 0") { register.display(0) }
                     Button("全置 1") { register.display(register.word.mask) }

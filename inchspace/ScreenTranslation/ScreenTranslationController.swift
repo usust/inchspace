@@ -219,7 +219,10 @@ final class ScreenTranslationController: NSObject, ObservableObject, NSWindowDel
         self.panel = panel
         panel.delegate = self
         if latest !== job || panel.contentView == nil {
-            panel.contentView = NSHostingView(rootView: ScreenTranslationResultView(job: job))
+            panel.contentView = NSHostingView(rootView: ScreenTranslationResultView(job: job) { [weak self, weak job] in
+                guard let self, let job else { return false }
+                return latest === job && self.panel?.isVisible == true
+            })
         }
         latest = job
         if !panel.isVisible { panel.positionNearPointer() }
@@ -233,8 +236,15 @@ final class ScreenTranslationController: NSObject, ObservableObject, NSWindowDel
     }
 
     func windowDidResignKey(_ notification: Notification) {
-        guard latest?.phase == .ready else { return }
-        panel?.orderOut(nil)
+        guard let panel, let job = latest, job.phase == .ready else { return }
+        // An AppKit menu can temporarily take focus. Wait for menu tracking to
+        // finish before deciding whether the user actually left the result panel.
+        RunLoop.main.perform(inModes: [.default]) { [weak self, weak panel, weak job] in
+            MainActor.assumeIsolated {
+                guard let panel, let job, self?.latest === job, !panel.isKeyWindow else { return }
+                panel.orderOut(nil)
+            }
+        }
     }
 }
 

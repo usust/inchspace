@@ -17,8 +17,8 @@ final class EnvironmentVariableViewModel: ObservableObject {
     private static let privateNamesKey = "environment.privateNames"
     @Published private(set) var variables: [EnvironmentVariable] = []
     @Published private(set) var scanIssues: [EnvironmentScanIssue] = []
-    @Published var searchText = ""
-    @Published var sourceFilter: EnvironmentSourceFilter = .all
+    @Published var searchText = "" { didSet { if oldValue != searchText { invalidateReferences() } } }
+    @Published var sourceFilter: EnvironmentSourceFilter = .all { didSet { if oldValue != sourceFilter { invalidateReferences() } } }
     @Published var selectedVariable: EnvironmentVariable?
     @Published var selectedRowID: String?
     @Published var editingVariable: EnvironmentVariable?
@@ -30,6 +30,9 @@ final class EnvironmentVariableViewModel: ObservableObject {
     @Published var presentedError: EnvironmentPresentedError?
     @Published var toast: String?
     @Published private(set) var isLoading = false
+    @Published private(set) var referenceLookup: EnvironmentReferenceLookup?
+    @Published private(set) var referenceRevision = UUID()
+    private var fileReferences = EnvironmentReferences()
 
     let service: EnvironmentVariableService
     @Published private(set) var lastWrittenFile: URL?
@@ -151,10 +154,35 @@ final class EnvironmentVariableViewModel: ObservableObject {
 
     @Published private(set) var hasLoaded = false
 
+    var canOpenReferences: Bool {
+        hasLoaded && !isLoading && referenceLookup == nil && !showsEditor && !showsPathManager && pendingDeletion == nil
+    }
+
+    func openReferences(for ids: Set<String>, revision: UUID) {
+        guard canOpenReferences, revision == referenceRevision, ids.count == 1, let name = ids.first,
+              let variable = filteredVariables.first(where: { $0.id == name }),
+              sources(for: variable).contains(where: { $0.fileURL != nil && !$0.isProcessEnvironment }),
+              EnvironmentVariableService.isValidVariableName(name) else { return }
+        let lookup = EnvironmentReferenceLookup(name: name, snapshot: fileReferences)
+        referenceRevision = lookup.id
+        referenceLookup = lookup
+    }
+
+    func invalidateReferences() { referenceRevision = UUID() }
+
+    func closeReferences(_ id: UUID) {
+        guard referenceLookup?.id == id else { return }
+        referenceLookup = nil
+        invalidateReferences()
+    }
+
     func load() {
         defer { hasLoaded = true }
+        invalidateReferences()
         isLoading = true
         variables = service.reloadEnvironment()
+        // Other service APIs also scan the files. Keep the graph for these exact rows.
+        fileReferences = service.fileReferences
         refreshPrivateAliases()
         scanIssues = service.scanIssues
         isLoading = false
@@ -166,19 +194,21 @@ final class EnvironmentVariableViewModel: ObservableObject {
     }
 
     func newVariable() {
+        guard referenceLookup == nil else { return }
         editingVariable = nil
         editingSource = nil
         showsEditor = true
     }
 
     func edit(_ variable: EnvironmentVariable, source: EnvironmentVariableSource) {
-        guard source.fileURL != nil, source.isEnabled else { return }
+        guard referenceLookup == nil, source.fileURL != nil, source.isEnabled else { return }
         editingVariable = variable
         editingSource = source
         showsEditor = true
     }
 
     func open(_ variable: EnvironmentVariable) {
+        guard referenceLookup == nil else { return }
         selectedRowID = variable.id
         let pathSources = editableSources(for: variable).filter(\.isEnabled)
         if variable.variableType == .path, pathSources.count == 1 {
@@ -250,7 +280,7 @@ final class EnvironmentVariableViewModel: ObservableObject {
     }
 
     func setEnabled(_ enabled: Bool, variable: EnvironmentVariable, source: EnvironmentVariableSource) {
-        guard let url = source.fileURL else { return }
+        guard referenceLookup == nil, let url = source.fileURL else { return }
         do {
             if enabled { try service.enableEnvironmentVariable(name: variable.name, in: url) }
             else { try service.disableEnvironmentVariable(name: variable.name, in: url) }

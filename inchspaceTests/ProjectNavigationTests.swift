@@ -46,6 +46,55 @@ final class ProjectNavigationTests: XCTestCase {
         XCTAssertEqual(window.history.moveTarget(.forward) { _ in true }, .project(id))
     }
 
+    func testTemplateDraftPreservesAllReferencesButDoesNotInheritLaunchOrPin() throws {
+        let shared = UUID()
+        let refs = ProjectReference.Kind.allCases.map { ProjectReference(kind: $0, objectID: shared) }
+        let original = WorkspaceProject(name: "API", pinned: true, resources: refs, startup: Set(refs.filter(\.launchable)))
+        let drafts = [original, WorkspaceProject(name: "api"), WorkspaceProject(name: "api 副本"),
+                      WorkspaceProject(name: "API 副本 2")]
+        var draft = original.templateDraft(among: drafts)
+        XCTAssertEqual(draft.name, "API 副本 3")
+        XCTAssertNotEqual(draft.id, original.id)
+        XCTAssertNotEqual(draft.id, original.templateDraft(among: drafts).id)
+        XCTAssertTrue(draft.isValid)
+        XCTAssertEqual(draft.resources, original.resources)
+        XCTAssertFalse(draft.pinned)
+        XCTAssertTrue(draft.startup.isEmpty)
+        XCTAssertThrowsError(try ProjectLaunchPlan(project: draft) { _ in XCTFail("模板不能直接启动"); return nil })
+
+        let missing = try XCTUnwrap(draft.resources.first { $0.kind == .shortcut })
+        let replacement = ProjectReference(kind: .shortcut, objectID: UUID())
+        draft.replace(missing, with: replacement)
+        XCTAssertFalse(draft.startup.contains(replacement))
+        XCTAssertTrue(original.startup.contains(missing))
+        XCTAssertEqual(original.resources, refs)
+        let blank = WorkspaceProject(name: "空项目").templateDraft(among: [])
+        XCTAssertTrue(blank.resources.isEmpty && blank.isValid)
+    }
+
+    func testTemplateDoesNotWriteOrNavigateUntilSavedAndCreatesAnIndependentProject() throws {
+        let url = try directory().appending(path: "projects.json")
+        let store = ProjectStore(url: url)
+        let task = ProjectReference(kind: .task, objectID: UUID())
+        let original = WorkspaceProject(name: "文档站", pinned: true, resources: [task], startup: [task])
+        try store.save(original)
+        let bytes = try Data(contentsOf: url)
+        var draft = original.templateDraft(among: store.projects)
+        XCTAssertEqual(draft.name, "文档站 副本")
+        draft.name = "   "
+        XCTAssertThrowsError(try store.save(draft))
+        XCTAssertEqual(store.selectedID, original.id)
+        XCTAssertEqual(store.projects, [original])
+        XCTAssertEqual(try Data(contentsOf: url), bytes)
+
+        draft.name = "预览站"
+        try store.save(draft)
+        XCTAssertEqual(store.selectedID, draft.id)
+        XCTAssertEqual(ProjectStore(url: url).projects, [original, draft])
+        try store.remove(draft.id)
+        XCTAssertEqual(ProjectStore(url: url).projects, [original])
+    }
+
     func testLateOpenCannotVerifyAReplacedShortcutOrNewBookmark() throws {
         let persistence = LaunchpadPersistenceService(fileURL: try directory().appending(path: "library.json"))
         let shortcut = LaunchItem(name: "Documents", category: .directory, target: .directory(path: "/fixture/documents"))
@@ -87,6 +136,83 @@ final class ProjectNavigationTests: XCTestCase {
         let index = WorkspaceSearchIndex()
         let result = index.matches(tool.title, entries: [partial, exact, tool], from: .workspace, recent: [partial.id])
         XCTAssertEqual(result.map(\.id), [tool.id, exact.id, partial.id])
+    }
+
+    func testStartupMovesSwapOnlyAdjacentStartupSlotsInTheDraft() {
+        let first = ProjectReference(kind: .shortcut, objectID: UUID())
+        let second = ProjectReference(kind: .task, objectID: UUID())
+        let last = ProjectReference(kind: .task, objectID: UUID())
+        let server = ProjectReference(kind: .server, objectID: UUID())
+        let unchecked = ProjectReference(kind: .shortcut, objectID: second.objectID)
+        let original = WorkspaceProject(name: "Docs", resources: [first, server, second, unchecked, last],
+                                        startup: [last, first, second])
+        var draft = original
+        draft.moveStartup(last, by: -1)
+        XCTAssertEqual(draft.resources, [first, server, last, unchecked, second])
+        draft.moveStartup(first, by: 1)
+        XCTAssertEqual(draft.resources, [last, server, first, unchecked, second])
+        XCTAssertEqual(draft.orderedStartup, [last, first, second])
+        XCTAssertEqual(draft.startup, original.startup)
+        XCTAssertEqual(original.orderedStartup, [first, second, last])
+        XCTAssertTrue(draft.isValid)
+
+        let unchanged = draft
+        draft.moveStartup(last, by: -1)
+        draft.moveStartup(second, by: 1)
+        draft.moveStartup(server, by: 1)
+        draft.moveStartup(unchecked, by: -1)
+        draft.moveStartup(.init(kind: .task, objectID: UUID()), by: 1)
+        XCTAssertEqual(draft, unchanged)
+        for offset in [Int.min, -2, 0, 2, Int.max] {
+            draft.moveStartup(offset < 0 ? second : last, by: offset)
+            XCTAssertEqual(draft, unchanged)
+        }
+    }
+
+    func testMissingStartupItemStillBlocksLaunchAfterMovingAndRebindRequiresConsent() throws {
+        let folder = ProjectAction.launch(.init(name: "Docs", category: .directory, target: .directory(path: "/docs")))
+        let missing = ProjectReference(kind: .task, objectID: UUID())
+        var project = WorkspaceProject(name: "Docs", resources: [folder.reference, missing], startup: [folder.reference, missing])
+        project.moveStartup(missing, by: -1)
+        XCTAssertEqual(project.orderedStartup, [missing, folder.reference])
+        XCTAssertThrowsError(try ProjectLaunchPlan(project: project) { $0 == folder.reference ? folder : nil })
+
+        let replacement = ProjectReference(kind: .task, objectID: UUID())
+        project.replace(missing, with: replacement)
+        XCTAssertEqual(project.resources, [replacement, folder.reference])
+        XCTAssertEqual(project.startup, [folder.reference])
+        let plan = try ProjectLaunchPlan(project: project) { $0 == folder.reference ? folder : nil }
+        XCTAssertEqual(plan.actions.map(\.action), [folder])
+    }
+
+    func testSavedStartupOrderInvalidatesOldReviewAndDrivesNewReviewAndDispatch() async throws {
+        let url = try directory().appending(path: "projects.json")
+        let store = ProjectStore(url: url)
+        let folder = ProjectAction.launch(.init(name: "Docs", category: .directory, target: .directory(path: "/docs")))
+        let preview = ProjectAction.run(.init(name: "Preview", command: "preview", workingDirectoryPath: "/docs",
+                                              launchMode: .temporary, environment: []))
+        let catalog = [folder.reference: folder, preview.reference: preview]
+        let sync = ProjectReference(kind: .sync, objectID: UUID())
+        var draft = WorkspaceProject(name: "Docs", resources: [preview.reference, sync, folder.reference],
+                                     startup: [folder.reference, preview.reference])
+        try store.save(draft)
+        let oldReview = try ProjectLaunchPlan(project: draft) { catalog[$0] }
+        XCTAssertEqual(oldReview.actions.map(\.action), [preview, folder])
+        draft.moveStartup(folder.reference, by: -1)
+        XCTAssertEqual(store.projects, [oldReview.project])
+        try store.save(draft)
+
+        let restored = ProjectStore(url: url)
+        let saved = try XCTUnwrap(restored.projects.first)
+        XCTAssertEqual(saved.resources, [folder.reference, sync, preview.reference])
+        XCTAssertEqual(saved.startup, oldReview.project.startup)
+        await restored.launch(oldReview, resolve: { catalog[$0] }) { _ in XCTFail("Order changed since review") }
+        XCTAssertTrue(restored.notice?.contains(ProjectError.changed.localizedDescription) == true)
+        let review = try ProjectLaunchPlan(project: saved) { catalog[$0] }
+        XCTAssertEqual(review.actions.map(\.action), [folder, preview])
+        var dispatched: [ProjectAction] = []
+        await restored.launch(review, resolve: { catalog[$0] }) { dispatched.append($0) }
+        XCTAssertEqual(dispatched, [folder, preview])
     }
 
     func testLaunchingStopsBeforeNextItemOnCancelSwitchOrALaterTargetChange() async throws {

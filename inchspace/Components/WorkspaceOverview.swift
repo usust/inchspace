@@ -544,7 +544,7 @@ extension RunnerStore {
 enum OverviewModule: String, CaseIterable, Identifiable {
     case summary, activity, projects, shortcuts, connections, runner, resources
     var id: Self { self }
-    var title: String {
+    nonisolated var title: String {
         switch self {
         case .summary: "这台 Mac"
         case .activity: "待处理事项"
@@ -557,7 +557,7 @@ enum OverviewModule: String, CaseIterable, Identifiable {
     }
 }
 
-struct OverviewModules: RawRepresentable, Equatable {
+nonisolated struct OverviewModules: RawRepresentable, Equatable {
     static let storageKey = "overview.modules"
     var order = OverviewModule.allCases
     var hidden: Set<OverviewModule> = []

@@ -4,6 +4,16 @@ import XCTest
 
 @MainActor
 final class EnvironmentVariableViewModelTests: XCTestCase {
+    private func makeModel(_ service: EnvironmentVariableService, defaults: UserDefaults? = nil) -> EnvironmentVariableViewModel {
+        let suite = "EnvironmentVariableViewModelTests.\(UUID())"
+        let isolated = defaults ?? UserDefaults(suiteName: suite)!
+        if defaults == nil {
+            addTeardownBlock { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        }
+        let terminal = TerminalTestSupport.makeManager(preferences: TerminalPreferences(defaults: isolated), testCase: self)
+        return EnvironmentVariableViewModel(service: service, terminalManager: terminal, defaults: isolated)
+    }
+
     func testSameFileDuplicatesCannotDeleteAFilteredOutSource() throws {
         let home = FileManager.default.temporaryDirectory.appending(path: "env-delete-\(UUID())")
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
@@ -12,7 +22,7 @@ final class EnvironmentVariableViewModelTests: XCTestCase {
         try "export SHARED=1\nexport SHARED=2\n".write(to: profile, atomically: true, encoding: .utf8)
         try "export SHARED=3\n".write(to: rc, atomically: true, encoding: .utf8)
         let service = EnvironmentVariableService(homeDirectory: home, processEnvironment: [:], updatesEnvironmentStore: false)
-        let model = EnvironmentVariableViewModel(service: service, terminalManager: TerminalManager())
+        let model = makeModel(service)
         model.load()
         let row = try XCTUnwrap(model.filteredVariables.first)
         XCTAssertEqual(model.deletionFiles(for: row), [profile, rc])
@@ -36,7 +46,7 @@ final class EnvironmentVariableViewModelTests: XCTestCase {
         let file = home.appending(path: ".zprofile")
         try "export SHARED=initial\n".write(to: file, atomically: true, encoding: .utf8)
         let service = EnvironmentVariableService(homeDirectory: home, processEnvironment: [:], updatesEnvironmentStore: false)
-        let model = EnvironmentVariableViewModel(service: service, terminalManager: TerminalManager())
+        let model = makeModel(service)
         model.load()
         let source = try XCTUnwrap(model.filteredVariables.first?.sources.first)
         model.updateDraft(.init(value: "draft", exportToPath: false), name: "SHARED", source: source)
@@ -63,7 +73,7 @@ final class EnvironmentVariableViewModelTests: XCTestCase {
         try "export A=1\nexport A=2\n".write(to: profile, atomically: true, encoding: .utf8)
         try "export A=3\n".write(to: rc, atomically: true, encoding: .utf8)
         let service = EnvironmentVariableService(homeDirectory: home, processEnvironment: [:], updatesEnvironmentStore: false)
-        let model = EnvironmentVariableViewModel(service: service, terminalManager: TerminalManager())
+        let model = makeModel(service)
         model.load()
         XCTAssertEqual(model.writePreview(name: "A", destination: nil).target, rc)
         XCTAssertEqual(model.writePreview(name: "B", destination: nil).target, profile)
@@ -95,7 +105,7 @@ final class EnvironmentVariableViewModelTests: XCTestCase {
             export LABEL="$CUSTOM"
             """.write(to: profile, atomically: true, encoding: .utf8)
         let service = EnvironmentVariableService(homeDirectory: home, processEnvironment: [:], updatesEnvironmentStore: false)
-        let model = EnvironmentVariableViewModel(service: service, terminalManager: TerminalManager(), defaults: defaults)
+        let model = makeModel(service, defaults: defaults)
         model.load()
         XCTAssertTrue(model.isPrivate("AUTH_INFO"))
         XCTAssertFalse(model.isPrivate("LITERAL"))
@@ -125,7 +135,7 @@ final class EnvironmentVariableViewModelTests: XCTestCase {
             to: home.appending(path: ".zprofile"), atomically: true, encoding: .utf8
         )
         let service = EnvironmentVariableService(homeDirectory: home, processEnvironment: [:], updatesEnvironmentStore: false)
-        let model = EnvironmentVariableViewModel(service: service, terminalManager: TerminalManager(), defaults: defaults)
+        let model = makeModel(service, defaults: defaults)
         model.load()
         for name in ["API_TOKEN", "Secret", "db_password", "cloud_API_KEY", "AccessKey"] {
             XCTAssertTrue(model.isPrivate(name))
@@ -141,7 +151,7 @@ final class EnvironmentVariableViewModelTests: XCTestCase {
         model.togglePrivate("SHARED")
         XCTAssertTrue(model.filteredVariables.isEmpty)
         XCTAssertEqual(defaults.persistentDomain(forName: suite)?["environment.privateNames"] as? [String], ["SHARED"])
-        let reopened = EnvironmentVariableViewModel(service: service, terminalManager: TerminalManager(), defaults: defaults)
+        let reopened = makeModel(service, defaults: defaults)
         XCTAssertTrue(reopened.isPrivate("SHARED"))
         reopened.togglePrivate("SHARED")
         XCTAssertFalse(reopened.isPrivate("SHARED"))
@@ -155,7 +165,7 @@ final class EnvironmentVariableViewModelTests: XCTestCase {
             try "export SHARED='initial'\n".write(to: home.appending(path: file), atomically: true, encoding: .utf8)
         }
         let service = EnvironmentVariableService(homeDirectory: home, processEnvironment: [:], updatesEnvironmentStore: false)
-        let model = EnvironmentVariableViewModel(service: service, terminalManager: TerminalManager())
+        let model = makeModel(service)
         model.load()
         let item = try XCTUnwrap(model.filteredVariables.first)
         let sources = model.editableSources(for: item)
@@ -183,7 +193,7 @@ final class EnvironmentVariableViewModelTests: XCTestCase {
         try "export SHARED='first'\n".write(to: profile, atomically: true, encoding: .utf8)
         try "export SHARED='second'\n".write(to: rc, atomically: true, encoding: .utf8)
         let service = EnvironmentVariableService(homeDirectory: home, processEnvironment: ["API_TOKEN": UUID().uuidString], updatesEnvironmentStore: false)
-        let model = EnvironmentVariableViewModel(service: service, terminalManager: TerminalManager())
+        let model = makeModel(service)
         model.load()
 
         model.sourceFilter = .process
@@ -228,7 +238,7 @@ final class EnvironmentVariableViewModelTests: XCTestCase {
             ],
             updatesEnvironmentStore: false
         )
-        let model = EnvironmentVariableViewModel(service: service, terminalManager: TerminalManager())
+        let model = makeModel(service)
 
         model.load()
 

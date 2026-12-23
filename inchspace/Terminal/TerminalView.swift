@@ -12,6 +12,7 @@ struct TerminalView: WorkspacePage {
     @State private var pendingClose: TerminalCloseRequest?
     @State private var renaming: TerminalSession?
     @State private var draftName = ""
+    @State private var tabSearch: TerminalTabSearch.Request?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(manager: TerminalManager, serverManager: ServerManager, openSFTP: @escaping (Server, String?) -> Void) {
@@ -32,6 +33,18 @@ struct TerminalView: WorkspacePage {
                 }
             }
         .appWindowToolbar(.terminal, subtitle: sessionSummary) { toolbarActions }
+        .disabled(tabSearch != nil)
+        .preference(key: WorkspaceEditorPresented.self, value: tabSearch != nil)
+        .sheet(item: $tabSearch) { request in
+            TerminalTabSearchSheet(manager: manager, savedOrder: tabOrder) { target, query in
+                guard tabSearch?.id == request.id, target.isAvailable(manager.session(id: target.id), query: query) else { return }
+                tabSearch = nil
+                manager.select(target.id)
+            } cancel: {
+                if tabSearch?.id == request.id { tabSearch = nil }
+            }
+        }
+        .onDisappear { tabSearch = nil }
         .onAppear {
             manager.applyPreferences()
             if restoresInspector { copilot.isSidebarVisible = true }
@@ -61,33 +74,45 @@ struct TerminalView: WorkspacePage {
             Text(request.paneID == nil ? "关闭后，该会话中所有分屏的前台进程都会结束。" : "关闭后，该分屏的前台进程也会结束。")
         }
         .appCommands {
-            AppCommand("新建会话", key: "n") { manager.openLocalSession() }
-            AppCommand("新建本地终端", key: "t") { manager.openLocalSession() }
-            AppCommand("终端外观…") { showsAppearance = true }
-            if let session = manager.selectedSession {
-                AppCommand("重命名终端标签…") { rename(session) }
-                AppCommand(session.isTabPinned ? "取消固定终端标签" : "固定终端标签") { session.isTabPinned.toggle() }
-                if let server = manager.sftpServer(for: session, in: serverManager.servers) {
-                    AppCommand("打开 SFTP 文件 · \(server.name)") { openSFTP(server, session.workingDirectory) }
-                }
-                AppCommand("查找终端历史", key: "f") { session.showSearch() }
-                AppCommand("显示或隐藏 AI 助手", key: "i", modifiers: [.command, .option]) { copilot.isSidebarVisible.toggle() }
-                AppCommand("左右分屏", key: "d") { manager.split(.vertical) }
-                AppCommand("上下分屏", key: "d", modifiers: [.command, .shift]) { manager.split(.horizontal) }
-                AppCommand("关闭当前分屏或会话", key: "w", modifiers: [.command, .shift], action: closeActivePane)
-                AppCommand("上一个会话", key: "[", modifiers: [.command, .shift]) { selectRelative(-1) }
-                AppCommand("下一个会话", key: "]", modifiers: [.command, .shift]) { selectRelative(1) }
-                AppCommand("放大字号", key: "+") { session.increaseFontSize() }
-                AppCommand("缩小字号", key: "-") { session.decreaseFontSize() }
-                AppCommand("重置字号", key: "0") { session.resetFontSize() }
-                AppCommand("清除屏幕", key: "k") { session.clearScrollback() }
-                for (index, item) in orderedSessions.prefix(9).enumerated() {
-                    AppCommand("会话 \(index + 1) · \(item.tabTitle)", key: KeyEquivalent(Character(String(index + 1)))) { manager.select(item.id) }
+            if tabSearch == nil {
+                for command in terminalCommands {
+                    // Menu items can outlive the page state that created them.
+                    AppCommand(command.title, key: command.key, modifiers: command.modifiers) {
+                        if tabSearch == nil { command.action() }
+                    }
                 }
             }
-            for server in serverManager.servers {
-                AppCommand("连接 · \(server.name)") { open(server) }
+        }
+    }
+
+    @AppCommandBuilder private var terminalCommands: [AppCommand] {
+        AppCommand("新建会话", key: "n") { manager.openLocalSession() }
+        AppCommand("新建本地终端", key: "t") { manager.openLocalSession() }
+        AppCommand("终端外观…") { showsAppearance = true }
+        if let session = manager.selectedSession {
+            AppCommand("查找已打开的标签页…", action: findTabs)
+            AppCommand("重命名终端标签…") { rename(session) }
+            AppCommand(session.isTabPinned ? "取消固定终端标签" : "固定终端标签") { session.isTabPinned.toggle() }
+            if let server = manager.sftpServer(for: session, in: serverManager.servers) {
+                AppCommand("打开 SFTP 文件 · \(server.name)") { openSFTP(server, session.workingDirectory) }
             }
+            AppCommand("查找终端历史", key: "f") { session.showSearch() }
+            AppCommand("显示或隐藏 AI 助手", key: "i", modifiers: [.command, .option]) { copilot.isSidebarVisible.toggle() }
+            AppCommand("左右分屏", key: "d") { manager.split(.vertical) }
+            AppCommand("上下分屏", key: "d", modifiers: [.command, .shift]) { manager.split(.horizontal) }
+            AppCommand("关闭当前分屏或会话", key: "w", modifiers: [.command, .shift], action: closeActivePane)
+            AppCommand("上一个会话", key: "[", modifiers: [.command, .shift]) { selectRelative(-1) }
+            AppCommand("下一个会话", key: "]", modifiers: [.command, .shift]) { selectRelative(1) }
+            AppCommand("放大字号", key: "+") { session.increaseFontSize() }
+            AppCommand("缩小字号", key: "-") { session.decreaseFontSize() }
+            AppCommand("重置字号", key: "0") { session.resetFontSize() }
+            AppCommand("清除屏幕", key: "k") { session.clearScrollback() }
+            for (index, item) in orderedSessions.prefix(9).enumerated() {
+                AppCommand("会话 \(index + 1) · \(item.tabTitle)", key: KeyEquivalent(Character(String(index + 1)))) { manager.select(item.id) }
+            }
+        }
+        for server in serverManager.servers {
+            AppCommand("连接 · \(server.name)") { open(server) }
         }
     }
 
@@ -105,7 +130,9 @@ struct TerminalView: WorkspacePage {
     private var terminalContent: some View {
         VStack(spacing: 0) {
             if manager.sessions.count > 1 {
-                TerminalTabBar(manager: manager, sessions: orderedSessions, move: moveSession, rename: rename) { requestClose(TerminalCloseRequest($0)) }
+                TerminalTabBar(manager: manager, sessions: orderedSessions, move: moveSession, rename: rename, findTabs: findTabs) {
+                    requestClose(TerminalCloseRequest($0))
+                }
             }
             if let session = manager.selectedSession {
                 terminalWorkspace(primary: session)
@@ -264,6 +291,7 @@ struct TerminalView: WorkspacePage {
     }
 
     private func requestClose(_ request: TerminalCloseRequest) {
+        guard tabSearch == nil else { return }
         if request.needsConfirmation(in: manager) { pendingClose = request }
         else { request.perform(in: manager, order: order) }
     }
@@ -274,8 +302,14 @@ struct TerminalView: WorkspacePage {
     }
 
     private func rename(_ session: TerminalSession) {
+        guard tabSearch == nil else { return }
         draftName = session.tabTitle
         renaming = session
+    }
+
+    private func findTabs() {
+        guard tabSearch == nil, pendingClose == nil, renaming == nil, !showsAppearance, !manager.sessions.isEmpty else { return }
+        tabSearch = TerminalTabSearch.Request()
     }
 
     private var order: TerminalTabOrder { TerminalTabOrder(sessions: manager.sessions, saved: tabOrder) }

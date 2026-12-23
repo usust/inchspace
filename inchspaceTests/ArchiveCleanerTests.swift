@@ -92,6 +92,41 @@ final class ArchiveCleanerTests: XCTestCase {
         XCTAssertEqual(entries, "")
     }
 
+    func testReviewBoundsSampleBytesAndRetainsDuplicateEntriesAndAccurateTotals() throws {
+        let long = "资料/._" + String(repeating: "测试🌙", count: 22) + "封面.txt"
+        let source = try makeArchive(["__MACOSX/", "__MACOSX/资料/", "keep.txt", long, "._same", "._same", ".DS_Store"])
+        let bytes = try Data(contentsOf: source)
+        let limits = try ArchiveCleaner.Original(at: source).limits(for: source)
+        let counts = try ArchiveCleaner.preview(source, limits: limits)
+        let review = try ArchiveCleaner.review(source, limits: limits)
+        XCTAssertEqual(review.total, 7)
+        XCTAssertEqual(review.matched, 6)
+        XCTAssertEqual(counts.total, review.total)
+        XCTAssertEqual(counts.matched, review.matched)
+        XCTAssertEqual(review.samples.count, 3)
+        let sample = try XCTUnwrap(review.samples.first)
+        XCTAssertTrue(sample.hasPrefix("资料/._"))
+        XCTAssertTrue(sample.hasSuffix("封面.txt"))
+        XCTAssertTrue(sample.contains("…"))
+        XCTAssertFalse(sample.contains("\u{fffd}"))
+        XCTAssertLessThanOrEqual(sample.utf8.count, ArchiveCleaner.sampleByteLimit)
+        XCTAssertEqual(Array(review.samples.dropFirst()), ["._same", "._same"])
+        XCTAssertEqual(try Data(contentsOf: source), bytes)
+    }
+
+    func testReviewUsesDirectorySamplesAfterFilesAndNeverShowsAPartialListing() throws {
+        let source = try makeArchive(["__MACOSX/", "__MACOSX/a/", "__MACOSX/a/b/", "__MACOSX/a/b/._photo"])
+        let original = try ArchiveCleaner.Original(at: source)
+        let review = try ArchiveCleaner.review(source, limits: original.limits(for: source))
+        XCTAssertEqual(review.samples, ["__MACOSX/a/b/._photo", "__MACOSX/", "__MACOSX/a/"])
+        for (entries, bytes) in [(3, 1_024), (10, 5)] {
+            let limits = ArchiveCleaner.Limits(maximumEntries: entries, maximumOutputBytes: bytes,
+                                               deadline: .now + .seconds(5), validateSource: {})
+            XCTAssertThrowsError(try ArchiveCleaner.review(source, limits: limits))
+        }
+        XCTAssertEqual(try ArchiveCleaner.Original(at: source), original)
+    }
+
     @MainActor
     private func waitForQueue(_ queue: ArchiveCleaningQueue) async throws {
         let deadline = ContinuousClock.now + .seconds(10)
@@ -139,28 +174,41 @@ final class ArchiveCleanerTests: XCTestCase {
     func testInPlaceRetryIncludesPreviewFailuresAndRequiresNewApproval() async throws {
         let source = try makeArchive([".DS_Store", "first.txt"])
         let invalid = try makeArchive(["._second", "second.txt"])
+        let clean = try makeArchive(["unchanged.txt"])
         let replacement = try Data(contentsOf: invalid)
         try Data("invalid".utf8).write(to: invalid)
         let queue = ArchiveCleaningQueue()
         queue.saveMode = .inPlace
-        queue.start([source, invalid])
+        queue.start([source, invalid, clean])
         try await waitForQueue(queue)
         XCTAssertEqual(queue.pending.map(\.source), [source])
-        XCTAssertTrue(queue.confirmation.contains("1 个预览失败"))
-        queue.confirmPreview()
+        let first = try XCTUnwrap(queue.review)
+        XCTAssertEqual(first.failedCount, 1)
+        XCTAssertEqual(first.unchangedCount, 1)
+        XCTAssertEqual(first.items.first?.displayName, source.path)
+        queue.confirmPreview(first.id)
         try await waitForQueue(queue)
         XCTAssertEqual(queue.outputs, [source])
         XCTAssertTrue(queue.batch.canRetry)
-        XCTAssertEqual(queue.resultText, "成功 1，失败 1")
+        XCTAssertEqual(queue.resultText, "成功 1，无需清理 1，失败 1")
         try replacement.write(to: invalid)
         queue.batch.retry()
         try await waitForQueue(queue)
+        let retry = try XCTUnwrap(queue.review)
+        XCTAssertNotEqual(first.id, retry.id)
+        XCTAssertEqual(retry.failedCount, 0)
+        XCTAssertEqual(retry.unchangedCount, 0)
+        XCTAssertEqual(retry.items.first?.samples, ["._second"])
         XCTAssertEqual(queue.pending.map(\.source), [invalid])
         XCTAssertEqual(try Data(contentsOf: invalid), replacement)
-        queue.confirmPreview()
+        queue.confirmPreview(first.id)
+        queue.cancelPreview(first.id)
+        XCTAssertEqual(queue.review?.id, retry.id)
+        XCTAssertFalse(queue.batch.running)
+        queue.confirmPreview(retry.id)
         try await waitForQueue(queue)
         XCTAssertFalse(queue.batch.canRetry)
-        XCTAssertEqual(queue.resultText, "成功 2")
+        XCTAssertEqual(queue.resultText, "成功 2，无需清理 1")
     }
 
     @MainActor
@@ -174,18 +222,26 @@ final class ArchiveCleanerTests: XCTestCase {
         queue.saveMode = .inPlace
         queue.start([source, source, other, clean])
         try await waitForQueue(queue)
+        let first = try XCTUnwrap(queue.review)
         XCTAssertEqual(queue.pending.map(\.matches), [1, 2])
-        XCTAssertTrue(queue.confirmation.contains("3 个元数据"))
+        XCTAssertEqual(first.matches, 3)
+        XCTAssertEqual(first.items.map(\.displayName), [source.path, other.path])
         XCTAssertTrue(queue.outputs.isEmpty)
-        queue.cancelPreview()
+        queue.cancelPreview(first.id)
         XCTAssertFalse(queue.awaitingConfirmation)
         XCTAssertEqual(try source.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate, modified)
         XCTAssertEqual(try Data(contentsOf: source), original)
         queue.start([source, other])
         try await waitForQueue(queue)
+        let second = try XCTUnwrap(queue.review)
+        queue.cancelPreview(first.id)
+        queue.confirmPreview(first.id)
+        XCTAssertEqual(queue.review?.id, second.id)
+        XCTAssertFalse(queue.batch.running)
         let replacement = try Data(contentsOf: other)
         try replacement.write(to: source, options: .atomic)
-        queue.confirmPreview()
+        queue.confirmPreview(second.id)
+        XCTAssertNil(queue.review)
         try await waitForQueue(queue)
         XCTAssertEqual(try Data(contentsOf: source), replacement)
         XCTAssertEqual(queue.outputs, [other])
@@ -194,7 +250,72 @@ final class ArchiveCleanerTests: XCTestCase {
         try await waitForQueue(queue)
         XCTAssertEqual(queue.pending.map(\.source), [source])
         XCTAssertEqual(queue.pending.first?.matches, 2)
+        XCTAssertEqual(queue.pending.first?.samples, ["._a", "._b"])
+        XCTAssertNotEqual(queue.review?.id, second.id)
         XCTAssertEqual(try Data(contentsOf: source), replacement)
+    }
+
+    @MainActor
+    func testReviewIncludesEveryPendingPackageAndWarnsAboutEmptyResults() async throws {
+        let first = try makeArchive([".DS_Store", "notes.txt"])
+        let second = try makeArchive(["._one", "._two", "._three", "._four"])
+        let third = try makeArchive([".Store"])
+        let fourth = try makeArchive(["__MACOSX/._icon", "keep.txt"])
+        let unique = fourth.deletingLastPathComponent().appendingPathComponent("唯一.zip")
+        try FileManager.default.moveItem(at: fourth, to: unique)
+        let sources = [first, second, third, unique]
+        let originals = try sources.map { try Data(contentsOf: $0) }
+        let queue = ArchiveCleaningQueue()
+        queue.saveMode = .inPlace
+        queue.start(sources + [first])
+        try await waitForQueue(queue)
+        let review = try XCTUnwrap(queue.review)
+        XCTAssertEqual(review.items.map(\.source), sources)
+        XCTAssertEqual(review.items.map(\.displayName), [first.path, second.path, third.path, unique.lastPathComponent])
+        XCTAssertEqual(review.items.map(\.total), [2, 4, 1, 2])
+        XCTAssertEqual(review.items.map(\.remaining), [0, 1, 0, 0])
+        XCTAssertEqual(review.items.map(\.willBeEmpty), [false, true, true, false])
+        XCTAssertEqual(review.matches, 7)
+        XCTAssertEqual(review.emptyCount, 2)
+        XCTAssertEqual(try sources.map { try Data(contentsOf: $0) }, originals)
+        queue.start([third])
+        XCTAssertEqual(queue.review?.id, review.id)
+        queue.confirmPreview(review.id)
+        queue.confirmPreview(review.id)
+        queue.cancelPreview(review.id)
+        try await waitForQueue(queue)
+        XCTAssertEqual(queue.outputs, sources)
+        XCTAssertEqual(queue.batch.finished, 4)
+        for source in [second, third] {
+            XCTAssertTrue(try ArchiveCleaner.entries(in: source, limits: nil).isEmpty)
+        }
+    }
+
+    @MainActor
+    func testNoReviewForUnchangedOrCancelledBatchesAndModeChangesInvalidateApproval() async throws {
+        let source = try makeArchive([".DS_Store", "notes.txt"])
+        let clean = try makeArchive(["notes.txt"])
+        let bytes = try Data(contentsOf: source)
+        let queue = ArchiveCleaningQueue()
+        queue.saveMode = .inPlace
+        queue.start([clean])
+        try await waitForQueue(queue)
+        XCTAssertNil(queue.review)
+        XCTAssertTrue(queue.pending.isEmpty)
+        queue.start([source, clean])
+        queue.batch.cancel()
+        try await waitForQueue(queue)
+        XCTAssertNil(queue.review)
+        queue.start([source])
+        try await waitForQueue(queue)
+        let review = try XCTUnwrap(queue.review)
+        queue.saveMode = .copy
+        XCTAssertNil(queue.review)
+        queue.saveMode = .inPlace
+        queue.confirmPreview(review.id)
+        XCTAssertFalse(queue.batch.running)
+        XCTAssertTrue(queue.outputs.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: source), bytes)
     }
 
     func testInvalidArchiveLeavesNoOutput() throws {

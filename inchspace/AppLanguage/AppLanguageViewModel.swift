@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 final class AppLanguageViewModel: ObservableObject {
     @Published var applications: [LanguageApplication] = []
     @Published var selections: Set<String> = []
+    @Published var languageLookup: AppLanguageLookup?
     var selection: String? {
         get { selections.count == 1 ? selections.first : nil }
         set { selections = newValue.map { [$0] } ?? [] }

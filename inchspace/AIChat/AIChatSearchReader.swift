@@ -60,11 +60,11 @@ struct AIChatSearchReader: View {
                     Group {
                         Button("上一处", systemImage: "chevron.up") { move(backwards: true) }
                             .disabled(page == nil || (request.index == 0 && page?.previous == nil))
-                            .keyboardShortcut("g", modifiers: [.command, .shift]).help("上一处（⇧⌘G）")
+                            .help("上一处（⇧⌘G）")
                             .accessibilityIdentifier("aiChat.search.previous")
                         Button("下一处", systemImage: "chevron.down") { move(backwards: false) }
                             .disabled(page == nil || (request.index + 1 == match.sequences.count && page?.next == nil))
-                            .keyboardShortcut("g").help("下一处（⌘G）").accessibilityIdentifier("aiChat.search.next")
+                            .help("下一处（⌘G）").accessibilityIdentifier("aiChat.search.next")
                     }
                     .labelStyle(.iconOnly)
                 }
@@ -72,6 +72,11 @@ struct AIChatSearchReader: View {
             .font(.callout).foregroundStyle(.secondary)
             .padding(.horizontal, AppTokens.compactMargin).frame(height: 40)
             .background(AppTokens.surfaceInset)
+            .background {
+                FindNavigationShortcuts(enabled: !match.sequences.isEmpty && page != nil) { step in
+                    move(backwards: step < 0)
+                }
+            }
             if let error {
                 AppEmptyState("无法定位这条消息", symbol: "text.magnifyingglass", description: error,
                               actionTitle: "重试", action: { request.retry += 1 })
@@ -103,12 +108,15 @@ struct AIChatSearchReader: View {
         }
     }
 
-    private func move(backwards: Bool) {
-        guard page != nil, page?.move(backwards: backwards) != true else { return }
+    @discardableResult
+    private func move(backwards: Bool) -> Bool {
+        guard page != nil else { return false }
+        if page?.move(backwards: backwards) == true { return true }
         let index = request.index + (backwards ? -1 : 1)
-        guard match.sequences.indices.contains(index) else { return }
+        guard match.sequences.indices.contains(index) else { return false }
         page = nil
         request = Request(index: index, backwards: backwards)
+        return true
     }
 }
 

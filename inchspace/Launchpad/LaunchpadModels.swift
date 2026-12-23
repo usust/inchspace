@@ -15,7 +15,7 @@ enum LaunchItemCategory: String, Codable, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    var title: String {
+    nonisolated var title: String {
         switch self {
         case .application: "应用"
         case .directory: "目录"
@@ -42,7 +42,7 @@ enum LaunchItemCategory: String, Codable, CaseIterable, Identifiable {
     }
 }
 
-enum LaunchTarget: Codable, Hashable {
+nonisolated enum LaunchTarget: Codable, Hashable {
     case application(bundleIdentifier: String, path: String?)
     case directory(path: String)
     case website(url: String)
@@ -75,7 +75,7 @@ enum LaunchTarget: Codable, Hashable {
     }
 }
 
-struct LaunchItem: Identifiable, Codable, Hashable {
+nonisolated struct LaunchItem: Identifiable, Codable, Hashable {
     let id: UUID
     var name: String
     var category: LaunchItemCategory
@@ -142,7 +142,7 @@ struct LaunchItem: Identifiable, Codable, Hashable {
     }
 }
 
-struct LaunchGroup: Identifiable, Codable, Hashable {
+nonisolated struct LaunchGroup: Identifiable, Codable, Hashable {
     let id: UUID
     var name: String
     var category: LaunchItemCategory
@@ -204,7 +204,7 @@ struct LaunchPage {
     let entries: [LaunchEntry]
 }
 
-struct LaunchpadLayoutPreferences: Codable, Equatable {
+nonisolated struct LaunchpadLayoutPreferences: Codable, Equatable {
     static let rowRange = 2...6
     static let columnRange = 3...8
     let rows: Int
@@ -227,7 +227,7 @@ struct LaunchpadLayoutPreferences: Codable, Equatable {
     }
 }
 
-struct LaunchpadLibrary: Codable, Equatable {
+nonisolated struct LaunchpadLibrary: Codable, Equatable {
     static let currentVersion = 2
 
     var version: Int = Self.currentVersion

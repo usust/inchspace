@@ -3,7 +3,7 @@ import SwiftUI
 import Combine
 
 /// References never contain paths, commands, environment values, chat text or bookmarks.
-struct ProjectReference: Hashable, Codable, Identifiable {
+struct ProjectReference: nonisolated Hashable, Codable, Identifiable {
     enum Kind: String, CaseIterable, Codable {
         case shortcut, task, sync, server, python, conversation
 
@@ -30,6 +30,31 @@ struct WorkspaceProject: Identifiable, Codable, Equatable {
     var pinned = false
     var resources: [ProjectReference] = []
     var startup: Set<ProjectReference> = []
+
+    var orderedStartup: [ProjectReference] { resources.filter(startup.contains) }
+
+    /// Reuse references (including ones that need repair) in their original order.
+    /// The new project has its own identity, pin and launch choices.
+    func templateDraft(among projects: [Self]) -> Self {
+        let taken = Set(projects.map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        let base = "\(name.trimmingCharacters(in: .whitespacesAndNewlines)) 副本"
+        var suggestion = base
+        var suffix = 2
+        while taken.contains(suggestion.lowercased()) {
+            suggestion = "\(base) \(suffix)"
+            suffix += 1
+        }
+        return Self(name: suggestion, resources: resources)
+    }
+
+    /// Launch order follows the resource list. Keep every non-startup resource in its original slot.
+    mutating func moveStartup(_ reference: ProjectReference, by offset: Int) {
+        guard offset == -1 || offset == 1 else { return }
+        let slots = resources.indices.filter { startup.contains(resources[$0]) }
+        guard let index = slots.firstIndex(where: { resources[$0] == reference }),
+              slots.indices.contains(index + offset) else { return }
+        resources.swapAt(slots[index], slots[index + offset])
+    }
 
     static func displayNames(_ projects: [Self]) -> [UUID: String] {
         var result: [UUID: String] = [:]
@@ -272,7 +297,7 @@ struct ProjectLaunchPlan: Identifiable, Equatable {
     init(project: WorkspaceProject, resolve: (ProjectReference) -> ProjectAction?) throws {
         guard project.isValid, !project.startup.isEmpty else { throw ProjectError.invalid }
         self.project = project
-        actions = try project.resources.filter(project.startup.contains).map { ref in
+        actions = try project.orderedStartup.map { ref in
             guard let action = resolve(ref), action.reference == ref else { throw ProjectError.unavailable }
             return Entry(reference: ref, action: action)
         }

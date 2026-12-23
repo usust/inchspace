@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 struct FileSyncPreviewSheet: View {
@@ -5,81 +6,133 @@ struct FileSyncPreviewSheet: View {
     @ObservedObject var manager: ServerManager
     let request: FileSyncPreviewRequest
     let close: () -> Void
-    var run: (() -> Void)?
-    @State private var preview: FileSyncPreview?
-    @State private var failure: String?
-    @State private var pendingTrust: PendingHostTrust?
-    @State private var acceptedTrust: PendingHostTrust?
-    @State private var attempt = UUID()
+    let run: (() -> Void)?
+    @State private var model: FileSyncPreviewReviewModel
+    @State private var observer: AnyCancellable?
     @State private var query = ""
     @State private var kind: FileSyncPreview.Kind?
     @State private var page = 0
 
+    init(store: FileSyncStore, manager: ServerManager, request: FileSyncPreviewRequest,
+         close: @escaping () -> Void, run: (() -> Void)? = nil) {
+        self.store = store
+        self.manager = manager
+        self.request = request
+        self.close = close
+        self.run = run
+        _model = State(initialValue: FileSyncPreviewReviewModel(requestID: request.id, isCurrent: {
+            store.isReady(for: manager) && store.isCurrent(request)
+        }, load: { trust in
+            try await store.preview(request, accepting: trust)
+        }))
+    }
+
     var body: some View {
+        let attempt = model.attempt
+        let live = model.requestID == request.id && store.isReady(for: manager) && store.isCurrent(request)
         VStack(spacing: 0) {
-            if !store.isReady(for: manager) || !store.isCurrent(request) {
+            if !live || model.invalidated {
                 AppEditorSheet("预览已失效", tool: .fileSync) {
                     Text("同步任务、服务器配置或运行状态已变化。请核对后重新预览。")
                         .padding([.horizontal, .bottom], AppTokens.compactMargin)
-                } footer: { closeButton }
-            } else if let pendingTrust {
-                AppTrustSheet(request: pendingTrust, confirmTitle: "信任并预览", cancel: close) {
-                    acceptedTrust = pendingTrust
-                    self.pendingTrust = nil
-                    attempt = UUID()
+                } footer: { closeButton(attempt) }
+            } else if let pending = model.pendingTrust {
+                AppTrustSheet(request: pending, confirmTitle: "信任并预览", cancel: { dismiss(attempt) }) {
+                    model.acceptTrust(pending.id, attempt: attempt)
                 }
+            } else if let bytes = model.estimateBytes {
+                FileSyncEstimateView(bytes: bytes) { model.endEstimate(attempt) }
+                    .id(attempt)
+            } else if let review = model.review {
+                FileSyncDirectoryReviewView(review: review) { model.endReview(attempt) }
+            } else if model.isReviewing {
+                reviewProgress(attempt)
             } else {
-                AppEditorSheet("预览变更", subtitle: request.task.name, width: AppTokens.sheetWide, tool: .fileSync) {
-                    VStack(alignment: .leading, spacing: AppTokens.rowGap) {
-                        LabeledContent(request.server.name, value: request.task.remotePath)
-                            .lineLimit(1).truncationMode(.middle).help("\(request.server.endpoint) · \(request.task.remotePath)")
-                        LabeledContent("Mac", value: request.task.localPath)
-                            .lineLimit(1).truncationMode(.middle).help(request.task.localPath)
-                        if let failure {
-                            ScrollView {
-                                AppBanner(failure, severity: .error, retry: restart)
-                            }.frame(height: 132)
-                        } else if let preview {
-                            report(preview)
-                        } else {
-                            ProgressView("正在比较服务器与本地目录…").controlSize(.small)
-                                .frame(maxWidth: .infinity, minHeight: 120)
-                        }
-                        Text(run == nil ? "预览不会更改文件或自动计划。实际变更以同步时的目录内容为准。" : "筛选和翻页仅用于核对。同步会处理整个任务，实际变更以执行时为准。")
-                            .font(.callout).foregroundStyle(.secondary)
-                    }
-                    .padding([.horizontal, .bottom], AppTokens.compactMargin)
-                } footer: {
-                    closeButton
-                    if let preview {
-                        Button("重新预览", action: restart)
-                        if let run {
-                            Button(runTitle(preview)) {
-                                guard store.isCurrent(request) else { return }
-                                run()
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(request.task.deletesLocalFiles || preview.counts[.delete] != nil ? .red : Color.accentColor)
-                            .disabled(preview.count == 0)
-                        }
-                    }
-                }
+                previewPage(attempt)
             }
         }
-        .task(id: attempt) {
-            let trust = acceptedTrust
-            acceptedTrust = nil
-            do { preview = try await store.preview(request, accepting: trust) }
-            catch RemoteFileError.hostNotTrusted(let request), RemoteFileError.hostKeyChanged(let request) {
-                pendingTrust = request
-            } catch {
-                if !Task.isCancelled { failure = error.localizedDescription }
+        .onAppear {
+            guard live else { model.invalidate(); return }
+            if observer == nil {
+                observer = store.observePreview(request, for: manager) { [weak session = model] in session?.invalidate() }
+            }
+            model.start()
+        }
+        .onChange(of: live) { if !live { model.invalidate() } }
+        .onChange(of: query) { page = 0 }
+        .onChange(of: kind) { page = 0 }
+        .onDisappear {
+            observer = nil
+            model.invalidate()
+        }
+    }
+
+    private func reviewProgress(_ attempt: UUID) -> some View {
+        AppEditorSheet("核对全部目录", subtitle: "按本次完整预览的首级目录汇总，不受预览筛选影响",
+                       width: AppTokens.sheetWide, tool: .fileSync) {
+            Group {
+                if let error = model.reviewError { AppBanner(error, severity: .error) }
+                else { ProgressView("正在汇总全部变更…").controlSize(.small) }
+            }.padding(.horizontal, AppTokens.compactMargin).frame(maxWidth: .infinity).frame(height: 324)
+        } footer: {
+            Button("返回预览", systemImage: "chevron.backward") { model.endReview(attempt) }
+                .keyboardShortcut(.cancelAction)
+        }
+        .interactiveDismissDisabled()
+    }
+
+    private func previewPage(_ attempt: UUID) -> some View {
+        let preview = model.preview
+        return AppEditorSheet("预览变更", subtitle: request.task.name, width: AppTokens.sheetWide, tool: .fileSync) {
+            VStack(alignment: .leading, spacing: AppTokens.rowGap) {
+                LabeledContent(request.server.name, value: request.task.remotePath)
+                    .lineLimit(1).truncationMode(.middle).help("\(request.server.endpoint) · \(request.task.remotePath)")
+                LabeledContent("Mac", value: request.task.localPath)
+                    .lineLimit(1).truncationMode(.middle).help(request.task.localPath)
+                if let failure = model.failure {
+                    ScrollView {
+                        AppBanner(failure, severity: .error, retry: { restart(attempt) })
+                    }.frame(height: 132)
+                } else if let preview {
+                    report(preview, attempt: attempt)
+                } else {
+                    ProgressView("正在比较服务器与本地目录…").controlSize(.small)
+                        .frame(maxWidth: .infinity, minHeight: 120)
+                }
+                Text(run == nil ? "预览不会更改文件或自动计划。实际变更以同步时的目录内容为准。" : "筛选和翻页仅用于核对。同步会处理整个任务，实际变更以执行时为准。")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            .padding([.horizontal, .bottom], AppTokens.compactMargin)
+        } footer: {
+            if let preview, preview.count > 0 {
+                Button("核对全部目录…", systemImage: "folder") { model.openReview(attempt) }
+                    .help("按首级目录汇总本次预览的全部变更，保留当前筛选和页码")
+                Spacer()
+            }
+            closeButton(attempt)
+            if let preview {
+                Button("重新预览") { restart(attempt) }
+                if let run {
+                    Button(runTitle(preview)) {
+                        guard model.consumeRun(attempt) else { return }
+                        run()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(request.task.deletesLocalFiles || preview.counts[.delete] != nil ? .red : Color.accentColor)
+                    .disabled(preview.count == 0)
+                }
             }
         }
     }
 
-    private var closeButton: some View {
-        Button("关闭", role: .cancel, action: close).keyboardShortcut(.cancelAction)
+    private func closeButton(_ attempt: UUID) -> some View {
+        Button("关闭", role: .cancel) { dismiss(attempt) }.keyboardShortcut(.cancelAction)
+    }
+
+    private func dismiss(_ attempt: UUID) {
+        guard model.attempt == attempt else { return }
+        model.invalidate()
+        close()
     }
 
     private func runTitle(_ report: FileSyncPreview) -> String {
@@ -87,38 +140,35 @@ struct FileSyncPreviewSheet: View {
         return report.counts[.replace] == nil ? "同步全部" : "同步全部并覆盖同名项"
     }
 
-    private func restart() {
-        preview = nil
-        failure = nil
+    private func restart(_ attempt: UUID) {
+        guard model.restart(attempt) != nil else { return }
         query = ""; kind = nil; page = 0
-        attempt = UUID()
     }
 
-    @ViewBuilder private func report(_ preview: FileSyncPreview) -> some View {
-        HStack(spacing: AppTokens.cardPadding) {
-            ForEach(FileSyncPreview.Kind.allCases, id: \.self) { kind in
-                let count = preview.counts[kind, default: 0]
-                if kind != .metadata || count > 0 {
-                    Button("\(kind.rawValue) \(count)") { self.kind = self.kind == kind ? nil : kind }
-                        .buttonStyle(.plain).disabled(count == 0)
-                        .foregroundStyle(kind == .delete && count > 0 ? Color.red : .primary)
-                        .underline(self.kind == kind).help("只查看\(kind.rawValue)项目，再次点击显示全部类型")
-                }
+    @ViewBuilder private func report(_ preview: FileSyncPreview, attempt: UUID) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: AppTokens.cardPadding) {
+                changeCounts(preview)
+                Spacer(minLength: 0)
+                sourceTotal(preview, attempt: attempt)
             }
-            Spacer()
-            Text("传输文件合计 \(size(preview.totalBytes))")
-        }.font(.body.weight(.medium)).monospacedDigit()
+            VStack(alignment: .leading, spacing: AppTokens.inlineGap) {
+                changeCounts(preview)
+                sourceTotal(preview, attempt: attempt)
+            }
+        }
+        .font(.body.weight(.medium)).monospacedDigit()
 
         let result = preview.page(page, matching: query, kind: kind)
         HStack {
             LocalToolSearchField(prompt: "搜索全部路径", text: $query, findTitle: "搜索变更路径")
-                .onChange(of: query) { page = 0 }
+                .help("按原始路径搜索。列表会转义反斜杠和不可见字符。")
             Picker("变更类型", selection: $kind) {
                 Text("全部类型").tag(FileSyncPreview.Kind?.none)
                 ForEach(FileSyncPreview.Kind.allCases, id: \.self) { kind in
                     Text(kind.rawValue).tag(Optional(kind))
                 }
-            }.labelsHidden().fixedSize().onChange(of: kind) { page = 0 }
+            }.labelsHidden().fixedSize()
             Spacer()
             Text("\(result.count) 项 · \(result.index + 1)/\(result.pages) 页").monospacedDigit().fixedSize().foregroundStyle(.secondary)
             ControlGroup {
@@ -130,7 +180,9 @@ struct FileSyncPreviewSheet: View {
             HStack(spacing: AppTokens.rowGap) {
                 Text(change.kind.rawValue).frame(width: 58, alignment: .leading)
                     .foregroundStyle(change.kind == .delete ? Color.red : change.kind == .replace ? .orange : .secondary)
-                Text(change.path).lineLimit(1).truncationMode(.middle).help(change.path)
+                let displayPath = FileSyncDirectoryReview.display(change.path)
+                Text(verbatim: displayPath).lineLimit(1).truncationMode(.middle)
+                    .help(Text(verbatim: displayPath))
                 Spacer()
                 if let bytes = change.bytes { Text(size(bytes)).monospacedDigit().foregroundStyle(.secondary) }
             }.font(.callout)
@@ -145,7 +197,40 @@ struct FileSyncPreviewSheet: View {
         }
     }
 
+    private func changeCounts(_ preview: FileSyncPreview) -> some View {
+        HStack(spacing: AppTokens.cardPadding) {
+            ForEach(FileSyncPreview.Kind.allCases, id: \.self) { kind in
+                let count = preview.counts[kind, default: 0]
+                if kind != .metadata || count > 0 {
+                    Button("\(kind.rawValue) \(count)") { self.kind = self.kind == kind ? nil : kind }
+                        .buttonStyle(.plain).disabled(count == 0)
+                        .foregroundStyle(kind == .delete && count > 0 ? Color.red : .primary)
+                        .underline(self.kind == kind).help("只查看\(kind.rawValue)项目，再次点击显示全部类型")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func sourceTotal(_ preview: FileSyncPreview, attempt: UUID) -> some View {
+        if preview.hasSourceSizes {
+            HStack(spacing: AppTokens.inlineGap) {
+                Text("已知源文件合计 \(size(preview.totalBytes))")
+                    .help("已知源文件合计 \(preview.totalBytes) 字节。网络传输量和本机空间变化以实际同步为准。")
+                if preview.totalBytes > 0 {
+                    Button("估算用时…", systemImage: "gauge.with.dots.needle.67percent") {
+                        model.openEstimate(attempt)
+                    }
+                    .buttonStyle(.link)
+                    .help("按本次完整预览中已知源文件合计估算传输用时")
+                }
+            }
+        } else {
+            Text("无已知源文件大小")
+                .help("本次预览没有提供源文件大小，无法估算传输用时。")
+        }
+    }
+
     private func size(_ bytes: Int64) -> String {
-        bytes == 0 ? "0 B" : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        bytes < 1_000 ? "\(bytes) B" : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 }

@@ -12,29 +12,21 @@ struct RemoteFileComparisonSheet: View {
 
     private var diff: RemoteTextDifference { comparison.difference }
     private var target: Int? { diff.hunks.indices.contains(current) ? diff.hunks[current] : nil }
-    private var unit: String { diff.segmented ? "段" : "行" }
     private var endpoint: String? { editor.documents.first { $0.id == comparison.documentID }?.endpoint }
     private var destination: String { [endpoint, comparison.item.path].compactMap { $0 }.joined(separator: " · ") }
 
     var body: some View {
         AppEditorSheet("服务器文件已变化", subtitle: destination, width: 760, tool: .remoteFiles) {
             VStack(alignment: .leading, spacing: AppTokens.rowGap) {
-                navigation
+                TextDifferenceNavigation(diff: diff, current: $current, identicalText: "两份文本内容相同，无需回传。")
                 HStack {
                     Label(endpoint ?? "服务器当前版本", systemImage: "server.rack").lineLimit(1).truncationMode(.middle)
                         .help(destination).frame(maxWidth: .infinity, alignment: .leading)
                     Label("本地副本 · 拟回传", systemImage: "desktopcomputer").frame(maxWidth: .infinity, alignment: .leading)
                 }.font(.headline).padding(.horizontal, 8)
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 0) {
-                            ForEach(diff.rows) { row in line(row).id(row.id) }
-                        }.textSelection(.enabled)
-                    }
-                    .frame(height: 252).appSurface()
-                    .onChange(of: current, initial: true) { _, _ in
-                        if let target { proxy.scrollTo(target, anchor: .center) }
-                    }
+                TextDifferenceRows(diff: diff, target: target).frame(height: 252)
+                if diff.escapesLiteralMarkers {
+                    Text(TextDifferenceRows.literalMarkerHint).font(.callout).foregroundStyle(.secondary)
                 }
                 if let error { Text(error).foregroundStyle(.red).lineLimit(2).help(error) }
                 else if let saved {
@@ -67,45 +59,6 @@ struct RemoteFileComparisonSheet: View {
         } message: {
             Text("将使用已核对的本地副本覆盖 \(destination)。回传前会重新核对两份内容。")
         }
-    }
-
-    private var navigation: some View {
-        HStack(spacing: AppTokens.rowGap) {
-            if diff.hunks.isEmpty { Text("两份文本内容相同，无需回传。") }
-            else {
-                Text("+ 新增 \(diff.counts[.added, default: 0]) \(unit)").foregroundStyle(.green)
-                Text("− 删除 \(diff.counts[.removed, default: 0]) \(unit)").foregroundStyle(.red)
-                Text("~ 更改 \(diff.counts[.changed, default: 0]) \(unit)").foregroundStyle(.orange)
-                Spacer()
-                Text("第 \(current + 1) / \(diff.hunks.count) 处")
-                ControlGroup {
-                    Button("上一处", systemImage: "chevron.up") { current -= 1 }.disabled(current == 0)
-                    Button("下一处", systemImage: "chevron.down") { current += 1 }.disabled(current + 1 >= diff.hunks.count)
-                }.labelStyle(.iconOnly).fixedSize()
-            }
-        }.monospacedDigit()
-    }
-
-    private func line(_ row: RemoteTextDifference.Row) -> some View {
-        HStack(alignment: .top, spacing: 0) {
-            cell(diff.remote, at: row.remote, isLocal: false, kind: row.kind)
-            Divider()
-            cell(diff.local, at: row.local, isLocal: true, kind: row.kind)
-        }.background(row.kind == .same ? .clear : Color.accentColor.opacity(0.025))
-            .overlay { if target == row.id { Rectangle().strokeBorder(Color.accentColor, lineWidth: 1) } }
-    }
-
-    private func cell(_ lines: [String], at index: Int?, isLocal: Bool, kind: RemoteTextDifference.Kind) -> some View {
-        let tint: Color = isLocal ? .green : .red
-        let changed = index != nil && kind != .same
-        return HStack(alignment: .top, spacing: 5) {
-            Text(index.map { String($0 + 1) } ?? "").frame(width: 44, alignment: .trailing).foregroundStyle(.secondary)
-            Text(changed ? (isLocal ? "+" : "−") : " ").foregroundStyle(tint)
-            Text(verbatim: index.map { lines[$0].isEmpty ? "↵" : lines[$0] } ?? " ")
-                .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
-        }.padding(.vertical, 3).padding(.trailing, 5).font(.system(.callout, design: .monospaced))
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(changed ? tint.opacity(0.12) : Color.clear)
     }
 
     private func save(remote: Bool) {

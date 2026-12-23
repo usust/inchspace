@@ -9,6 +9,7 @@ struct ParsedEnvironmentDefinition: Hashable, Sendable {
     let isManaged: Bool
     let isEnabled: Bool
     let isExportedToPath: Bool
+    let references: Set<String>
 }
 
 struct ParsedShellEnvironment: Sendable {
@@ -39,8 +40,15 @@ nonisolated enum ShellEnvironmentParser {
         var insideManagedBlock = false
         var pathExportNames = Set<String>()
 
-        func expandedValue(_ raw: String, for name: String) -> String {
-            decode(raw, environment: values) { dependency in onReference(dependency, name) }
+        func expand(_ raw: String, for name: String) -> (value: String, references: Set<String>) {
+            var references = Set<String>()
+            let value = decode(raw, environment: values) { dependency in
+                // Privacy propagation also tracks intermediate assignments. Only retain
+                // plain variable names on definitions, never a ${NAME:-fallback} expression.
+                onReference(dependency, name)
+                if EnvironmentVariableService.isValidVariableName(dependency) { references.insert(dependency) }
+            }
+            return (value, references)
         }
 
         for line in lines {
@@ -70,15 +78,17 @@ nonisolated enum ShellEnvironmentParser {
                 let original = String(trimmed.dropFirst(disabledPrefix.count))
                 if let assignment = assignment(in: original) {
                     declaredNames.insert(assignment.name)
+                    let expanded = expand(assignment.rawValue, for: assignment.name)
                     definitions.append(ParsedEnvironmentDefinition(
                         name: assignment.name,
-                        value: expandedValue(assignment.rawValue, for: assignment.name),
+                        value: expanded.value,
                         rawValue: assignment.rawValue,
                         assignmentLineIndex: index,
                         exportLineIndex: nil,
                         isManaged: insideManagedBlock,
                         isEnabled: false,
-                        isExportedToPath: pathExportNames.contains(assignment.name)
+                        isExportedToPath: pathExportNames.contains(assignment.name),
+                        references: expanded.references
                     ))
                 }
                 continue
@@ -87,18 +97,19 @@ nonisolated enum ShellEnvironmentParser {
 
             if let assignment = assignment(in: line) {
                 declaredNames.insert(assignment.name)
-                let value = expandedValue(assignment.rawValue, for: assignment.name)
-                values[assignment.name] = value
+                let expanded = expand(assignment.rawValue, for: assignment.name)
+                values[assignment.name] = expanded.value
                 if assignment.exported {
                     definitions.append(ParsedEnvironmentDefinition(
                         name: assignment.name,
-                        value: value,
+                        value: expanded.value,
                         rawValue: assignment.rawValue,
                         assignmentLineIndex: index,
                         exportLineIndex: nil,
                         isManaged: insideManagedBlock,
                         isEnabled: true,
-                        isExportedToPath: pathExportNames.contains(assignment.name)
+                        isExportedToPath: pathExportNames.contains(assignment.name),
+                        references: expanded.references
                     ))
                 } else {
                     pending[assignment.name] = (assignment.rawValue, index, insideManagedBlock)
@@ -110,15 +121,17 @@ nonisolated enum ShellEnvironmentParser {
                 declaredNames.formUnion(names)
                 for name in names {
                     guard let assignment = pending[name] else { continue }
+                    let expanded = expand(assignment.rawValue, for: name)
                     definitions.append(ParsedEnvironmentDefinition(
                         name: name,
-                        value: expandedValue(assignment.rawValue, for: name),
+                        value: expanded.value,
                         rawValue: assignment.rawValue,
                         assignmentLineIndex: assignment.line,
                         exportLineIndex: index,
                         isManaged: assignment.managed || insideManagedBlock,
                         isEnabled: true,
-                        isExportedToPath: pathExportNames.contains(name)
+                        isExportedToPath: pathExportNames.contains(name),
+                        references: expanded.references
                     ))
                 }
             }

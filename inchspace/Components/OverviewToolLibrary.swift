@@ -37,6 +37,7 @@ struct OverviewToolLibrary: View {
     let onSelect: (WorkspaceEntry.Target) -> Void
     let close: () -> Void
     let clear: () -> Void
+    @State private var organizingPins = false
     private let columns = [GridItem(.adaptive(minimum: 190), spacing: AppTokens.rowGap)]
 
     static var toolEntries: [WorkspaceEntry] { matches("").map { WorkspaceEntry.tool($0) } }
@@ -60,6 +61,17 @@ struct OverviewToolLibrary: View {
                 }
                 Spacer()
                 if browsing {
+                    if query.isEmpty {
+                        Button { organizingPins = true } label: {
+                            ViewThatFits(in: .horizontal) {
+                                Label("整理工具收藏…", systemImage: "pin").fixedSize()
+                                Image(systemName: "pin")
+                            }
+                        }
+                        .buttonStyle(WorkspaceOutlineButtonStyle())
+                        .accessibilityIdentifier("workspace.library.organizePins")
+                        .accessibilityLabel("整理工具收藏").help("整理工具收藏")
+                    }
                     Button("返回\(source.title)", action: close)
                         .buttonStyle(WorkspaceOutlineButtonStyle()).keyboardShortcut(.cancelAction)
                         .accessibilityIdentifier("workspace.library.close")
@@ -91,7 +103,8 @@ struct OverviewToolLibrary: View {
         }
         .frame(maxWidth: AppTokens.browserWidth)
         .frame(maxWidth: .infinity)
-        .onExitCommand(perform: close)
+        .onExitCommand { if !organizingPins { close() } }
+        .sheet(isPresented: $organizingPins) { PinnedToolsEditor() }
     }
 
     private func tool(_ item: SidebarDestination) -> some View {

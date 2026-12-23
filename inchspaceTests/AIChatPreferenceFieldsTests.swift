@@ -65,7 +65,21 @@ final class AIChatPreferenceFieldsTests: XCTestCase {
 
     func testRegistryHasDistinctAddressableKeysAndValidDefaults() throws {
         let f = try Fixture(self)
-        XCTAssertEqual(f.fields.count, 270)
+        XCTAssertEqual(f.fields.count, 277)
+        XCTAssertEqual(try f.field("shortcuts.toolFileEncoding").reset, .string("none"))
+        XCTAssertEqual(try f.field("shortcuts.toolTransferEstimate").reset, .string("none"))
+        XCTAssertEqual(try f.field("shortcuts.toolWorkdays").reset, .string("none"))
+        XCTAssertEqual(try f.field("shortcuts.toolDirectoryComparison").reset, .string("none"))
+        XCTAssertEqual(try f.field("shortcuts.toolPdfPageSizes").reset, .string("none"))
+        XCTAssertEqual(try f.field("shortcuts.toolQrCodeReader").reset, .string("none"))
+        XCTAssertEqual(try f.field("shortcuts.toolImageMetadata").reset, .string("none"))
+        XCTAssertEqual(f.fields.filter { $0.key.hasPrefix("shortcuts.tool") }.count, SidebarDestination.allCases.count)
+        XCTAssertFalse(f.fields.contains { $0.key.hasPrefix("directoryComparison.") })
+        XCTAssertFalse(f.fields.contains { $0.key.hasPrefix("pdfPageSizes.") })
+        XCTAssertFalse(f.fields.contains { $0.key.hasPrefix("fileEncoding.") || $0.key.hasPrefix("workdays.") })
+        XCTAssertFalse(f.fields.contains { $0.key.hasPrefix("transferEstimate.") })
+        XCTAssertFalse(f.fields.contains { $0.key.hasPrefix("qrCodeReader.") })
+        XCTAssertFalse(f.fields.contains { $0.key.hasPrefix("imageMetadata.") })
         XCTAssertEqual(Set(f.fields.map(\.key)).count, f.fields.count)
         for field in f.fields {
             XCTAssertNotNil(field.key.wholeMatch(of: #/[a-zA-Z][a-zA-Z0-9.]{0,95}/#), field.key)

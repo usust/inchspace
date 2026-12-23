@@ -4,28 +4,42 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 @Observable @MainActor final class ArchiveCleaningQueue {
-    struct Preview {
+    struct Preview: Identifiable {
         let source: URL
         let original: ArchiveCleaner.Original
+        let displayName: String
+        let total: Int
         let matches: Int
+        let samples: [String]
+        var id: URL { source }
+        var remaining: Int { matches - samples.count }
+        var willBeEmpty: Bool { total == matches }
     }
+
+    struct Review: Identifiable {
+        let id = UUID()
+        let items: [Preview]
+        let failedCount: Int
+        let unchangedCount: Int
+        var matches: Int { items.reduce(0) { $0 + $1.matches } }
+        var emptyCount: Int { items.count(where: \.willBeEmpty) }
+    }
+
     enum Outcome { case saved(ArchiveCleaner.Result), preview(Preview), unchanged, failed(String) }
-    var saveMode: ArchiveCleaner.SaveMode = .copy
+    var saveMode: ArchiveCleaner.SaveMode = .copy {
+        didSet {
+            if saveMode != oldValue, let review { cancelPreview(review.id) }
+        }
+    }
     private(set) var sources: [URL] = []
     private(set) var outcomes: [URL: Outcome] = [:]
-    private(set) var pending: [Preview] = []
+    private(set) var review: Review?
     let batch = AppBatchOperation<URL>()
 
     var outputs: [URL] { sources.compactMap { if case let .saved(result) = outcomes[$0] { result.output } else { nil } } }
     var failedSources: [URL] { sources.filter { if case .failed = outcomes[$0] { return true }; return false } }
-    var awaitingConfirmation: Bool { !pending.isEmpty }
-    var confirmation: String {
-        let names = pending.map { $0.source.lastPathComponent }
-        let description = "将从这些原包中移除 \(pending.reduce(0) { $0 + $1.matches }) 个元数据条目，不会保留副本。"
-        let failures = failedSources.count
-        return AppBatchConfirmation.message(names: Set(names).count == names.count ? names : pending.map { $0.source.path },
-            consequence: description + (failures > 0 ? "另有 \(failures) 个预览失败的压缩包不会修改。" : ""))
-    }
+    var pending: [Preview] { review?.items ?? [] }
+    var awaitingConfirmation: Bool { review != nil }
     var resultText: String {
         let skipped = outcomes.values.filter { if case .unchanged = $0 { return true }; return false }.count
         let failures = failedSources.count
@@ -59,21 +73,26 @@ import UniformTypeIdentifiers
         guard !zips.isEmpty else { return }
         for source in zips { outcomes[source] = nil }
         guard saveMode == .inPlace else { clean(zips, originals: [:]); return }
+        // A failing or unchanged package may share a name with one we will replace.
+        let names = Dictionary(grouping: sources) { $0.lastPathComponent.lowercased() }
         batch.run(ids: zips, title: "预览原包", operation: { [weak self] source in
             guard let self else { throw CancellationError() }
             let scoped = source.startAccessingSecurityScopedResource()
             defer { if scoped { source.stopAccessingSecurityScopedResource() } }
             do {
-                let (original, count) = try await Task.detached(priority: .userInitiated) {
+                let (original, preview) = try await Task.detached(priority: .userInitiated) {
                     let original = try ArchiveCleaner.Original(at: source)
-                    let preview = try ArchiveCleaner.preview(source, limits: original.limits(for: source))
-                    return (original, preview.matched)
+                    let preview = try ArchiveCleaner.review(source, limits: original.limits(for: source))
+                    return (original, preview)
                 }.value
-                guard count > 0 else {
+                guard preview.matched > 0 else {
                     outcomes[source] = .unchanged
                     throw AppBatchSkip("\(source.lastPathComponent) 无需清理")
                 }
-                outcomes[source] = .preview(Preview(source: source, original: original, matches: count))
+                let name = source.lastPathComponent
+                let displayName = names[name.lowercased()]?.count == 1 ? name : source.path
+                outcomes[source] = .preview(Preview(source: source, original: original, displayName: displayName,
+                                                     total: preview.total, matches: preview.matched, samples: preview.samples))
             } catch let skip as AppBatchSkip { throw skip }
             catch {
                 outcomes[source] = .failed(error.localizedDescription)
@@ -81,23 +100,39 @@ import UniformTypeIdentifiers
             }
         }, completion: { [weak self] _ in
             guard let self else { return }
-            guard !batch.cancelling, batch.finished == zips.count else { cancelPreview(); return }
+            guard !batch.cancelling, batch.finished == zips.count, saveMode == .inPlace else { discardPreview(); return }
             configureRetry()
-            pending = zips.compactMap { if case .preview(let item) = self.outcomes[$0] { item } else { nil } }
+            // A retry reviews only this attempt, even though the queue retains earlier outcomes.
+            var items: [Preview] = [], failed = 0, unchanged = 0
+            for source in zips {
+                switch outcomes[source] {
+                case .preview(let item): items.append(item)
+                case .failed: failed += 1
+                case .unchanged: unchanged += 1
+                case .saved, nil: discardPreview(); return
+                }
+            }
+            guard !items.isEmpty else { return }
+            review = Review(items: items, failedCount: failed, unchangedCount: unchanged)
         })
     }
 
-    func cancelPreview() {
+    private func discardPreview() {
         for source in sources { if case .preview = outcomes[source] { outcomes[source] = nil } }
-        pending = []
+        review = nil
         batch.dismiss()
     }
 
-    func confirmPreview() {
-        guard !batch.running, awaitingConfirmation, saveMode == .inPlace else { return }
-        let originals = Dictionary(uniqueKeysWithValues: pending.map { ($0.source, $0.original) })
-        let approved = pending.map(\.source)
-        pending = []
+    func cancelPreview(_ id: UUID) {
+        guard review?.id == id else { return }
+        discardPreview()
+    }
+
+    func confirmPreview(_ id: UUID) {
+        guard !batch.running, saveMode == .inPlace, let review, review.id == id else { return }
+        let originals = Dictionary(uniqueKeysWithValues: review.items.map { ($0.source, $0.original) })
+        let approved = review.items.map(\.source)
+        self.review = nil
         for source in approved { outcomes[source] = nil }
         clean(approved, originals: originals)
     }
@@ -141,9 +176,10 @@ struct ArchiveCleanerContent: View {
     @Bindable var queue: ArchiveCleaningQueue
     @ObservedObject var batch: AppBatchOperation<URL>
     @State private var choosingArchive = false
-    @State private var confirmsOriginals = false
     @State private var isTargeted = false
     @State private var errorMessage: String?
+
+    private var busy: Bool { batch.running || queue.awaitingConfirmation }
 
     var body: some View {
         AppPage(.form) {
@@ -153,7 +189,7 @@ struct ArchiveCleanerContent: View {
                     Text("创建新副本").tag(ArchiveCleaner.SaveMode.copy)
                     Text("修改原包").tag(ArchiveCleaner.SaveMode.inPlace)
                 }
-                .pickerStyle(.segmented).labelsHidden().fixedSize().disabled(batch.running)
+                .pickerStyle(.segmented).labelsHidden().fixedSize().disabled(busy)
             }) { dropZone }
             if !queue.awaitingConfirmation {
                 AppBatchFeedback(operation: batch, resultText: { _ in queue.resultText })
@@ -177,18 +213,18 @@ struct ArchiveCleanerContent: View {
             }
         }
         .appWindowToolbar(.archiveCleaner, subtitle: "清理 ZIP 压缩包中的 macOS 元数据") {
-            Button("选择压缩包…", systemImage: "folder") { choosingArchive = true }.appPrimaryToolbarAction().disabled(batch.running)
-                .help(batch.running ? "正在处理队列" : "选择一个或多个 ZIP 压缩包").accessibilityLabel("选择 ZIP 压缩包")
+            Button("选择压缩包…", systemImage: "folder") { choosingArchive = true }.appPrimaryToolbarAction().disabled(busy)
+                .help(busy ? "正在处理队列" : "选择一个或多个 ZIP 压缩包").accessibilityLabel("选择 ZIP 压缩包")
         }
-        .appCommands { if !batch.running { AppCommand("选择压缩包…", key: "n") { choosingArchive = true } } }
-        .onChange(of: queue.awaitingConfirmation, initial: true) { _, waiting in confirmsOriginals = waiting }
-        .onChange(of: confirmsOriginals) { _, visible in
-            if !visible, queue.awaitingConfirmation { queue.cancelPreview() }
+        .appCommands { if !busy { AppCommand("选择压缩包…", key: "n") { choosingArchive = true } } }
+        .preference(key: WorkspaceEditorPresented.self, value: choosingArchive || queue.awaitingConfirmation)
+        .sheet(item: .constant(queue.review), onDismiss: { [id = queue.review?.id] in
+            // Dismissals belong to the displayed batch, even if a new preview is ready.
+            if let id { queue.cancelPreview(id) }
+        }) { review in
+            ArchiveCleaningReviewView(review: review, confirm: { queue.confirmPreview(review.id) },
+                                      cancel: { queue.cancelPreview(review.id) })
         }
-        .confirmationDialog("修改 \(queue.pending.count) 个原压缩包？", isPresented: $confirmsOriginals, titleVisibility: .visible) {
-            Button("修改原包", role: .destructive, action: queue.confirmPreview)
-            Button("取消", role: .cancel, action: queue.cancelPreview)
-        } message: { Text(queue.confirmation) }
         .fileImporter(isPresented: $choosingArchive, allowedContentTypes: [.zip], allowsMultipleSelection: true) { selection in
             do { let urls = try selection.get(); errorMessage = nil; queue.start(urls) }
             catch { if (error as NSError).code != NSUserCancelledError { errorMessage = error.localizedDescription } }
@@ -201,17 +237,17 @@ struct ArchiveCleanerContent: View {
                 VStack(spacing: AppTokens.rowGap) {
                     OverviewToolIcon(.archiveCleaner, size: 56)
                     Text("拖入或点选 ZIP 压缩包").font(AppTokens.pageTitle)
-                    Text(queue.saveMode == .inPlace ? "先预览将移除的条目数量，确认后修改原包。" : "支持批量清理，保留原包，副本保存在同一文件夹。")
+                    Text(queue.saveMode == .inPlace ? "先核对待移除的元数据，确认后修改原包，不保留副本。" : "支持批量清理，保留原包，副本保存在同一文件夹。")
                         .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 }
                 .padding(.vertical, AppTokens.rowGap).frame(maxWidth: .infinity)
             }
         }
         .buttonStyle(AppCardButtonStyle())
-        .disabled(batch.running)
+        .disabled(busy)
         .overlay { if isTargeted { RoundedRectangle(cornerRadius: AppTokens.radiusCard).strokeBorder(Color.accentColor, lineWidth: 2) } }
         .dropDestination(for: URL.self) { urls, _ in
-            guard !batch.running, urls.contains(where: { $0.pathExtension.lowercased() == "zip" }) else { return false }
+            guard !busy, urls.contains(where: { $0.pathExtension.lowercased() == "zip" }) else { return false }
             errorMessage = nil
             queue.start(urls)
             return true

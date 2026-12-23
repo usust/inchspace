@@ -6,6 +6,7 @@ import Foundation
 @MainActor
 final class ArchiveFolderWatcher {
     private var stream: FSEventStreamRef?
+    private var generation = UUID()
     private var scopedURL: URL?
     private let handler: @MainActor ([String]) -> Void
     private nonisolated let includesPaths: Bool
@@ -22,16 +23,24 @@ final class ArchiveFolderWatcher {
 
     var isRunning: Bool { stream != nil }
 
+    isolated deinit { stop() }
+
     func start(url: URL, latency: TimeInterval = 3) -> Bool {
         stop()
         if url.startAccessingSecurityScopedResource() { scopedURL = url }
         var context = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(),
                                            retain: nil, release: nil, copyDescription: nil)
-        let callback: FSEventStreamCallback = { _, info, _, paths, _, _ in
+        let callback: FSEventStreamCallback = { source, info, _, paths, _, _ in
             guard let info else { return }
             let watcher = Unmanaged<ArchiveFolderWatcher>.fromOpaque(info).takeUnretainedValue()
             let changedPaths = watcher.includesPaths ? (unsafeBitCast(paths, to: NSArray.self) as? [String] ?? []) : []
-            Task { @MainActor in watcher.handler(changedPaths) }
+            let identifier = UInt(bitPattern: source)
+            // The stream is bound to the main queue below. A queued delivery can
+            // outlive stop() and even a restart of the same watcher.
+            MainActor.assumeIsolated {
+                guard let stream = watcher.stream, UInt(bitPattern: stream) == identifier else { return }
+                watcher.enqueue(changedPaths)
+            }
         }
         var flags = kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer
         if includesPaths { flags |= kFSEventStreamCreateFlagUseCFTypes }
@@ -53,6 +62,7 @@ final class ArchiveFolderWatcher {
     }
 
     func stop() {
+        generation = UUID()
         if let stream {
             FSEventStreamStop(stream)
             FSEventStreamInvalidate(stream)
@@ -60,6 +70,14 @@ final class ArchiveFolderWatcher {
         }
         stream = nil
         releaseScope()
+    }
+
+    func enqueue(_ paths: [String]) {
+        let ticket = generation
+        Task { @MainActor [weak self] in
+            guard let self, ticket == generation, isRunning else { return }
+            handler(paths)
+        }
     }
 
     private func releaseScope() {

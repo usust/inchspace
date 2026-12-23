@@ -53,6 +53,11 @@ struct AppLanguageWorkbenchView: View {
 
     private var selectedApps: [LanguageApplication] { model.filteredApplications.filter { model.selections.contains($0.id) } }
     private var languages: [String] { Set(languageTargets.flatMap(\.languages)).sorted() }
+    private var hasSheet: Bool { model.languageLookup != nil || !languageTargets.isEmpty }
+    private var canOpenLookup: Bool {
+        guard !hasSheet, !model.isBusy, !model.isScanning else { return false }
+        return model.selections.isEmpty ? !model.filteredApplications.isEmpty : selectedApps.count == model.selections.count
+    }
 
     var body: some View {
         browser
@@ -69,6 +74,15 @@ struct AppLanguageWorkbenchView: View {
                 else if !compact { showsInspector = true }
             }
             .onChange(of: showsInspector) { _, showing in if !showing { compactInspectorRequested = false } }
+            .disabled(hasSheet)
+            .preference(key: WorkspaceEditorPresented.self, value: hasSheet)
+            .sheet(item: $model.languageLookup) { lookup in
+                AppLanguageLookupView(lookup: lookup, isCurrent: lookup.isCurrent(in: model), selectDeclaring: { code in
+                    guard languageTargets.isEmpty, model.selectDeclaringApps(code, in: lookup.id) else { return false }
+                    listFocused = true
+                    return true
+                }, close: { model.closeLanguageLookup(lookup.id) })
+            }
             .sheet(isPresented: Binding(get: { !languageTargets.isEmpty }, set: { if !$0 { languageTargets = [] } })) {
                 VStack(alignment: .leading, spacing: 16) {
                     Text("为 \(languageTargets.count) 个应用设置语言").font(.title3.bold())
@@ -82,29 +96,34 @@ struct AppLanguageWorkbenchView: View {
                 }.padding(24).frame(width: 430)
             }
             .appCommands {
-                AppCommand("搜索应用", key: "f") { searchRequest += 1 }
-                AppCommand("显示或隐藏检查器", key: "i", modifiers: [.command, .option]) {
-                    let visible = showsInspector && (!compact || compactInspectorRequested)
-                    compactInspectorRequested = !visible
-                    showsInspector = !visible
+                if !hasSheet {
+                    AppCommand("搜索应用", key: "f") { searchRequest += 1 }
+                    AppCommand("显示或隐藏检查器", key: "i", modifiers: [.command, .option]) {
+                        let visible = showsInspector && (!compact || compactInspectorRequested)
+                        compactInspectorRequested = !visible
+                        showsInspector = !visible
+                    }
                 }
-                if !selectedApps.isEmpty, !model.isBusy, !model.isScanning {
+                if canOpenLookup { AppCommand("按语言查找应用…", action: openLookup) }
+                if !hasSheet, !selectedApps.isEmpty, !model.isBusy, !model.isScanning {
                     AppCommand("为 \(selectedApps.count) 个应用设置语言…") { chooseLanguage(selectedApps) }
                     AppCommand("恢复 \(selectedApps.count) 个应用跟随系统") { model.apply(nil, to: selectedApps) { listFocused = true } }
                 }
-                if !model.isBusy && !model.isScanning {
+                if !hasSheet, !model.isBusy, !model.isScanning {
                     AppCommand("重新扫描应用", key: "r", action: refresh)
                     AppCommand("添加应用…", key: "n", action: model.addApplication)
                 }
             }
         .appWindowToolbar(.appLanguage, subtitle: "\(model.applications.count) 个应用") {
             if model.isScanning { ProgressView("正在扫描应用").controlSize(.small) }
+            Button("按语言查找应用…", systemImage: "character.magnify", action: openLookup)
+                .disabled(!canOpenLookup).help(busyHelp ?? "按语言查找已选应用，未选择时查询当前筛选结果")
             Button("重新扫描", systemImage: "arrow.clockwise", action: refresh)
-                .disabled(model.isBusy || model.isScanning).help(busyHelp ?? "重新扫描目录与 Spotlight 索引")
+                .disabled(hasSheet || model.isBusy || model.isScanning).help(busyHelp ?? "重新扫描目录与 Spotlight 索引")
                 .accessibilityLabel("重新扫描应用")
             Button("添加应用", systemImage: "plus", action: model.addApplication)
                 .appPrimaryToolbarAction()
-                .disabled(model.isBusy || model.isScanning).help(busyHelp ?? "选择本机应用")
+                .disabled(hasSheet || model.isBusy || model.isScanning).help(busyHelp ?? "选择本机应用")
                 .accessibilityLabel("添加本机应用")
         }
     }
@@ -153,7 +172,7 @@ struct AppLanguageWorkbenchView: View {
             .listStyle(.inset).disabled(model.isBusy)
             .accessibilityLabel("应用列表")
             .focused($listFocused)
-            .appSelection($model.selections, visible: model.filteredApplications.map(\.id), ready: !model.isScanning)
+            .appSelection($model.selections, visible: model.filteredApplications.map(\.id), ready: !model.isScanning, enabled: !hasSheet)
             .contextMenu(forSelectionType: String.self) { ids in
                 let apps = model.filteredApplications.filter { ids.contains($0.id) }
                 if ids.isEmpty { Button("全选可见应用") { model.selections = Set(model.filteredApplications.map(\.id)) }; Button("重新扫描", action: refresh) }
@@ -192,7 +211,13 @@ struct AppLanguageWorkbenchView: View {
 
     private func presentInspector() { compactInspectorRequested = true; showsInspector = true }
 
+    private func openLookup() {
+        guard canOpenLookup else { return }
+        model.openLanguageLookup()
+    }
+
     private func chooseLanguage(_ apps: [LanguageApplication]) {
+        guard !hasSheet, !model.isBusy, !model.isScanning else { return }
         draftLanguage = Set(apps.flatMap(\.languages)).sorted().first ?? ""
         languageTargets = apps
     }

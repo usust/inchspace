@@ -61,7 +61,10 @@ final class AIChatToolRunTests: XCTestCase {
         XCTAssertEqual(tools.count, 52)
         // 应用配置工具统一在 AI 对话下提供。
         let destinations = Set(ToolSection.allCases.flatMap(\.destinations) + [.workspace, .aiChat])
-        XCTAssertEqual(Set(tools.map(\.destination)), destinations.subtracting([.desktopPet, .radixCalculator, .projects, .toolbox]))
+        XCTAssertEqual(Set(tools.map(\.destination)), destinations.subtracting([
+            .desktopPet, .radixCalculator, .projects, .toolbox, .directoryComparison, .pdfPageSizes, .fileEncoding,
+            .qrCodeReader, .imageMetadata, .workdays, .transferEstimate
+        ]))
         XCTAssertTrue(tools.allSatisfy { !$0.example.isEmpty && !$0.detail.isEmpty })
         let schema = try JSONEncoder().encode(tools.map(\.schema))
         let definitions = try XCTUnwrap(JSONSerialization.jsonObject(with: schema) as? [[String: Any]])

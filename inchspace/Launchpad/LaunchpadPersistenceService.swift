@@ -44,7 +44,7 @@ struct LaunchpadPersistenceService {
     }
 }
 
-enum LaunchpadJSONCodec {
+nonisolated enum LaunchpadJSONCodec {
     static func encode<T: Encodable>(_ value: T) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

@@ -183,11 +183,23 @@ final class PythonEnvironmentServiceTests: XCTestCase {
             for entry in try FileManager.default.contentsOfDirectory(at: packages, includingPropertiesForKeys: nil) where entry.lastPathComponent == "pip" || entry.lastPathComponent.hasPrefix("pip-") {
                 try FileManager.default.removeItem(at: entry)
             }
-            let metadata = packages.appendingPathComponent("inchspace_fixture-1.2.dist-info")
-            try FileManager.default.createDirectory(at: metadata, withIntermediateDirectories: true)
-            try Data("Metadata-Version: 2.1\nName: inchspace-fixture\nVersion: 1.2\n".utf8).write(to: metadata.appendingPathComponent("METADATA"))
+            let records = [("inchspace-fixture", "1.2"), ("inchspace-fixture", "1.1"),
+                           ("inchspace-fixture", "1.2"), ("Inchspace_Fixture", "1.2")]
+            for (index, record) in records.enumerated() {
+                let metadata = packages.appendingPathComponent("inchspace_fixture_\(index)-\(record.1).dist-info")
+                try FileManager.default.createDirectory(at: metadata, withIntermediateDirectories: true)
+                let content = "Metadata-Version: 2.1\nName: \(record.0)\nVersion: \(record.1)\n"
+                try Data(content.utf8).write(to: metadata.appendingPathComponent("METADATA"))
+            }
             let installed = try await PythonEnvironmentService.installedPackages(environment)
-            XCTAssertTrue(installed.contains(where: { $0.name == "inchspace-fixture" && $0.version == "1.2" }))
+            let matches = installed.filter { PythonPackageComparison.normalizedKey($0.name) == "inchspace-fixture" }
+            XCTAssertEqual(matches.map(\.name), ["inchspace-fixture", "inchspace-fixture", "Inchspace_Fixture"])
+            XCTAssertEqual(matches.map(\.version), ["1.1", "1.2", "1.2"])
+            let comparison = try XCTUnwrap(PythonPackageComparison(
+                baseline: .init(environmentID: environment.id, packages: []),
+                current: .init(environmentID: environment.id, packages: matches)))
+            XCTAssertEqual(comparison.rows.map(\.kind), [.conflict])
+            XCTAssertEqual(comparison.rows.first?.after.count, 3)
         } else { XCTFail("venv 缺少 Python 库目录。") }
         do {
             _ = try await PythonEnvironmentService.create(name: "Duplicate", at: path, interpreter: interpreter, workingDirectory: root.path, terminalTarget: .builtIn)

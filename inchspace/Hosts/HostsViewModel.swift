@@ -12,7 +12,11 @@ struct HostEditorDraft: Identifiable {
 
 @MainActor
 final class HostsViewModel: ObservableObject {
-    @Published var document = HostsDocument(lines: [], endsWithNewline: true)
+    @Published var document = HostsDocument(lines: [], endsWithNewline: true) {
+        didSet { reviewRevision = UUID() }
+    }
+    // A failed refresh leaves the previous rows visible but invalidates their review.
+    @Published private(set) var reviewRevision: UUID?
     @Published var searchText = ""
     @Published var filter: HostsFilter = .all
     @Published var editor: HostEditorDraft?
@@ -43,10 +47,12 @@ final class HostsViewModel: ObservableObject {
 
     @Published private(set) var hasLoaded = false
 
-    func load() {
+    func load() { load(using: service.load) }
+
+    func load(using read: () throws -> HostsDocument) {
         defer { hasLoaded = true }
-        do { document = try service.load() }
-        catch { presentedError = ServerPresentedError(error) }
+        do { document = try read() }
+        catch { reviewRevision = nil; presentedError = ServerPresentedError(error) }
     }
 
     func newEntry() { editor = HostEditorDraft() }
@@ -99,6 +105,7 @@ final class HostsViewModel: ObservableObject {
         let original = document.rendered
         guard original != changed.rendered else { return }
         isSaving = true
+        reviewRevision = nil
         defer { isSaving = false }
         let write = writeDocument
         try await Task.detached { try write(changed, original) }.value
@@ -127,6 +134,7 @@ final class HostsViewModel: ObservableObject {
     func restore(_ preview: HostsRestorePreview) {
         guard !isSaving, preview.hasChanges else { return }
         isSaving = true
+        reviewRevision = nil
         let service = self.service
         Task {
             defer { restorePreview = nil; isSaving = false }
@@ -158,6 +166,7 @@ final class HostsViewModel: ObservableObject {
         guard !isSaving else { return }
         let original = document.rendered
         isSaving = true
+        reviewRevision = nil
         let write = writeDocument
         Task {
             defer { isSaving = false }

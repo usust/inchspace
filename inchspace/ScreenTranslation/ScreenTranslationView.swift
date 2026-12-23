@@ -84,12 +84,23 @@ private struct TranslationSummary: View {
 
 struct ScreenTranslationResultView: View {
     private enum Display { case text, overlay, original }
-    @ObservedObject var job: ScreenTranslationJob
-    @State private var display: Display
-    @State private var copied = false
+    private struct CopyFeedback {
+        let id = UUID()
+        let format: ScreenTranslationJob.CopyFormat
+        let success: Bool
+        var message: String { success ? "已复制\(format.rawValue)" : "复制失败，请重试" }
+    }
 
-    init(job: ScreenTranslationJob) {
+    @ObservedObject var job: ScreenTranslationJob
+    private let pasteboard: NSPasteboard
+    private let isCurrent: () -> Bool
+    @State private var display: Display
+    @State private var feedback: CopyFeedback?
+
+    init(job: ScreenTranslationJob, pasteboard: NSPasteboard = .general, isCurrent: @escaping () -> Bool = { true }) {
         self.job = job
+        self.pasteboard = pasteboard
+        self.isCurrent = isCurrent
         _display = State(initialValue: job.image == nil ? .text : .overlay)
     }
 
@@ -97,15 +108,14 @@ struct ScreenTranslationResultView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 OverviewToolIcon(.screenTranslation, size: 26)
-                Text("英语 → 简体中文").font(.headline).accessibilityAddTraits(.isHeader)
-                Spacer()
-                if job.phase == .ready {
-                    Button(copied ? "已复制" : "复制译文", systemImage: copied ? "checkmark" : "doc.on.doc") {
-                        let pasteboard = NSPasteboard.general
-                        pasteboard.clearContents()
-                        copied = pasteboard.setString(job.translatedText, forType: .string)
-                    }.buttonStyle(WorkspaceOutlineButtonStyle())
+                if let feedback {
+                    Label(feedback.message, systemImage: feedback.success ? "checkmark.circle" : "exclamationmark.circle")
+                        .font(.callout.weight(.medium)).foregroundStyle(feedback.success ? Color.primary : .red)
+                } else {
+                    Text("英语 → 简体中文").font(.headline).accessibilityAddTraits(.isHeader)
                 }
+                Spacer(minLength: 0)
+                copyActions
             }
             Divider()
             switch job.phase {
@@ -120,7 +130,7 @@ struct ScreenTranslationResultView: View {
                         if !job.blocks.isEmpty {
                             Button("重新翻译", action: job.retry).buttonStyle(.borderedProminent)
                             Divider()
-                            Text(job.blocks.map(\.source).joined(separator: "\n\n"))
+                            Text(verbatim: job.copyText(.original) ?? "")
                                 .foregroundStyle(.secondary).textSelection(.enabled)
                         }
                     }
@@ -154,11 +164,41 @@ struct ScreenTranslationResultView: View {
         .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .task { await job.recognize() }
+        .task(id: feedback?.id) {
+            guard let current = feedback else { return }
+            do { try await Task.sleep(for: current.success ? .milliseconds(1500) : .seconds(3)) } catch { return }
+            if feedback?.id == current.id { feedback = nil }
+        }
+        .onChange(of: job.id) { feedback = nil }
         .onChange(of: job.phase) { _, phase in
+            feedback = nil
             if phase == .ready { AccessibilityNotification.Announcement("翻译完成，共 \(job.blocks.count) 段").post() }
             if case .failed(let message) = phase { AccessibilityNotification.Announcement(message).post() }
         }
         .translationTask(job.configuration) { session in await job.translate(using: session) }
+    }
+
+    @ViewBuilder private var copyActions: some View {
+        if job.phase == .ready {
+            Button("复制译文", systemImage: "doc.on.doc") { copy(.translated) }
+                .buttonStyle(WorkspaceOutlineButtonStyle()).fixedSize()
+            Menu("更多复制方式", systemImage: "chevron.down.circle") {
+                Button("复制原文") { copy(.original) }
+                Button("复制双语对照") { copy(.bilingual) }
+            }
+            .labelStyle(.iconOnly).menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .help("复制原文或双语对照").accessibilityLabel("更多复制方式")
+        } else if !job.blocks.isEmpty {
+            Button("复制原文", systemImage: "doc.on.doc") { copy(.original) }
+                .buttonStyle(WorkspaceOutlineButtonStyle()).fixedSize()
+        }
+    }
+
+    private func copy(_ format: ScreenTranslationJob.CopyFormat) {
+        guard isCurrent() else { return }
+        let result = CopyFeedback(format: format, success: job.copy(format, to: pasteboard))
+        feedback = result
+        AccessibilityNotification.Announcement(result.message).post()
     }
 
     private func progress(_ title: String) -> some View {

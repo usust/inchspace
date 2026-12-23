@@ -19,6 +19,7 @@ struct WorkbenchView: WorkspacePage {
     @State private var openedGroupID: UUID?
     @State private var renameRequest: RenameRequest?
     @State private var websiteRequest: WebsiteEditRequest?
+    @State private var reviewingUnavailable = false
     @State private var presentedError: PresentedError?
     @State private var unavailableItem: LaunchItem?
     @State private var unavailableMessage = ""
@@ -49,17 +50,23 @@ struct WorkbenchView: WorkspacePage {
     }
 
     private var isShowingFavorites: Bool {
-        isEnabled && !search.isVisible && category == .application && openedGroupID == nil && !dragCoordinator.state.isEditing
+        isEnabled && !search.isVisible && !reviewingUnavailable && category == .application && openedGroupID == nil && !dragCoordinator.state.isEditing
+    }
+
+    private var canFocusSearch: Bool {
+        isEnabled && !reviewingUnavailable && openedGroupID == nil && dragCoordinator.state.phase == .idle
+            && renameRequest == nil && websiteRequest == nil && presentedError == nil && unavailableItem == nil
     }
 
     var pageContent: some View {
         let count = repository.library.items.lazy.filter { $0.category == category }.count
+        let unavailableCount = repository.library.items.count { !$0.isAvailable }
         ZStack {
             savedShortcuts
                 .frame(maxWidth: AppTokens.browserWidth).frame(maxWidth: .infinity)
                 .allowsHitTesting(openedGroupID == nil)
                 .accessibilityHidden(openedGroupID != nil)
-                .disabled(openedGroupID != nil)
+                .disabled(openedGroupID != nil || reviewingUnavailable)
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: openedGroupID)
 
             if let openedGroupID,
@@ -81,17 +88,31 @@ struct WorkbenchView: WorkspacePage {
             }
         }
         .appWindowToolbar(.workspace, subtitle: subtitle(count: count)) {
+            if unavailableCount > 0 {
+                Button("已知不可用 \(unavailableCount)", systemImage: "exclamationmark.triangle") {
+                    guard !reviewingUnavailable, openedGroupID == nil, dragCoordinator.state.phase == .idle else { return }
+                    presentationID += 1
+                    reviewingUnavailable = true
+                }
+                .labelStyle(.titleAndIcon).monospacedDigit()
+                .help("查看所有分类中已知不可用的收藏")
+                .accessibilityIdentifier("launchpad.unavailable")
+                .disabled(openedGroupID != nil || dragCoordinator.state.phase != .idle || reviewingUnavailable)
+            }
             if count > 0 {
                 Button(category.addTitle, systemImage: "plus", action: addCurrentCategory)
                     .appPrimaryToolbarAction().help("\(category.addTitle)（⌘N）")
-                    .disabled(openedGroupID != nil)
+                    .disabled(openedGroupID != nil || reviewingUnavailable)
             }
         }
         .appCommands {
-            if openedGroupID == nil {
+            if canFocusSearch {
+                AppCommand("搜索启动台收藏", key: "f") { if canFocusSearch { focusSearch += 1 } }
+            }
+            if openedGroupID == nil && !reviewingUnavailable {
                 AppCommand(category.addTitle, key: "n", action: addCurrentCategory)
             }
-            if count > 0 && !search.isVisible && !dragCoordinator.state.isDragging {
+            if count > 0 && !search.isVisible && !reviewingUnavailable && !dragCoordinator.state.isDragging {
                 AppCommand(dragCoordinator.state.isEditing ? "完成整理" : "整理启动台", key: "e", action: toggleEditing)
             }
         }
@@ -135,11 +156,14 @@ struct WorkbenchView: WorkspacePage {
             }
         }
         .onChange(of: repository.persistenceError, initial: true) { _, message in
-            if let message {
+            if let message, !reviewingUnavailable {
                 presentedError = PresentedError(title: "持久化错误", message: message)
             }
         }
-        .preference(key: WorkspaceEditorPresented.self, value: renameRequest != nil || websiteRequest != nil)
+        .preference(key: WorkspaceEditorPresented.self, value: renameRequest != nil || websiteRequest != nil || reviewingUnavailable)
+        .sheet(isPresented: $reviewingUnavailable, onDismiss: {
+            if let message = repository.persistenceError { presentedError = PresentedError(title: "收藏未保存", message: message) }
+        }) { LaunchpadUnavailableSheet(repository: repository) }
         .sheet(item: $renameRequest) { request in
             RenameSheet(request: request) { name in
                 switch request.kind {
@@ -166,6 +190,7 @@ struct WorkbenchView: WorkspacePage {
             Text("\(unavailableMessage)\n重新选择会保留此入口的名称、分组和位置，不会自动打开目标。")
         }
         .onExitCommand {
+            guard !reviewingUnavailable else { return }
             if search.isVisible {
                 cancelSearch()
             } else if openedGroupID != nil {
@@ -200,7 +225,7 @@ struct WorkbenchView: WorkspacePage {
                 }
                 Spacer(minLength: 0)
                 LocalToolSearchField(prompt: "搜索全部收藏和分组", text: $search.query, focusRequest: focusSearch,
-                                     endEditingRequest: endSearch, findTitle: "搜索启动台收藏", onCancel: cancelSearch, onSubmit: {
+                                     endEditingRequest: endSearch, onCancel: cancelSearch, onSubmit: {
                     if let entry = search.selection(in: results) { openResult(entry.id) }
                 }, onMove: { step in
                     let entries = results
@@ -220,7 +245,7 @@ struct WorkbenchView: WorkspacePage {
                     onAddItem: addCurrentCategory,
                     onEditWebsite: { websiteRequest = WebsiteEditRequest(item: $0) }, onError: present
                 )
-                .environment(\.pauseWebsiteIcons, search.isVisible || !isEnabled)
+                .environment(\.pauseWebsiteIcons, search.isVisible || reviewingUnavailable || !isEnabled)
                 .disabled(search.isVisible).opacity(search.isVisible ? 0 : 1).accessibilityHidden(search.isVisible)
                 if search.isVisible {
                     let entries = results
@@ -345,7 +370,7 @@ struct WorkbenchView: WorkspacePage {
     }
 
     private func open(_ item: LaunchItem) {
-        guard isEnabled, repository.stillTargets(item), openingIDs.insert(item.id).inserted else { return }
+        guard isEnabled, !reviewingUnavailable, repository.stillTargets(item), openingIDs.insert(item.id).inserted else { return }
         let source = presentationID
         Task {
             defer { openingIDs.remove(item.id) }
@@ -374,36 +399,7 @@ struct WorkbenchView: WorkspacePage {
 
     private func chooseReplacement(for item: LaunchItem) {
         unavailableItem = nil
-        let panel = NSOpenPanel()
-        panel.title = "重新选择\(item.category.title)"
-        panel.prompt = "使用此目标"
-        panel.allowsMultipleSelection = false
-        panel.canChooseFiles = item.category == .application
-        panel.canChooseDirectories = item.category == .directory
-        if item.category == .application { panel.allowedContentTypes = [.application] }
-        panel.begin { response in
-            guard response == .OK, let url = panel.url else { return }
-            guard repository.stillTargets(item) else {
-                presentedError = PresentedError(title: "无法更新入口", message: "入口已更改或移除，请重新选择。")
-                return
-            }
-            do {
-                let bookmark = try SecurityScopedBookmarkService.makeBookmark(for: url)
-                let target: LaunchTarget
-                if item.category == .application {
-                    target = .application(bundleIdentifier: Bundle(url: url)?.bundleIdentifier ?? "", path: url.path)
-                } else {
-                    target = .directory(path: url.path)
-                }
-                try repository.updateItem(id: item.id, target: target, bookmarkData: bookmark)
-                if FileManager.default.isReadableFile(atPath: url.path) {
-                    repository.markAvailable(itemID: item.id)
-                }
-                LaunchpadIconProvider.shared.invalidate(item)
-            } catch {
-                present(error)
-            }
-        }
+        LaunchpadRelocation.choose(item, in: repository) { presentedError = $0 }
     }
 
     private func present(_ error: Error) {
@@ -518,6 +514,9 @@ struct WebsiteEditorSheet: View {
             }
             .padding(16)
             .appSurface(cornerRadius: AppTokens.radiusPanel)
+
+            Text("名称或图标网址留空时，保存会读取网页信息。")
+                .font(.callout).foregroundStyle(.secondary)
 
             if let validationMessage {
                 Text(validationMessage)

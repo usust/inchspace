@@ -62,6 +62,17 @@ import XCTest
         }
         XCTAssertEqual(SettingsSearchEntry.matches("密码库快速查询").first?.anchor, "tools")
         XCTAssertEqual(SettingsSearchEntry.matches("运行历史").first?.action, .runnerHistory)
+        for term in ["按任务排查失败", "失败排查", "启动失败", "运行失败"] {
+            XCTAssertEqual(SettingsSearchEntry.matches(term).first?.action, .runnerHistory, term)
+        }
+        for term in ["任务搜索", "搜索任务", "任务状态", "任务分组"] {
+            let entry = SettingsSearchEntry.matches(term).first
+            XCTAssertEqual(entry?.target, .tool(.runner), term)
+            XCTAssertEqual(entry?.action, .runnerDashboard, term)
+            XCTAssertEqual(entry?.title, "任务搜索", term)
+        }
+        XCTAssertEqual(SettingsSearchEntry.matches("按语言查找应用").first?.target, .tool(.appLanguage))
+        XCTAssertEqual(SettingsSearchEntry.matches("项目关联对比").first?.target, .tool(.projects))
         XCTAssertEqual(SettingsSearchEntry.matches("绑定 Python 环境").first?.action, .runnerDashboard)
         XCTAssertEqual(SettingsSearchEntry.matches("自定义总览").first?.action, .overviewLayout)
         XCTAssertEqual(SettingsSearchEntry.matches("覆盖或删除前保护本地文件").first?.page, .fileSync)

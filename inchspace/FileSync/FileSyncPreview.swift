@@ -8,8 +8,15 @@ struct FileSyncPreviewRequest: Identifiable {
     let saved: FileSyncTask?
 
     func matches(_ current: FileSyncTask?, servers: [Server]) -> Bool {
-        task.serverID == server.id && current == saved && server.jumpHostID == nil &&
-        server.savedConnection(in: servers)?.credentialID == server.credentialID
+        guard task.serverID == server.id, current == saved, server.jumpHostID == nil,
+              let live = server.savedConnection(in: servers), live.credentialID == server.credentialID,
+              live.host.utf8.elementsEqual(server.host.utf8), live.user.utf8.elementsEqual(server.user.utf8),
+              live.port == server.port else { return false }
+        // String equality accepts canonically equivalent spellings. The remote
+        // filesystem and rsync patterns may treat those bytes as different names.
+        guard let current, let saved else { return true }
+        return current.remotePath.utf8.elementsEqual(saved.remotePath.utf8) &&
+            current.localPath.utf8.elementsEqual(saved.localPath.utf8) && current.excludes.utf8.elementsEqual(saved.excludes.utf8)
     }
 }
 
@@ -30,6 +37,7 @@ nonisolated struct FileSyncPreview: Sendable {
     private(set) var changes: [Change] = []
     private(set) var counts: [Kind: Int] = [:]
     private(set) var totalBytes: Int64 = 0
+    private(set) var hasSourceSizes = false
     private(set) var note: String?
     var count: Int { counts.values.reduce(0, +) }
 
@@ -138,7 +146,10 @@ nonisolated struct FileSyncPreview: Sendable {
     private mutating func add(_ kind: Kind, path: Substring, bytes: Int64?) throws {
         guard !path.isEmpty, totalBytes <= Int64.max - (bytes ?? 0) else { throw Self.invalid }
         counts[kind, default: 0] += 1
-        totalBytes += bytes ?? 0
+        if let bytes {
+            totalBytes += bytes
+            hasSourceSizes = true
+        }
         changes.append(Change(id: changes.count, kind: kind, path: String(path), bytes: bytes))
     }
 

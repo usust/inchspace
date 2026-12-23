@@ -17,14 +17,14 @@ final class TerminalAISecurityTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        XCTAssertEqual(TerminalAISettings(defaults: defaults).model, "")
+        XCTAssertEqual(TerminalTestSupport.makeSettings(defaults: defaults).model, "")
     }
 
     func testCreatingConversationDoesNotPublishControllerViewChange() {
         let suiteName = "TerminalAISecurityTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
-        let controller = TerminalAICopilotController(settings: TerminalAISettings(defaults: defaults))
+        let controller = TerminalAICopilotController(settings: TerminalTestSupport.makeSettings(defaults: defaults))
         var publishedChanges = 0
         let subscription = controller.objectWillChange.sink { publishedChanges += 1 }
 
@@ -67,7 +67,7 @@ final class TerminalAISecurityTests: XCTestCase {
         let name = "TerminalAISecurityTests.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
-        let controller = TerminalAICopilotController(settings: TerminalAISettings(defaults: defaults))
+        let controller = TerminalAICopilotController(settings: TerminalTestSupport.makeSettings(defaults: defaults))
         let id = UUID()
         controller.setPermission(.autoApproveSafe, sessionID: id)
         var ran: [String] = []

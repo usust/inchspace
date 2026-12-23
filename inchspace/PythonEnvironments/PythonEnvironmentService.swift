@@ -36,12 +36,14 @@ nonisolated enum PythonEnvironmentService {
         // Reads distribution metadata only; never imports installed distribution modules or requires pip.
         let script = """
         import importlib.metadata, json
-        packages = {}
+        # Different versions of the same distribution may be visible at once.
+        packages = set()
         for d in importlib.metadata.distributions():
             name = d.metadata.get('Name')
             if name:
-                packages[name] = {'name': name, 'version': d.version or ''}
-        print(json.dumps(sorted(packages.values(), key=lambda p: p['name'].casefold())))
+                packages.add((name, d.version or ''))
+        ordered = sorted(packages, key=lambda p: (p[0].casefold(), p[0], p[1]))
+        print(json.dumps([{'name': name, 'version': version} for name, version in ordered]))
         """
         let data = try await run(environment.pythonPath, arguments: ["-I", "-c", script], timeout: 30)
         do { return try JSONDecoder().decode([PythonInstalledPackage].self, from: data) }

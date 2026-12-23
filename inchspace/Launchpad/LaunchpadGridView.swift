@@ -287,6 +287,7 @@ struct LaunchpadGridView: View {
             return
         }
         let capacity = repository.library.layout.capacity
+        let opening = LaunchpadBatchOpen(entries)
         batch.run(ids: entries.map(\.id), title: action.title) { id in
             guard let entry = entry(withID: id) else { throw AppBatchSkip("入口已移动或移除") }
             switch action {
@@ -299,9 +300,8 @@ struct LaunchpadGridView: View {
                 guard case .item = entry, repository.group(withID: group) != nil else { throw AppBatchSkip("\(entry.displayName) 无法移入该分组") }
                 repository.moveItem(id, toGroup: group, category: category, capacity: capacity)
             case .open:
-                guard case let .item(item) = entry else { throw AppBatchSkip("\(entry.displayName) 是分组，请单独打开") }
-                do { _ = try await LaunchpadOpenService.open(item); repository.markOpened(itemID: id) }
-                catch { repository.markUnavailable(itemID: id); throw error }
+                guard case .item = entry else { throw AppBatchSkip("\(entry.displayName) 是分组，请单独打开") }
+                try await opening.run(id, in: repository) { _ = try await LaunchpadOpenService.open($0) }
             }
         } completion: { completed in
             selection.subtract(completed)

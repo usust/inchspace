@@ -5,7 +5,7 @@ import SwiftUI
 enum PetSize: String, CaseIterable {
     case small, medium, large
 
-    var title: String {
+    nonisolated var title: String {
         switch self {
         case .small: "小"
         case .medium: "中"

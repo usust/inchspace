@@ -166,8 +166,8 @@ struct SettingsView: View {
         if let tab = result.tab {
             selectedCategory = tab
             jump = result
-        } else if let page = result.page {
-            visibilityController.review(.tool(page), petQuery: result.petQuery, settingsAction: result.action)
+        } else if let target = result.target {
+            visibilityController.review(target, petQuery: result.petQuery, settingsAction: result.action)
         }
     }
 }

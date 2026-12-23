@@ -260,8 +260,9 @@ final class LaunchpadRepository: ObservableObject {
         guard interactiveSnapshot == nil else { throw RepositoryError.editInProgress }
         guard let original else { return }
         guard let current = item(withID: original.id) else { throw RepositoryError.itemNotFound }
-        // A settings import can reuse the ID while a lookup is pending. Layout and availability are independent.
+        // Import can reuse an ID. A successful open while repairing also verifies only the old URL.
         guard current.category == .website, case .website = current.target,
+              original.isAvailable || !current.isAvailable,
               current.target == original.target, current.name == original.name,
               current.iconReference == original.iconReference else { throw RepositoryError.websiteChanged }
     }

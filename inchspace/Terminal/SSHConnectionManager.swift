@@ -55,6 +55,7 @@ enum SSHConnectionManager {
     }
 
     static func prepare(server: Server, credential: SSHCredential?, jumpHost: Server?, forProbe: Bool = false,
+                        writeHelper: @MainActor (Data, URL, Data.WritingOptions) throws -> Void = { try $0.write(to: $1, options: $2) },
                         password: @MainActor (UUID) throws -> String) throws -> PreparedConnection {
         var server = server
         server.host = server.host.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -97,7 +98,7 @@ enum SSHConnectionManager {
                 let escaped = password.replacingOccurrences(of: "'", with: "'\\''")
                 let script = "#!/bin/sh\nprintf '%s\\n' '\(escaped)'\n"
                 do {
-                    try Data(script.utf8).write(to: url, options: [.atomic, .completeFileProtection])
+                    try writeHelper(Data(script.utf8), url, [.atomic, .completeFileProtection])
                     try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
                 } catch {
                     try? FileManager.default.removeItem(at: url)

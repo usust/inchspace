@@ -80,21 +80,44 @@ final class TerminalManager: ObservableObject {
                                 pythonEnvironment: environment, scriptCommand: scriptCommand)
     }
 
+    /// SFTP may return to an existing shell only when it already has the requested directory.
+    func connect(to server: Server, using manager: ServerManager, directory: SSHWorkingDirectory? = nil) {
+        if let directory, let session = runningSSHSession(for: server, in: manager.servers, directory: directory),
+           let pane = session.runningPane(in: directory) {
+            session.onReviewPane?(pane.id)
+            return
+        }
+        let jumpHost = server.jumpHostID.flatMap { id in manager.servers.first { $0.id == id } }
+        let reportFailure = manager.terminalFailureHandler(for: server)
+        guard server.jumpHostID == nil || jumpHost != nil else {
+            reportFailure?()
+            manager.presentedError = ServerPresentedError("找不到指定的跳板机，请检查服务器配置。")
+            return
+        }
+        let session = openRemoteSession(server: server, credential: manager.credential(for: server),
+                                        jumpHost: jumpHost, directory: directory?.path)
+        session.onSSHFailure = reportFailure
+        manager.recordTerminalConnection(server)
+    }
+
     @discardableResult
     func openRemoteSession(
         server: Server,
         credential: SSHCredential?,
-        jumpHost: Server?
+        jumpHost: Server?,
+        directory: String? = nil
     ) -> TerminalSession {
         let session = TerminalSession(
             title: server.name,
             kind: .ssh(serverID: server.id, endpoint: server.endpoint),
-            preferences: preferences
-        ) { _ in
+            preferences: preferences,
+            initialSSHDirectory: directory
+        ) { initialDirectory in
             try SSHConnectionManager.configuration(
                 server: server,
                 credential: credential,
-                jumpHost: jumpHost
+                jumpHost: jumpHost,
+                directory: initialDirectory
             )
         }
         launchConfigurations[session.id] = .ssh(server, credential, jumpHost: jumpHost)
@@ -121,11 +144,12 @@ final class TerminalManager: ObservableObject {
     }
 
     /// Reuse the selected login first, then the newest matching tab with a live pane.
-    func runningSSHSession(for server: Server, in servers: [Server]? = nil) -> TerminalSession? {
+    func runningSSHSession(for server: Server, in servers: [Server]? = nil,
+                           directory: SSHWorkingDirectory? = nil) -> TerminalSession? {
         let saved = servers ?? [server]
         guard server.savedConnection(in: saved) != nil else { return nil }
         func matches(_ session: TerminalSession) -> Bool {
-            session.isRunning && sftpServer(for: session, in: saved)?.id == server.id
+            sftpServer(for: session, in: saved)?.id == server.id && session.runningPane(in: directory) != nil
         }
         if let selectedSession, matches(selectedSession) { return selectedSession }
         return sessions.last(where: matches)

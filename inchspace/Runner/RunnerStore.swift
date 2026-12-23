@@ -4,6 +4,14 @@ import Darwin
 import Foundation
 import ServiceManagement
 
+/// The identity and display details of one process at launch, independent of later task edits.
+struct ProjectCommandRun: Identifiable, Equatable {
+    let id: UUID
+    let taskID: UUID
+    let name: String
+    let launchMode: RunnerLaunchMode
+}
+
 @MainActor
 final class RunnerStore: ObservableObject {
     weak var pythonStore: PythonEnvironmentStore?
@@ -340,14 +348,55 @@ final class RunnerStore: ObservableObject {
         try startApproved(id, matching: nil)
     }
 
-    private func startApproved(_ id: UUID, matching expected: RunnerApprovedDirectory?) throws {
+    func startForProject(_ task: RunnerTask, projectID: UUID) throws {
+        guard !terminating else { throw RunnerError.processFailed("应用正在退出，无法启动项目。") }
+        try startApproved(task.id, matching: nil, project: (projectID, task))
+    }
+
+    private func startApproved(_ id: UUID, matching expected: RunnerApprovedDirectory?,
+                               project: (id: UUID, task: RunnerTask)? = nil) throws {
         guard !isStopping(id) else { throw RunnerError.processFailed("任务正在停止或等待重启。") }
         guard processes[id] == nil else { throw RunnerError.processFailed("任务已在运行。") }
         let task = try uniqueTask(id)
-        try launch(task) { url in
+        if let project, task != project.task { throw ProjectError.changed }
+        try launch(task, projectID: project?.id) { url in
             let current = try RunnerApprovedDirectory(savedPath: task.workingDirectoryPath, resolvedURL: url)
             if let expected, current != expected { throw RunnerError.accessExpired }
         }
+    }
+
+    private func projectRun(_ taskID: UUID, for projectID: UUID) -> ProjectCommandRun? {
+        guard pendingRestarts[taskID] == nil, let project = processes[taskID]?.project,
+              project.id == projectID else { return nil }
+        return project.run
+    }
+
+    func hasProjectRun(_ projectID: UUID) -> Bool {
+        processes.keys.contains { projectRun($0, for: projectID) != nil }
+    }
+
+    func projectRuns(for projectID: UUID) -> [ProjectCommandRun] {
+        tasks.compactMap { projectRun($0.id, for: projectID) }
+    }
+
+    /// A manual restart detaches ownership, but its new background run can still depend on Docker at quit.
+    func hasPersistentRun(_ taskID: UUID) -> Bool {
+        if let restart = pendingRestarts[taskID], restart.task.launchMode != .temporary { return true }
+        guard let process = processes[taskID] else { return false }
+        return process.launchMode != .temporary && process.isRunning
+    }
+
+    /// Wait for the reviewed runs to leave the process table. A separate restart owns its replacement.
+    func stopProjectRuns(_ runs: [ProjectCommandRun], projectID: UUID, timeout: Duration = .seconds(7)) async -> Bool {
+        func current(_ run: ProjectCommandRun) -> Bool { projectRun(run.taskID, for: projectID) == run }
+        for run in runs where current(run) { requestTermination(run.taskID) }
+        let deadline = ContinuousClock.now + timeout
+        while runs.contains(where: current) {
+            guard ContinuousClock.now < deadline else { return false }
+            do { try await Task.sleep(until: min(.now + .milliseconds(25), deadline), clock: .continuous) }
+            catch { return false }
+        }
+        return true
     }
 
     private func uniqueTask(_ id: UUID) throws -> RunnerTask {
@@ -379,7 +428,7 @@ final class RunnerStore: ObservableObject {
         return environment
     }
 
-    private func launch(_ task: RunnerTask, verifyDirectory: (URL) throws -> Void = { _ in }) throws {
+    private func launch(_ task: RunnerTask, projectID: UUID? = nil, verifyDirectory: (URL) throws -> Void = { _ in }) throws {
         try validateLaunch(task)
         let id = task.id
         busyPortByTask[id] = nil
@@ -427,7 +476,8 @@ final class RunnerStore: ObservableObject {
 
             let managed = ManagedRunnerProcess(
                 process: process,
-                launchMode: task.launchMode,
+                task: task,
+                projectID: projectID,
                 outputPipe: outputPipe,
                 errorPipe: errorPipe,
                 securityScopedURL: hasAccess ? directoryURL : nil
@@ -847,6 +897,7 @@ struct RunnerPresentedError: Identifiable {
 private final class ManagedRunnerProcess: @unchecked Sendable {
     let process: Process
     let launchMode: RunnerLaunchMode
+    let project: (id: UUID, run: ProjectCommandRun)?
     var tail: RunnerOutputTail?
     var group: OwnedProcessGroup?
     let outputPipe: Pipe
@@ -857,9 +908,10 @@ private final class ManagedRunnerProcess: @unchecked Sendable {
     var terminationTask: Task<Void, Never>?
     var stopRequested = false
 
-    init(process: Process, launchMode: RunnerLaunchMode, outputPipe: Pipe, errorPipe: Pipe, securityScopedURL: URL?) {
+    init(process: Process, task: RunnerTask, projectID: UUID?, outputPipe: Pipe, errorPipe: Pipe, securityScopedURL: URL?) {
         self.process = process
-        self.launchMode = launchMode
+        launchMode = task.launchMode
+        project = projectID.map { ($0, ProjectCommandRun(id: UUID(), taskID: task.id, name: task.name, launchMode: task.launchMode)) }
         self.outputPipe = outputPipe
         self.errorPipe = errorPipe
         self.securityScopedURL = securityScopedURL

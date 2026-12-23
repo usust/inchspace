@@ -192,6 +192,95 @@ final class RemoteFileWorkspaceTests: XCTestCase {
         XCTAssertEqual(workspace.tabs.count, 2)
     }
 
+    func testSSHDirectoryUsesRemoteHomeAfterTrustAndOnTabReuse() async throws {
+        let (workspace, manager) = try makeWorkspace([first], trusted: false)
+        defer { workspace.disconnectAll() }
+        let project = remote.appending(path: "项目 文件")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        let tab = workspace.active
+        workspace.open(first, in: manager, directory: "~")
+        try await wait { tab.pendingTrust != nil }
+        let trust = try XCTUnwrap(tab.pendingTrust)
+        workspace.open(first, in: manager, directory: "~/项目 文件")
+        tab.trustAndConnect(trust, server: first, credential: nil)
+        try await wait { tab.connectionState == .connected && !tab.isRemoteLoading }
+        XCTAssertNil(tab.presentedError)
+        XCTAssertEqual(tab.sshDirectory?.home, remote.path)
+        XCTAssertEqual(tab.remotePath, project.path)
+
+        let generation = tab.connectionGeneration
+        workspace.open(first, in: manager, directory: "~")
+        try await wait { tab.remotePath == self.remote.path }
+        workspace.open(first, in: manager, directory: "~/项目 文件")
+        try await wait { tab.remotePath == project.path }
+        XCTAssertEqual(tab.localPath, local.path)
+        XCTAssertEqual(tab.connectionGeneration, generation)
+        XCTAssertEqual(workspace.tabs.count, 1)
+        tab.disconnect()
+        XCTAssertNil(tab.sshDirectory)
+    }
+
+    func testSSHRequestForDisplayedDirectorySupersedesPendingNavigation() async throws {
+        let (workspace, manager) = try makeWorkspace([first])
+        defer { workspace.disconnectAll() }
+        let project = remote.appending(path: "project")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        workspace.open(first, in: manager)
+        let tab = workspace.active
+        try await wait { tab.remoteItems.count == 1 }
+        tab.selectedRemoteIDs = [project.path]
+        workspace.open(first, in: manager, directory: project.path)
+        XCTAssertTrue(tab.isRemoteLoading)
+        XCTAssertNil(tab.sshDirectory)
+        workspace.open(first, in: manager, directory: "~")
+        try await wait { !tab.isRemoteLoading }
+        XCTAssertEqual(tab.remotePath, remote.path)
+        XCTAssertEqual(tab.selectedRemoteIDs, [project.path])
+        XCTAssertNil(tab.presentedError)
+    }
+
+    func testReturningFromSFTPFindsMatchingSplitOrStartsInDisplayedDirectory() async throws {
+        let (workspace, servers) = try makeWorkspace([first, second])
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: root.lastPathComponent))
+        let terminals = TerminalTestSupport.makeManager(preferences: TerminalPreferences(defaults: defaults), testCase: self)
+        defer { workspace.disconnectAll(); terminals.sessions.forEach(terminals.close) }
+        let project = remote.appending(path: "project")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        let session = terminals.openRemoteSession(server: first, credential: nil, jumpHost: nil)
+        let target = session.activePane
+        target.terminalView.startProcess(executable: "/bin/cat")
+        target.terminalView.feed(text: "dev@host:~/project$ ")
+        session.split(.vertical)
+        let other = session.activePane
+        other.terminalView.startProcess(executable: "/bin/cat")
+        other.terminalView.feed(text: "dev@host:/opt$ echo unfinished")
+        session.toggleMaximize(other.id)
+        let wrongServer = terminals.openRemoteSession(server: second, credential: nil, jumpHost: nil)
+        wrongServer.terminalView.startProcess(executable: "/bin/cat")
+        wrongServer.terminalView.feed(text: "dev@host:~/project$ ")
+
+        workspace.open(first, in: servers, directory: target.sftpDirectory)
+        let tab = workspace.active
+        try await wait { tab.remotePath == project.path }
+        let current = try XCTUnwrap(tab.currentServer(in: servers))
+        terminals.connect(to: current, using: servers, directory: try XCTUnwrap(tab.sshDirectory))
+        XCTAssertTrue(terminals.selectedSession === session)
+        XCTAssertTrue(session.activePane === target)
+        XCTAssertNil(session.maximizedPaneID)
+        XCTAssertEqual(terminals.sessions.count, 2)
+        XCTAssertTrue(servers.history.isEmpty)
+
+        await tab.navigateRemote(to: remote.path)
+        terminals.connect(to: current, using: servers, directory: try XCTUnwrap(tab.sshDirectory))
+        let newLogin = try XCTUnwrap(terminals.selectedSession)
+        XCTAssertEqual(terminals.sessions.count, 3)
+        XCTAssertEqual(newLogin.activePane.initialSSHDirectory, remote.path)
+        XCTAssertEqual(terminals.sftpServer(for: newLogin, in: servers.servers), current)
+        XCTAssertEqual(servers.history.map(\.serverID), [first.id])
+        XCTAssertEqual(target.sftpDirectory, "~/project")
+        XCTAssertEqual(other.sftpDirectory, "/opt")
+    }
+
     func testBackgroundUploadRefreshesOnlyItsOwnDirectoryAndSharedDownloadUpdatesLocalPane() async throws {
         let (workspace, manager) = try makeWorkspace([first, second])
         defer { workspace.disconnectAll() }

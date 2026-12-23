@@ -1,40 +1,8 @@
-# 寸空间桌面宠物开发提示词
-
-在寸空间现有的 macOS 应用中新增「桌面宠物」工具，放入「全部工具 → 效率」，接入全局搜索和收藏。交互参考 Codex 宠物。选用 GitHub 或其他公开渠道中明确允许修改和分发的原创动画素材，记录作者、来源和许可证，随应用打包，离线可用。
-
-宠物默认关闭。用户可在工具页预览、开启或收起宠物，调整大小、重置位置。开启后以透明、无边框、不抢焦点的悬浮窗显示，支持拖动、轻量待机动画和点击回应。记住开关、大小和位置，适配多显示器和系统「减少动态效果」设置。
-
-通过 Core Audio 读取并监听 Mac 当前默认媒体输出。使用耳机时，让宠物戴上贴合头部的耳机。使用扬声器时，在它身旁放一只小音箱。切换输出或插拔设备后自动更新。工具页和悬停提示展示真实设备名。设备类型无法确认时采用中性外观，允许用户为该设备指定正确的装饰。预览两种造型时保持真实输出不变。
-
-只读取输出设备信息，不录音、不修改音量或切换设备。即使暂停播放，也显示当前声音会从哪里输出。关闭宠物并离开工具页后停止监听和动画。补充设备判断、状态切换、偏好恢复和导航测试，构建项目并检查两种造型的实际渲染效果。
-
-识别以系统默认媒体输出为准。单独指定了输出的播放器可能使用其他设备。
-
-## 提醒与互动
-
-下载完成、截图处理、剪贴板识别及其他独立开关见[桌面宠物提醒与互动](DesktopPetAlerts.md)。
-
-## 新邮件提醒
-
-在「桌面宠物」中选择「放到桌面」，打开「新邮件提醒」。首次使用时，允许寸空间控制 Mac 自带的「邮件」App。若曾拒绝授权，可前往「系统设置 → 隐私与安全性 → 自动化」重新允许。提醒默认关闭，收起宠物时暂停，重新放到桌面时沿用开关设置。
-
-保持「邮件」在后台运行即可。宠物会检查所有账户的收件箱，包括已添加到「邮件」的 iCloud 和 Outlook 账户。只提醒本次启用后收到的未读邮件，时间取决于「邮件」的同步进度。通常每 8 秒查看一次未读数量，即使数量没变，也会约每分钟核对一次近期邮件。
-
-![模拟邮件的桌宠气泡](../Design/DesktopPet/Mail.png)
-
-- 点「知道了」或等待设定的停留时间（默认 8 秒），气泡消失，邮件保持未读。
-- 点「阅读」，「邮件」会打开对应的单封邮件。
-- 点「删除」，将这封邮件移到所属账户的废纸篓。无法确认目标时会保留邮件并提示。
-
-气泡使用账户名称、发件人和主题，不读取正文或附件。寸空间仅保存提醒开关，邮件标识和显示文字仅在内存中使用。同一账户的多封邮件默认合并。可在「通用」关闭按账户合并。超过 16 封待处理邮件时始终汇总为一条，摘要只能关闭或打开「邮件」。鼠标悬停时暂停计时，使用寸空间截图翻译时暂停展示。开启「隐私模式」后只显示图标和关闭按钮。
-
-## 扩充角色库的补充提示词
-
-扩充寸空间的桌面宠物库，优先收录不同画风的原创二次元美少女，再加入机器人和动物。只使用公开授权允许修改、分发的动画，记录作者、原图和许可。选择页按类型筛选，点击角色即可预览动作和声音装饰。为每个角色校准耳机与音箱位置，保留原有宠物、默认选择和设备偏好。素材离线可用，验证小尺寸、浅色和深色显示，并提供动画预览。
+# 桌面宠物素材与图集打包
 
 ## 收录的角色与原图
 
-铃音是寸空间的原创音乐系角色，使用内置 imagegen 工具绘制。参见[铃音的图集、制作参数与提示词](../Design/DesktopPet/Lingyin.md)。下表链接到第三方图集和许可。应用随附[作者署名、修改说明和许可全文](../../inchspace/DesktopPet/DesktopPetLicenses.txt)。
+铃音是寸空间的原创音乐系角色，使用内置 imagegen 工具绘制。参见[铃音的图集与制作参数](../Design/DesktopPet/Lingyin.md)。下表链接到第三方图集和许可。应用随附[作者署名、修改说明和许可全文](../../inchspace/DesktopPet/DesktopPetLicenses.txt)。
 
 ### 二次元
 
@@ -69,7 +37,7 @@
 | 白狐 | Kwangnam Yu (phykn) [Woogi](https://github.com/phykn/woogi/blob/02c45e8df785c7a349633d7f408bb8758392e667/pets/woogi/spritesheet.png) | [MIT](https://github.com/phykn/woogi/blob/02c45e8df785c7a349633d7f408bb8758392e667/LICENSE) | `PetWoogi.dataset` |
 | 小花粉 | Jose Oteros [Polín](https://github.com/Oteros/polin-codex-pet/blob/21793d87b80cad94bece37bbab56f1c8a0a95187/dist/polin/spritesheet.webp) | [CC0 1.0](https://github.com/Oteros/polin-codex-pet/blob/21793d87b80cad94bece37bbab56f1c8a0a95187/LICENSE) | `PetPolin.dataset` |
 
-### 图集处理
+## 图集处理
 
 第三方角色从原图第一行取前 6 帧待机、第四行取前 4 帧打招呼，小瑞会挥动天线。佳佳改用第五行的比心动作。应用按角色调整缩放比例和播放节奏，用 SwiftUI 叠加耳机或音箱。设备偏好保存在本机，按输出设备和端口区分。
 
@@ -84,7 +52,7 @@ swift Support/Scripts/pack-pet.swift Reachy reachy.webp Reachy.png Support/Desig
 swift Support/Scripts/pack-pet.swift Nyako nyako-shigure.webp Nyako.png Support/Design/DesktopPet/NyakoRest.png
 ```
 
-### 摇摆与换帧
+## 摇摆与换帧
 
 每个角色复用裁好的 `CGImage`。换帧时同时替换角色、配饰和前景手部蒙版，在图片外层对旋转、升降与投影做缓动。动作按站立 → 屈膝 → 坐下 → 前倾 → 趴下 → 睡觉衔接。中途改选姿势时，从当前帧沿同一路径前进或返回。入睡前停顿约 320 毫秒，醒来时先睁眼约 180 毫秒，实际时长受性格影响。桌面散步根据显示刷新时间计算位置，拖动、隐藏或休息时立即停下。
 
@@ -92,14 +60,10 @@ swift Support/Scripts/pack-pet.swift Nyako nyako-shigure.webp Nyako.png Support/
 
 对照图取自本机透明窗口内的 SwiftUI 呈现层。每个动作持续 2.4 秒，按每秒 60 次采样。测试时关闭装饰，并在固定时间触发伸懒腰。两个角色图层的不透明度同时超过 1% 就计为一次重叠。这个办法能检查应用内部的混帧，无法测量显示器自身的拖影。
 
-### OpenGameArt 备选素材
-
-SouLike 的[橙发兔耳少女](https://opengameart.org/content/chibi-usagi-girl)和 pzUH 的[红发青裙女孩](https://opengameart.org/content/cute-girl-free-sprites)提供待机、跳跃等动作，缺少独立挥手动画。kotnaszynce 的[粉发棒球帽女孩](https://opengameart.org/content/animated-cute-thank-u-sign)是半身举牌动画。这三套需要另行适配点击回应，本次未打包。
-
 ## 装饰预览
 
-桌面上一次只显示用户选择的一只宠物。早期示例展示了小白和小花粉的两种声音装饰。
+桌面上一次只显示选中的一只宠物。耳机和音箱装饰跟随 Mac 的默认媒体输出。预览装饰不会切换输出设备，也不会更改音量。
 
-![早期示例中的小白和小花粉](../Design/DesktopPet/AudioOutput.gif)
+![小白和小花粉的耳机与音箱装饰](../Design/DesktopPet/AudioOutput.gif)
 
-![扩充后的桌面宠物库与声音装饰](../Design/DesktopPet/Gallery.gif)
+![桌面宠物库与声音装饰](../Design/DesktopPet/Gallery.gif)

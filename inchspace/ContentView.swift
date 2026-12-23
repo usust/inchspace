@@ -214,23 +214,13 @@ struct ContentView: View {
         }
     }
 
-    private func openSSH(_ server: Server) {
-        guard let server = server.savedConnection(in: serverManager.servers) else { return }
-        guard terminalManager.runningSSHSession(for: server, in: serverManager.servers) != nil else {
-            serverManager.connect(to: server)
-            return
-        }
-        WorkspaceRoute.request(.terminal) { [terminalManager, serverManager] in
-            guard let current = server.savedConnection(in: serverManager.servers) else { return }
-            guard let session = terminalManager.runningSSHSession(for: current, in: serverManager.servers) else {
-                serverManager.connect(to: current)
-                return
-            }
-            if session.activePane.isRunning {
-                terminalManager.select(session.id)
-            } else if let pane = session.panes.last(where: \.isRunning) {
-                session.onReviewPane?(pane.id)
-            }
+    private func openSSH(_ tab: RemoteFileViewModel) {
+        guard tab === remoteFiles.active, let directory = tab.sshDirectory else { return }
+        let generation = tab.connectionGeneration
+        WorkspaceRoute.request(.terminal) { [terminalManager, serverManager, weak tab] in
+            guard let tab, tab.connectionGeneration == generation,
+                  let current = tab.currentServer(in: serverManager) else { return }
+            terminalManager.connect(to: current, using: serverManager, directory: directory)
         }
     }
 
@@ -242,23 +232,7 @@ struct ContentView: View {
                 // A deferred navigation can outlive an edited or deleted server. Quick connections have no saved entry.
                 let current = server.savedConnection(in: serverManager.servers)
                 guard !isSaved || current != nil else { return }
-                let server = current ?? server
-                let jumpHost = server.jumpHostID.flatMap { id in
-                    serverManager.servers.first { $0.id == id }
-                }
-                let reportFailure = serverManager.terminalFailureHandler(for: server)
-                guard server.jumpHostID == nil || jumpHost != nil else {
-                    reportFailure?()
-                    serverManager.presentedError = ServerPresentedError("找不到指定的跳板机，请检查服务器配置。")
-                    return
-                }
-                let session = terminalManager.openRemoteSession(
-                    server: server,
-                    credential: serverManager.credential(for: server),
-                    jumpHost: jumpHost
-                )
-                session.onSSHFailure = reportFailure
-                serverManager.recordTerminalConnection(server)
+                terminalManager.connect(to: current ?? server, using: serverManager)
             }
         }
     }

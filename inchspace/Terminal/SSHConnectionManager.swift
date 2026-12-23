@@ -39,14 +39,25 @@ enum SSHConnectionManager {
     static func configuration(
         server: Server,
         credential: SSHCredential?,
-        jumpHost: Server?
+        jumpHost: Server?,
+        directory: String? = nil
     ) throws -> TerminalProcessConfiguration {
+        if let directory, !directory.hasPrefix("/") || directory.rangeOfCharacter(from: .controlCharacters) != nil {
+            throw SSHConnectionPreparationError.invalidDirectory
+        }
         let connection = try prepare(server: server, credential: credential, jumpHost: jumpHost) {
             try RunnerServerCredentialStore.password(for: $0)
         }
+        var arguments = connection.arguments
+        if let directory {
+            // Request a PTY for the remote command. The shell only starts after cd
+            // succeeds, without typing anything into an existing login or password prompt.
+            arguments.insert("-t", at: 0)
+            arguments.append("cd \(FileSyncTask.shellQuote(directory)) && exec \"$SHELL\" -l")
+        }
         return TerminalProcessConfiguration(
             executable: "/usr/bin/ssh",
-            arguments: connection.arguments,
+            arguments: arguments,
             environment: connection.environment.map { "\($0.key)=\($0.value)" }.sorted(),
             execName: "ssh",
             currentDirectory: FileManager.default.homeDirectoryForCurrentUser.path,
@@ -137,10 +148,12 @@ enum SSHConnectionManager {
 
 private enum SSHConnectionPreparationError: LocalizedError {
     case missingKey
+    case invalidDirectory
 
     var errorDescription: String? {
         switch self {
         case .missingKey: "该服务器没有可用的 SSH 私钥。"
+        case .invalidDirectory: "无法打开此 SSH 目录，请选择不含控制字符的远程绝对路径。"
         }
     }
 }

@@ -30,8 +30,17 @@ struct WorkspaceProject: Identifiable, Codable, Equatable {
     var pinned = false
     var resources: [ProjectReference] = []
     var startup: Set<ProjectReference> = []
+    // Local prerequisites run before the numbered shortcuts and commands.
+    var dockerContainers: [String] = []
 
     var orderedStartup: [ProjectReference] { resources.filter(startup.contains) }
+    var hasStartup: Bool { !startup.isEmpty || !dockerContainers.isEmpty }
+
+    var resourceSummary: String {
+        guard !dockerContainers.isEmpty else { return "\(resources.count) 项资源" }
+        let containers = "\(dockerContainers.count) 个容器"
+        return resources.isEmpty ? containers : "\(resources.count) 项资源 · " + containers
+    }
 
     /// Reuse references (including ones that need repair) in their original order.
     /// The new project has its own identity, pin and launch choices.
@@ -85,7 +94,20 @@ struct WorkspaceProject: Identifiable, Codable, Equatable {
 
     var isValid: Bool {
         !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        Set(dockerContainers).count == dockerContainers.count && dockerContainers.allSatisfy(ProjectDockerContainer.isValidName) &&
         Set(resources).count == resources.count && startup.isSubset(of: resources) && startup.allSatisfy(\.launchable)
+    }
+}
+
+extension WorkspaceProject {
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        id = try fields.decode(UUID.self, forKey: .id)
+        name = try fields.decode(String.self, forKey: .name)
+        pinned = try fields.decode(Bool.self, forKey: .pinned)
+        resources = try fields.decode([ProjectReference].self, forKey: .resources)
+        startup = try fields.decode(Set<ProjectReference>.self, forKey: .startup)
+        dockerContainers = try fields.decodeIfPresent([String].self, forKey: .dockerContainers) ?? []
     }
 }
 
@@ -96,11 +118,21 @@ final class ProjectStore: ObservableObject {
     @Published var selectedID: UUID?
     @Published var notice: String?
     @Published private(set) var launching: UUID?
+    @Published private(set) var closing: UUID?
     @Published private(set) var launchProgress: String?
     @Published private(set) var stopping = false
+    @Published private var terminating = false
+    private let runner: RunnerStore?
+    private let docker: ProjectDockerManager
     private let url: URL
 
-    init(url: URL? = nil) {
+    var isBusy: Bool { launching != nil || closing != nil || terminating }
+    var dockerClient: any ProjectDockerClient { docker.client }
+
+    init(url: URL? = nil, runner: RunnerStore? = nil, dockerClient: any ProjectDockerClient = LocalProjectDockerClient(),
+         readinessTimeout: Duration = .seconds(60)) {
+        self.runner = runner
+        docker = ProjectDockerManager(client: dockerClient, readinessTimeout: readinessTimeout)
         self.url = url ?? URL.applicationSupportDirectory.appending(path: "vip.lylab.inchspace/projects.json")
         guard FileManager.default.fileExists(atPath: self.url.path) else { return }
         do {
@@ -121,19 +153,24 @@ final class ProjectStore: ObservableObject {
         project.name = project.name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard project.isValid else { throw ProjectError.invalid }
         var next = projects
-        if let index = next.firstIndex(where: { $0.id == project.id }) { next[index] = project }
-        else { next.append(project) }
+        if let index = next.firstIndex(where: { $0.id == project.id }) {
+            let old = next[index]
+            if (old.dockerContainers != project.dockerContainers || old.orderedStartup != project.orderedStartup),
+               isRunning(project.id) { throw ProjectError.running }
+            next[index] = project
+        } else { next.append(project) }
         try persist(next)
         selectedID = project.id
     }
 
     func remove(_ id: UUID) throws {
+        guard !isRunning(id) else { throw ProjectError.running }
         try persist(projects.filter { $0.id != id })
         if selectedID == id { selectedID = projects.first?.id }
     }
 
     private func persist(_ value: [WorkspaceProject]) throws {
-        guard !loadFailed, launching == nil else { throw ProjectError.invalid }
+        guard !loadFailed, !isBusy else { throw ProjectError.invalid }
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try PrivateFile.writeAtomically(JSONEncoder().encode(value), to: url)
         projects = value
@@ -146,7 +183,7 @@ final class ProjectStore: ObservableObject {
             return self.projects.map { project in
                 let suffix = names[project.id].map { String($0.dropFirst(project.name.count)) } ?? ""
                 return WorkspaceEntry(id: .project(project.id), title: project.name,
-                                      subtitle: "项目\(suffix) · \(project.resources.count) 项资源")
+                                      subtitle: "项目\(suffix) · \(project.resourceSummary)")
             } +
             python.environments.map { WorkspaceEntry(id: .python($0.id), title: $0.name, subtitle: "Python 环境") }
         }, isValid: { target in
@@ -167,50 +204,153 @@ final class ProjectStore: ObservableObject {
         }, selectedProjectID: { self.selectedID })
     }
 
-    /// Resolve both before starting and after every suspension. Changed commands require a fresh review.
+    func isRunning(_ id: UUID) -> Bool {
+        docker.hasSession(id) || runner?.hasProjectRun(id) == true
+    }
+
+    func stopPlan(for project: WorkspaceProject) -> ProjectStopPlan? {
+        guard projects.contains(project), isRunning(project.id) else { return nil }
+        return ProjectStopPlan(project: project, runs: runner?.projectRuns(for: project.id) ?? [],
+                               containers: docker.stopPlan(for: project.id))
+    }
+
+    /// Resolve before Docker and again after each suspension. Never revalidate tasks we already launched.
     func launch(_ plan: ProjectLaunchPlan, resolve: (ProjectReference) -> ProjectAction?,
                 perform: (ProjectAction) async throws -> Void) async {
-        guard launching == nil else { return }
-        launching = plan.project.id
+        guard !isBusy, !isRunning(plan.id) else { return }
+        launching = plan.id
         stopping = false
         notice = nil
         defer { launching = nil; launchProgress = nil; stopping = false }
         var completed = 0
+        var startedCommand = false
+        let project = plan.project
+        let progress = { (text: String) in self.launchProgress = text }
+        func check() throws {
+            try Task.checkCancellation()
+            guard !stopping, selectedID == plan.id, !terminating else { throw CancellationError() }
+        }
+        func validatePending() throws {
+            try check()
+            for pending in plan.actions[completed...] {
+                guard resolve(pending.reference) == pending.action else { throw ProjectError.changed }
+            }
+        }
         do {
-            guard projects.contains(plan.project) else { throw ProjectError.changed }
-            for (index, entry) in plan.actions.enumerated() {
-                if index > 0 { await Task.yield() }
-                try Task.checkCancellation()
-                guard !stopping, selectedID == plan.project.id else { throw CancellationError() }
-                // Earlier operations may have suspended while another tool changed a later target.
-                // Revalidate the remaining batch without rechecking tasks we already started.
-                for pending in plan.actions[index...] {
-                    guard resolve(pending.reference) == pending.action else { throw ProjectError.changed }
-                }
-                launchProgress = "正在启动 \(index + 1)/\(plan.actions.count) · \(entry.action.name)"
+            guard projects.contains(project) else { throw ProjectError.changed }
+            if !project.dockerContainers.isEmpty {
+                try validatePending()
+                try await docker.prepare(project, check: check, progress: progress)
+                try check()
+            }
+            for entry in plan.actions {
+                if completed > 0 { await Task.yield() }
+                try validatePending()
+                launchProgress = "正在启动 \(completed + 1)/\(plan.actions.count) · \(entry.action.name)"
                 try await perform(entry.action)
+                if case .run = entry.action { startedCommand = true }
                 completed += 1
             }
-            notice = "“\(plan.project.name)”已启动 \(completed) 项。"
-        } catch is CancellationError {
-            notice = "“\(plan.project.name)”已启动 \(completed)/\(plan.actions.count) 项，已取消后续启动。"
+            if project.dockerContainers.isEmpty { notice = "“\(project.name)”已启动 \(completed) 项。" }
+            else {
+                let actions = completed == 0 ? "" : "，已启动 \(completed) 项"
+                notice = "“\(project.name)”的 \(project.dockerContainers.count) 个容器已就绪\(actions)。"
+            }
         } catch {
-            notice = "“\(plan.project.name)”已启动 \(completed)/\(plan.actions.count) 项，后续操作已停止。\(error.localizedDescription)"
+            let count = plan.actions.isEmpty ? "" : "已启动 \(completed)/\(plan.actions.count) 项，"
+            let reason = error is CancellationError ? "已取消后续启动。" : "后续操作已停止。\(error.localizedDescription)"
+            var message = "“\(project.name)”" + count + reason
+            if !startedCommand, docker.hasSession(plan.id) {
+                stopping = true
+                // Switching pages cancels the launch task. Cleanup must still reach Docker.
+                let cleanup = await Task { await docker.release(plan.id, progress: progress) }.value
+                message += cleanup.message
+            } else if startedCommand, isRunning(plan.id) {
+                message += "可点「停止项目」结束已启动的服务。"
+            }
+            notice = message
         }
     }
 
     func stopLaunching() {
         if launching != nil { stopping = true }
     }
+
+    func stop(_ plan: ProjectStopPlan) async {
+        guard !isBusy else { return }
+        guard stopPlan(for: plan.project) == plan else {
+            notice = "项目的运行状态已变更，请重新核对后停止。"
+            return
+        }
+        closing = plan.id
+        notice = nil
+        defer { closing = nil; launchProgress = nil }
+        if let runner, !plan.runs.isEmpty {
+            launchProgress = "正在停止“\(plan.project.name)”的命令任务…"
+            guard await runner.stopProjectRuns(plan.runs, projectID: plan.id) else {
+                notice = "“\(plan.project.name)”的命令尚未全部退出。已保留容器，请稍后重试「停止项目」。"
+                return
+            }
+        }
+        let result = await docker.release(plan.id) { self.launchProgress = $0 }
+        let summary = result.failed.isEmpty ? "已停止项目“\(plan.project.name)”。" : "“\(plan.project.name)”尚未完全停止。"
+        notice = summary + result.message
+    }
+
+    var terminationNotice: String? {
+        if launching != nil || closing != nil { return "项目正在启停，退出时会取消后续启动并清理项目容器。" }
+        guard docker.hasManagedContainers else { return nil }
+        return "将停止项目启动的 Docker 容器，仍有后台或登录任务在运行的项目会保留容器。"
+    }
+
+    func beginTermination() {
+        terminating = true
+        stopLaunching()
+    }
+
+    /// Called after RunnerStore has stopped temporary tasks. Live persistent runs retain their dependencies.
+    func finishTermination(timeout: Duration = .seconds(20)) async -> [String] {
+        let deadline = ContinuousClock.now + timeout
+        while launching != nil || closing != nil {
+            guard .now < deadline, !Task.isCancelled else { return ["项目启停尚未完成，请在 Docker 中检查容器状态。"] }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        var issues: [String] = []
+        for id in docker.projectIDs {
+            if let runner, let project = projects.first(where: { $0.id == id }) {
+                if project.startup.contains(where: { $0.kind == .task && runner.hasPersistentRun($0.objectID) }) { continue }
+                if !runner.projectRuns(for: id).isEmpty {
+                    issues.append("“\(project.name)”的命令尚未退出，已保留容器。")
+                    continue
+                }
+            }
+            // Bound the entire quit path even if Docker disconnects with many outstanding containers.
+            guard ContinuousClock.now < deadline, !Task.isCancelled else {
+                issues.append("清理项目容器超时，请在 Docker 中检查容器状态。")
+                break
+            }
+            let release = Task { await docker.release(id) { self.launchProgress = $0 } }
+            let timer = Task {
+                do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+                release.cancel()
+            }
+            let result = await release.value
+            timer.cancel()
+            if !result.failed.isEmpty { issues.append("未能停止容器 \(result.failed.joined(separator: "、"))。") }
+        }
+        launchProgress = nil
+        return issues
+    }
 }
 
 enum ProjectError: LocalizedError {
-    case invalid, unavailable, changed
+    case invalid, unavailable, changed, running
     var errorDescription: String? {
         switch self {
         case .invalid: "请检查项目名称和关联资源。"
         case .unavailable: "启动项已失效、正在运行或已暂停。请检查项目的启动项。"
         case .changed: "启动项已变更，请重新检查后启动。"
+        case .running: "项目正在运行。请先停止项目，再更改启动设置或删除项目。"
         }
     }
 }
@@ -295,7 +435,7 @@ struct ProjectLaunchPlan: Identifiable, Equatable {
     var id: UUID { project.id }
 
     init(project: WorkspaceProject, resolve: (ProjectReference) -> ProjectAction?) throws {
-        guard project.isValid, !project.startup.isEmpty else { throw ProjectError.invalid }
+        guard project.isValid, project.hasStartup else { throw ProjectError.invalid }
         self.project = project
         actions = try project.orderedStartup.map { ref in
             guard let action = resolve(ref), action.reference == ref else { throw ProjectError.unavailable }

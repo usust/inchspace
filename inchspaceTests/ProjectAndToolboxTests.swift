@@ -39,6 +39,28 @@ final class ProjectAndToolboxTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: url), bytes)
     }
 
+    func testLegacyProjectsAndDockerNamesRoundTripWithoutRuntimeState() throws {
+        let url = try storage(), id = UUID()
+        let old = #"[{"id":"\#(id)","name":"API","resources":[],"startup":[],"pinned":false}]"#
+        try Data(old.utf8).write(to: url)
+        let store = ProjectStore(url: url)
+        var project = try XCTUnwrap(store.projects.first)
+        XCTAssertEqual(project, WorkspaceProject(id: id, name: "API"))
+        for names in [["--all"], ["db", "db"], ["db cache"]] {
+            project.dockerContainers = names
+            XCTAssertThrowsError(try store.save(project))
+        }
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), old)
+        project.dockerContainers = ["dev-redis", "database_1"]
+        try store.save(project)
+        XCTAssertEqual(ProjectStore(url: url).projects, [project])
+        XCTAssertFalse(project.templateDraft(among: store.projects).hasStartup)
+        let rows = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [[String: Any]])
+        XCTAssertEqual(Set(rows[0].keys), ["id", "name", "resources", "startup", "pinned", "dockerContainers"])
+        XCTAssertEqual(rows[0]["dockerContainers"] as? [String], project.dockerContainers)
+        for query in ["Docker", "容器", "停止项目"] { XCTAssertTrue(SidebarDestination.projects.matches(query)) }
+    }
+
     func testProjectRechecksActionsAndStopsOnChange() async throws {
         let url = try storage(), store = ProjectStore(url: url)
         let a = ProjectReference(kind: .shortcut, objectID: UUID()), b = ProjectReference(kind: .task, objectID: UUID())

@@ -94,7 +94,7 @@ struct TerminalView: WorkspacePage {
             AppCommand("重命名终端标签…") { rename(session) }
             AppCommand(session.isTabPinned ? "取消固定终端标签" : "固定终端标签") { session.isTabPinned.toggle() }
             if let server = manager.sftpServer(for: session, in: serverManager.servers) {
-                AppCommand("打开 SFTP 文件 · \(server.name)") { openSFTP(server, session.workingDirectory) }
+                AppCommand("打开 SFTP 文件 · \(server.name)") { openFiles(for: session) }
             }
             AppCommand("查找终端历史", key: "f") { session.showSearch() }
             AppCommand("显示或隐藏 AI 助手", key: "i", modifiers: [.command, .option]) { copilot.isSidebarVisible.toggle() }
@@ -148,10 +148,10 @@ struct TerminalView: WorkspacePage {
             if session.kind.isRemote {
                 let server = manager.sftpServer(for: session, in: serverManager.servers)
                 Button("打开 SFTP 文件", systemImage: "folder") {
-                    if let server { openSFTP(server, session.workingDirectory) }
+                    openFiles(for: session)
                 }
                 .disabled(server == nil)
-                .help(server.map { "打开\($0.name)的 SFTP 文件" } ?? "请确认服务器和跳板机仍已保存且地址一致。SFTP 仅支持单层跳板机。")
+                .help(server.map { "在远程文件中打开\($0.name)的当前目录" } ?? "请确认服务器和跳板机仍已保存且地址一致。SFTP 仅支持单层跳板机。")
             }
             Button {
                 session.showSearch()
@@ -288,6 +288,12 @@ struct TerminalView: WorkspacePage {
 
     private func open(_ server: Server) {
         serverManager.connect(to: server)
+    }
+
+    private func openFiles(for session: TerminalSession) {
+        guard manager.selectedSession === session,
+              let server = manager.sftpServer(for: session, in: serverManager.servers) else { return }
+        openSFTP(server, session.activePane.sftpDirectory)
     }
 
     private func requestClose(_ request: TerminalCloseRequest) {

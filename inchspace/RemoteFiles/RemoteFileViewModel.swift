@@ -203,13 +203,13 @@ final class RemoteFileViewModel: ObservableObject, Identifiable {
             requestsRemotePane = true
             if selectedServer?.savedConnection(in: [server]) != nil, selectedJumpHost?.server.endpoint == jumpHost?.server.endpoint {
                 if connectionState == .connected {
-                    if let directory, directory != remotePath {
-                        let generation = connectionGeneration
-                        Task {
-                            guard generation == connectionGeneration else { return }
-                            await navigateRemote(to: directory)
-                        }
-                    }
+                    guard let directory else { return }
+                    let destination = SSHWorkingDirectory.resolve(directory, home: remoteHome)
+                    let changesDirectory = !destination.utf8.elementsEqual(remotePath.utf8)
+                    guard changesDirectory || isRemoteLoading else { return }
+                    // Supersede an earlier navigation before it can replace the displayed directory.
+                    let requestID = beginRemoteRequest()
+                    Task { await loadRemote(destination, clearSelection: changesDirectory, requestID: requestID) }
                     return
                 }
                 if connectionState == .connecting || pendingTrust != nil {
@@ -266,7 +266,8 @@ final class RemoteFileViewModel: ObservableObject, Identifiable {
                 connectionState = .connected
                 remotePath = home
                 restoreTransfers(generation: generation)
-                let destination = requestedDirectory ?? defaults.string(forKey: "remoteFiles.lastRemotePath.\(server.id)") ?? home
+                let destination = requestedDirectory.map { SSHWorkingDirectory.resolve($0, home: remoteHome) }
+                    ?? defaults.string(forKey: "remoteFiles.lastRemotePath.\(server.id)") ?? home
                 requestedDirectory = nil
                 await loadRemote(destination, clearSelection: true, fallback: home)
             } catch RemoteFileError.hostNotTrusted(let trust) {
@@ -281,6 +282,11 @@ final class RemoteFileViewModel: ObservableObject, Identifiable {
                 connectionState = .failed(error.localizedDescription); presentedError = ServerPresentedError(error)
             }
         }
+    }
+
+    var sshDirectory: SSHWorkingDirectory? {
+        guard connectionState == .connected, !isRemoteLoading, remotePath.hasPrefix("/") else { return nil }
+        return SSHWorkingDirectory(path: remotePath, home: remoteHome)
     }
 
     var syncDraft: FileSyncDraftRequest? {
@@ -349,9 +355,11 @@ final class RemoteFileViewModel: ObservableObject, Identifiable {
         await loadRemote(path, clearSelection: true)
     }
 
-    private func loadRemote(_ path: String, clearSelection: Bool, fallback: String? = nil, unavailablePath: String? = nil) async {
+    private func loadRemote(_ path: String, clearSelection: Bool, fallback: String? = nil, unavailablePath: String? = nil,
+                            requestID: UUID? = nil) async {
         guard connectionState == .connected else { return }
-        let requestID = beginRemoteRequest()
+        let requestID = requestID ?? beginRemoteRequest()
+        guard remoteRequestID == requestID else { return }
         do {
             let path = try await remoteService.resolvedDirectory(path)
             guard remoteRequestID == requestID else { return }

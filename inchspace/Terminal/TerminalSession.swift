@@ -10,6 +10,8 @@ final class TerminalPane: ObservableObject, Identifiable {
     @Published fileprivate(set) var connectionState: TerminalConnectionState
     @Published fileprivate(set) var workingDirectory: String?
     @Published fileprivate(set) var lastError: String?
+    fileprivate(set) var initialSSHDirectory: String?
+    fileprivate var sshTitleDirectory: String?
     fileprivate weak var owner: TerminalSession?
     fileprivate var commandWatch: Task<Void, Never>?
     fileprivate var connectionBegan: ContinuousClock.Instant?
@@ -23,6 +25,11 @@ final class TerminalPane: ObservableObject, Identifiable {
     }
 
     var isRunning: Bool { terminalView.process.running }
+    // Keep prompt and title hints local to file navigation. Only OSC 7 updates
+    // the shell-reported working directory used by other terminal features.
+    var sftpDirectory: String? {
+        workingDirectory ?? SSHWorkingDirectory.fromPrompt(in: terminalView) ?? sshTitleDirectory
+    }
     var hasForegroundJob: Bool {
         guard let process = terminalView.process, process.childfd >= 0 else { return false }
         let foreground = tcgetpgrp(process.childfd)
@@ -137,6 +144,7 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
         title: String,
         kind: TerminalSessionKind,
         preferences: TerminalPreferences,
+        initialSSHDirectory: String? = nil,
         configurationProvider: @escaping (String?) throws -> TerminalProcessConfiguration
     ) {
         let firstID = UUID()
@@ -150,6 +158,7 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
         self.paneLayout = .pane(firstID)
         super.init()
         let first = makePane(id: firstID)
+        first.initialSSHDirectory = initialSSHDirectory
         panes = [first]
         applyAppearance(to: first)
     }
@@ -174,7 +183,7 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     func split(_ orientation: TerminalSplitOrientation) {
         let source = activePane
         let pane = makePane()
-        // A new SSH login has its own remote working directory until it reports OSC 7.
+        // Each new SSH login starts in its own directory.
         if !kind.isRemote { pane.workingDirectory = source.workingDirectory }
         panes.append(pane)
         paneLayout = paneLayout.replacing(source.id, with: .split(orientation, .pane(source.id), .pane(pane.id)))
@@ -210,6 +219,16 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
 
     func pane(id: UUID) -> TerminalPane? { panes.first { $0.id == id } }
 
+    func runningPane(in directory: SSHWorkingDirectory?) -> TerminalPane? {
+        func matches(_ pane: TerminalPane) -> Bool {
+            guard pane.isRunning else { return false }
+            guard let directory else { return true }
+            return !pane.terminalView.getTerminal().isCurrentBufferAlternate && directory.matches(pane.sftpDirectory)
+        }
+        if matches(activePane) { return activePane }
+        return panes.last(where: matches)
+    }
+
     fileprivate func startIfNeeded(_ pane: TerminalPane) {
         // The canvas queues startup on the next run loop. It may already be closed.
         guard !closingPaneIDs.contains(pane.id), startedPaneIDs.insert(pane.id).inserted else { return }
@@ -228,6 +247,7 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
         startedPaneIDs.insert(pane.id)
         pane.lastError = nil
         pane.workingDirectory = nil
+        pane.sshTitleDirectory = nil
         pane.connectionState = .connecting
 
         let replacement = Self.makeTerminalView(preferences: preferences)
@@ -384,9 +404,13 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}
 
     func setTerminalTitle(source: LocalProcessTerminalView, title: String) {
+        guard let pane = pane(for: source) else { return }
+        if kind.isRemote {
+            pane.sshTitleDirectory = SSHWorkingDirectory.fromTitle(title)
+            return
+        }
         let cleaned = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty, !kind.isRemote else { return }
-        if pane(for: source)?.id == activePaneID { self.title = cleaned }
+        if !cleaned.isEmpty, pane.id == activePaneID { self.title = cleaned }
     }
 
     func hostCurrentDirectoryUpdate(source: SwiftTerm.TerminalView, directory: String?) {
@@ -438,7 +462,8 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
     private func startProcess(_ pane: TerminalPane) {
         do {
             let inheritedDirectory = preferences?.inheritWorkingDirectory == true ? pane.workingDirectory : nil
-            let configuration = try configurationProvider(inheritedDirectory)
+            let directory = kind.isRemote ? pane.initialSSHDirectory : inheritedDirectory
+            let configuration = try configurationProvider(directory)
             resources[pane.id] = configuration.resource
             pane.terminalView.startProcess(
                 executable: configuration.executable,
@@ -508,6 +533,9 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable, LocalProc
                 do { try await Task.sleep(for: .seconds(3)) } catch { return }
                 guard let self, let pane, let view, pane.terminalView === view,
                       pane.isRunning, pane.connectionState == .connected else { return }
+                // Retry a failed initial login in the requested directory, but don't
+                // force an old SFTP location on a later, independent reconnect.
+                pane.initialSSHDirectory = nil
                 self.reconnectAttempts[pane.id] = 0
                 guard pane.awaitingRecovery else { return }
                 pane.awaitingRecovery = false

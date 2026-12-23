@@ -125,7 +125,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Codable, Transferab
         case .overview: "查看收藏、工具与资源"
         case .workspace: "快速打开收藏的应用、目录与网站"
         case .aiChat: "使用本地或云端模型连续问答，管理聊天记录"
-        case .projects: "集中查看关联资源与任务，确认后启动项目"
+        case .projects: "集中查看关联资源，按项目启停命令任务与 Docker 容器"
         case .toolbox: "文本对比、文本检查、列表运算、配色检查、表格转 JSON、逐行 JSON、JSON 格式化、时间戳、时间间隔核对、跨时区排期、Cron 预览、URL 编码与网址参数核对"
         case .terminal: "本地 Shell 与 SSH 会话，查找已打开的标签页"
         case .runner: "管理命令任务与后台服务"
@@ -159,7 +159,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Codable, Transferab
 
     private var aliases: String {
         switch self {
-        case .projects: "project 工作空间 项目启动 项目对比 项目关联对比 启动设置不同 项目资源引用 共用资源 资源关联项目"
+        case .projects: "project 工作空间 项目启动 启动项目 停止项目 关闭项目 Docker 容器 容器管理 项目对比 项目关联对比 启动设置不同 项目资源引用 共用资源 资源关联项目"
         case .toolbox: DeveloperToolbox.Mode.allCases.flatMap(\.searchAliases).joined(separator: " ")
         case .developer: "开发工具 DNS hosts 复核重复与多地址"
         case .appRepair: "quarantine 签名 隔离"

@@ -790,7 +790,7 @@ final class InchspaceApplicationDelegate: NSObject, NSApplicationDelegate, Obser
     private(set) lazy var runnerStore = RunnerStore()
     private(set) lazy var fileSyncStore = FileSyncStore()
     private(set) lazy var pythonStore = PythonEnvironmentStore()
-    private(set) lazy var projects = ProjectStore()
+    private(set) lazy var projects = ProjectStore(runner: runnerStore)
     private(set) lazy var xenStore = XenStore()
     private(set) lazy var terminalManager = TerminalManager()
     private(set) lazy var remoteFiles = RemoteFileWorkspace(
@@ -884,6 +884,7 @@ final class InchspaceApplicationDelegate: NSObject, NSApplicationDelegate, Obser
             if runnerStore.temporaryRunCount > 0 {
                 operations.append("\(runnerStore.temporaryRunCount) 个临时命令任务将停止。")
             }
+            if let notice = projects.terminationNotice { operations.append(notice) }
             let jobs = terminalManager.activeTaskCount
             if terminalManager.preferences.confirmBeforeClosing, jobs > 0 {
                 operations.insert("\(jobs) 个终端前台任务或 SSH 连接仍在运行。", at: 0)
@@ -907,12 +908,21 @@ final class InchspaceApplicationDelegate: NSObject, NSApplicationDelegate, Obser
             }
             runnerStartup?.cancel()
             xenStartup?.cancel()
+            projects.beginTermination()
             repository.saveImmediately()
             async let synced = fileSyncStore.prepareForTermination()
             async let stopped: Void = runnerStore.prepareForTermination()
             await remoteFiles.prepareForTermination()
             let syncFinished = await synced
             await stopped
+            let projectIssues = await projects.finishTermination()
+            if !projectIssues.isEmpty {
+                let alert = NSAlert()
+                alert.messageText = "部分项目容器可能仍在运行"
+                alert.informativeText = projectIssues.joined(separator: "\n")
+                alert.addButton(withTitle: "退出")
+                alert.runModal()
+            }
             if remoteFiles.hasPendingShutdownWork || !syncFinished {
                 let alert = NSAlert()
                 alert.messageText = "部分文件操作未能在 4 秒内完成收尾"

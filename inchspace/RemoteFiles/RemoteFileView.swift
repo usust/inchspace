@@ -12,7 +12,7 @@ struct RemoteFileView: WorkspacePage {
     @ObservedObject var model: RemoteFileViewModel
     @ObservedObject var workspace: RemoteFileWorkspace
     @ObservedObject var serverManager: ServerManager
-    let openSSH: (Server) -> Void
+    let openSSH: (RemoteFileViewModel) -> Void
     @State private var localPathInput = ""
     @State private var remotePathInput = ""
     @State private var editsLocalPath = false
@@ -24,7 +24,7 @@ struct RemoteFileView: WorkspacePage {
     @State private var fileToOpen: FileItem?
     @ObservedObject private var deletion: AppBatchOperation<String>
 
-    init(model: RemoteFileViewModel, workspace: RemoteFileWorkspace, serverManager: ServerManager, openSSH: @escaping (Server) -> Void) {
+    init(model: RemoteFileViewModel, workspace: RemoteFileWorkspace, serverManager: ServerManager, openSSH: @escaping (RemoteFileViewModel) -> Void) {
         self.model = model
         self.workspace = workspace
         self.serverManager = serverManager
@@ -57,7 +57,9 @@ struct RemoteFileView: WorkspacePage {
             AppCommand("显示或隐藏隐藏文件") { model.showsHiddenFiles.toggle() }
             AppCommand("管理服务器…") { openDestination(.servers) }
             if model.connectionState == .connected {
-                if let selectedServer { AppCommand("打开 SSH 终端 · \(selectedServer.name)") { openSSH(selectedServer) } }
+                if let selectedServer, model.sshDirectory != nil {
+                    AppCommand("打开 SSH 终端 · \(selectedServer.name)") { openSSH(model) }
+                }
                 AppCommand("断开连接") { model.requestConnection(to: nil, credential: nil) }
                 if canUseSavedServer { AppCommand("上传公钥…", action: choosePublicKey) }
             }
@@ -233,9 +235,10 @@ struct RemoteFileView: WorkspacePage {
 
     @ViewBuilder
     private var toolbarActions: some View {
-        if let selectedServer, model.connectionState == .connected {
-            Button("打开 SSH 终端", systemImage: "terminal") { openSSH(selectedServer) }
-                .help("切换到\(selectedServer.name)的 SSH 终端，尚未连接时新建会话")
+        if selectedServer != nil, model.connectionState == .connected {
+            Button("打开 SSH 终端", systemImage: "terminal") { openSSH(model) }
+                .disabled(model.sshDirectory == nil)
+                .help(model.sshDirectory.map { "在 SSH 终端中打开 \($0.path)" } ?? "请等待远程目录载入完成")
         }
         Button("上传公钥…", systemImage: "key", action: choosePublicKey)
             .disabled(!canUseSavedServer)
@@ -528,9 +531,9 @@ struct RemoteFileView: WorkspacePage {
                     if isLocal { model.navigateLocal(to: value) } else { Task { await model.navigateRemote(to: value) } }
                 }, cancel: { edits.wrappedValue = false })
             } else {
-                DirectoryBreadcrumbs(path: path, navigate: { value in
+                DirectoryBreadcrumbs(path: path, isLocal: isLocal) { value in
                     if isLocal { model.navigateLocal(to: value) } else { Task { await model.navigateRemote(to: value) } }
-                })
+                }
                 Button("编辑路径", systemImage: "pencil") { editPath(local: isLocal) }
                     .labelStyle(.iconOnly).buttonStyle(.borderless).help("编辑路径（⌘L）")
             }
@@ -928,46 +931,107 @@ private extension TransferState {
     }
 }
 
-private struct DirectoryBreadcrumbs: NSViewRepresentable {
+private struct DirectoryBreadcrumbs: View {
     let path: String
+    let isLocal: Bool
     let navigate: (String) -> Void
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var hovered: String?
 
-    final class Coordinator: NSObject {
-        var navigate: (String) -> Void
-        var paths = [String]()
-        init(_ navigate: @escaping (String) -> Void) { self.navigate = navigate }
-        @objc func open(_ sender: NSPathControl) {
-            guard let item = sender.clickedPathItem, let index = sender.pathItems.firstIndex(of: item), paths.indices.contains(index) else { return }
-            navigate(paths[index])
-        }
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator(navigate) }
-    func makeNSView(context: Context) -> NSPathControl {
-        let control = NSPathControl()
-        control.pathStyle = .standard
-        control.isEditable = false
-        control.target = context.coordinator
-        control.action = #selector(Coordinator.open(_:))
-        control.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        control.setAccessibilityLabel("目录路径")
-        return control
-    }
-    func updateNSView(_ control: NSPathControl, context: Context) {
-        let components = (path as NSString).pathComponents
+    private var directories: [String] {
         var prefix = ""
-        context.coordinator.navigate = navigate
-        context.coordinator.paths = components.map { component in
+        return (path as NSString).pathComponents.compactMap { component in
+            guard component != "/" || prefix.isEmpty else { return nil }
             prefix = (prefix as NSString).appendingPathComponent(component)
             return prefix
         }
-        control.pathItems = components.map { component in
-            let item = NSPathControlItem()
-            item.title = component
-            item.image = NSImage(systemSymbolName: component == "/" ? "internaldrive" : "folder", accessibilityDescription: nil)
-            return item
+    }
+
+    var body: some View {
+        let paths = directories
+        let parents = paths.dropLast().drop(while: { $0 == "/" })
+        HStack(spacing: 1) {
+            if paths.first == "/", paths.count > 1 {
+                component("/")
+                separator
+            }
+            if let parent = parents.last {
+                ViewThatFits(in: .horizontal) {
+                    ancestors(parents, showIcons: true)
+                    ancestors(parents, showIcons: false)
+                    if parents.count > 1 {
+                        HStack(spacing: 1) {
+                            overflow(parents.dropLast())
+                            separator
+                            component(parent, showIcon: false)
+                        }
+                    }
+                    overflow(parents)
+                }
+                separator
+            }
+            if let current = paths.last {
+                component(current, current: true).layoutPriority(1)
+            }
         }
-        control.toolTip = path
+        .font(.callout).lineLimit(1)
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .contain).accessibilityLabel("目录路径")
+        .help(path)
+    }
+
+    private var separator: some View {
+        Image(systemName: "chevron.forward").font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(.tertiary).accessibilityHidden(true)
+    }
+
+    private func ancestors(_ parents: ArraySlice<String>, showIcons: Bool) -> some View {
+        HStack(spacing: 1) {
+            ForEach(parents, id: \.self) { parent in
+                if parent != parents.first { separator }
+                component(parent, showIcon: showIcons)
+            }
+        }
+    }
+
+    private func overflow(_ parents: ArraySlice<String>) -> some View {
+        Menu {
+            ForEach(parents, id: \.self) { parent in
+                Button(parent) { navigate(parent) }
+            }
+        } label: {
+            Image(systemName: "ellipsis").foregroundStyle(.secondary).frame(width: 24, height: 24)
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .accessibilityLabel("显示上级目录").help("显示上级目录")
+    }
+
+    private func component(_ destination: String, current: Bool = false, showIcon: Bool = true) -> some View {
+        let root = destination == "/"
+        return Button { navigate(destination) } label: {
+            HStack(spacing: 4) {
+                if root {
+                    Image(systemName: isLocal ? "internaldrive.fill" : "server.rack")
+                        .foregroundStyle(current ? Color.accentColor : .secondary)
+                } else if showIcon {
+                    Image(systemName: "folder.fill").foregroundStyle(Color.accentColor.gradient)
+                        .opacity(current ? 1 : (colorScheme == .dark ? 0.8 : 0.55))
+                }
+                if !root || current {
+                    Text(verbatim: (destination as NSString).lastPathComponent)
+                        .fontWeight(current ? .semibold : .regular)
+                        .foregroundStyle(current ? .primary : .secondary).truncationMode(.middle)
+                }
+            }
+            .padding(.horizontal, 4).frame(height: 24).contentShape(Rectangle())
+            .background(hovered == destination ? AppTokens.surfaceHover : .clear, in: .rect(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .onHover { inside in
+            if inside { hovered = destination }
+            else if hovered == destination { hovered = nil }
+        }
+        .accessibilityLabel(root ? "根目录" : destination).help(destination)
     }
 }
 

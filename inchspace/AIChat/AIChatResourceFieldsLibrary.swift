@@ -95,7 +95,7 @@ extension AIChatResourceFields {
         let records = Records<WorkspaceProject>(list: {
             guard !store.loadFailed else { throw AIChatToolError.unavailable }
             return store.projects
-        }, name: \.name, detail: { "项目 · \($0.resources.count) 项关联资源 · \($0.startup.count) 个启动项" })
+        }, name: \.name, detail: { "项目 · \($0.resourceSummary) · \($0.startup.count) 个启动项" })
         func save(_ project: WorkspaceProject) throws {
             let selected = store.selectedID
             try store.save(project)
@@ -117,7 +117,7 @@ extension AIChatResourceFields {
                 try store.save(project)
                 return project.id
             }, remove: { project in
-                guard project.resources.isEmpty, project.startup.isEmpty else { throw AIChatToolError.unavailable }
+                guard project.resources.isEmpty, !project.hasStartup else { throw AIChatToolError.unavailable }
                 try store.remove(project.id)
             })
         ]

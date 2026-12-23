@@ -260,6 +260,11 @@ final class AIChatResourceFieldsTests: XCTestCase {
         XCTAssertEqual(projects.selectedID, second)
         try await update("project.exists", .bool(false), id: second, in: fields)
         var project = try XCTUnwrap(projects.projects.first)
+        project.dockerContainers = ["redis"]
+        try projects.save(project)
+        await rejected { try await exists.write(.bool(false), first) }
+        XCTAssertEqual(projects.projects, [project])
+        project.dockerContainers = []
         let shortcut = ProjectReference(kind: .shortcut, objectID: item.id)
         project.setLinked(true, shortcut)
         project.startup = [shortcut]

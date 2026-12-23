@@ -66,15 +66,16 @@ struct ProjectWorkspaceView: WorkspacePage {
     @State private var editing: ProjectEditorRequest?
     @State private var deleting: WorkspaceProject?
     @State private var plan: ProjectLaunchPlan?
+    @State private var stopPlan: ProjectStopPlan?
     @State private var comparison: ProjectComparison?
     @State private var usage: ProjectResourceUsageSheet.Request?
     @State private var launchTask: Task<Void, Never>?
 
     private var reviewing: Bool { comparison != nil || usage != nil }
-    private var hasPresentation: Bool { editing != nil || plan != nil || deleting != nil || reviewing }
+    private var hasPresentation: Bool { editing != nil || plan != nil || stopPlan != nil || deleting != nil || reviewing }
 
     private var canManage: Bool {
-        !store.loadFailed && store.launching == nil && launchTask == nil && !hasPresentation
+        !store.loadFailed && !store.isBusy && launchTask == nil && !hasPresentation
     }
 
     private func compareProject(_ id: UUID) {
@@ -147,12 +148,14 @@ struct ProjectWorkspaceView: WorkspacePage {
                     ProgressView().controlSize(.small)
                     Text(progress).lineLimit(1).truncationMode(.middle)
                     Spacer()
-                    Button(store.stopping ? "正在停止…" : "停止后续启动") { store.stopLaunching() }.disabled(store.stopping)
+                    if store.launching != nil {
+                        Button(store.stopping ? "正在停止…" : "停止后续启动") { store.stopLaunching() }.disabled(store.stopping)
+                    }
                 }.padding(12)
             }
             if store.projects.isEmpty {
                 ContentUnavailableView("将常用资源放在一起", systemImage: "folder.badge.plus",
-                                       description: Text("新建项目，关联启动台收藏、任务、服务器、Python 环境与对话。"))
+                                       description: Text("新建项目，关联启动台收藏、命令任务和 Docker 容器等资源。"))
             } else {
                 let names = WorkspaceProject.displayNames(store.projects)
                 GeometryReader { geometry in
@@ -164,8 +167,11 @@ struct ProjectWorkspaceView: WorkspacePage {
                         })) {
                             ForEach(store.projects) { project in
                                 let name = names[project.id] ?? project.name
-                                Label(name, systemImage: project.pinned ? "pin.fill" : "folder")
-                                    .lineLimit(1).truncationMode(.middle).tag(project.id).help(name)
+                                let running = store.isRunning(project.id)
+                                Label(name, systemImage: running ? "play.circle.fill" : project.pinned ? "pin.fill" : "folder")
+                                    .lineLimit(1).truncationMode(.middle).tag(project.id)
+                                    .accessibilityValue(running ? "有运行项或待停止项" : "")
+                                    .help(running ? "\(name) · 有运行项或待停止项" : name)
                             }
                         }.listStyle(.inset).frame(width: sidebarWidth)
                         Divider()
@@ -196,7 +202,7 @@ struct ProjectWorkspaceView: WorkspacePage {
         .onChange(of: store.selectedID) { _, _ in launchTask?.cancel() }
         .preference(key: WorkspaceEditorPresented.self, value: hasPresentation)
         .sheet(item: $usage) { request in
-            let current = usage?.id == request.id && !store.loadFailed && store.launching == nil &&
+            let current = usage?.id == request.id && !store.loadFailed && !store.isBusy &&
                 launchTask == nil && request.snapshot == usageSnapshot
             ProjectResourceUsageSheet(request: request, isCurrent: current) {
                 if usage?.id == request.id { usage = nil }
@@ -211,16 +217,25 @@ struct ProjectWorkspaceView: WorkspacePage {
             })
         }
         .sheet(item: $editing) { request in
-            ProjectEditor(draft: request.draft, templateName: request.templateName, catalog: catalog, save: saveProject)
+            ProjectEditor(draft: request.draft, templateName: request.templateName, catalog: catalog,
+                          client: store.dockerClient, save: saveProject)
         }
         .sheet(item: $plan) { current in
-            ProjectLaunchReview(plan: current) {
+            ProjectLaunchReview(plan: current, title: WorkspaceProject.displayNames(store.projects)[current.id]) {
                 guard launchTask == nil, !reviewing else { return }
                 plan = nil
                 launchTask = Task {
                     defer { launchTask = nil }
-                    await store.launch(current, resolve: resolve, perform: perform)
+                    await store.launch(current, resolve: resolve) { try await perform($0, projectID: current.id) }
                 }
+            }
+        }
+        .sheet(item: $stopPlan) { current in
+            ProjectStopReview(plan: current, title: WorkspaceProject.displayNames(store.projects)[current.id]) {
+                guard stopPlan == current, !store.isBusy else { return }
+                stopPlan = nil
+                // Once confirmed, shutdown continues even if the user navigates elsewhere.
+                Task { await store.stop(current) }
             }
         }
         .confirmationDialog("删除“\(deleting?.name ?? "")”？", isPresented: Binding(
@@ -240,16 +255,19 @@ struct ProjectWorkspaceView: WorkspacePage {
         let resources = Dictionary(catalog.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let count = project.resources.filter { resources[$0]?.problem != false }.count
         let startup = project.orderedStartup
+        let running = store.isRunning(project.id)
         let numbers = Dictionary(uniqueKeysWithValues: startup.enumerated().map { ($0.element, $0.offset + 1) })
         let header = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: AppTokens.inlineGap)) : AnyLayout(HStackLayout())
         return VStack(alignment: .leading, spacing: AppTokens.rowGap) {
             header {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(title).font(.title2.bold()).lineLimit(1).truncationMode(.middle).help(title)
-                    Text("\(project.resources.count) 项资源 · \(count) 项待处理").font(.callout).foregroundStyle(.secondary)
+                    Text(project.resourceSummary + (count > 0 ? " · \(count) 项待处理" : ""))
+                        .font(.callout).foregroundStyle(.secondary)
                 }.frame(maxWidth: .infinity, alignment: .leading)
                 HStack(spacing: AppTokens.inlineGap) {
                     Button("编辑") { if canManage { editing = .init(draft: project) } }.fixedSize()
+                        .disabled(running).help(running ? "请先停止项目，再编辑启动设置" : "编辑项目")
                     Menu {
                         Button("项目关联对比…", systemImage: "rectangle.split.2x1") { compareProject(project.id) }
                         Button("以此为模板新建…", systemImage: "doc.on.doc") {
@@ -263,10 +281,15 @@ struct ProjectWorkspaceView: WorkspacePage {
                         }
                         Divider()
                         Button("删除项目…", role: .destructive) { if canManage { deleting = project } }
+                            .disabled(running)
                     } label: { Image(systemName: "ellipsis") }.menuIndicator(.hidden).fixedSize().accessibilityLabel("更多项目操作")
                     if compact { Spacer(minLength: 0) }
-                    if !startup.isEmpty {
-                        Button("启动 \(startup.count) 项…", systemImage: "play.fill") {
+                    if running {
+                        Button("停止项目…", systemImage: "stop.fill") {
+                            if canManage { stopPlan = store.stopPlan(for: project) }
+                        }.fixedSize()
+                    } else if project.hasStartup {
+                        Button(project.dockerContainers.isEmpty ? "启动 \(startup.count) 项…" : "启动项目…", systemImage: "play.fill") {
                             guard canManage else { return }
                             if let index = startup.firstIndex(where: { resolve($0) == nil }) {
                                 let ref = startup[index]
@@ -279,11 +302,16 @@ struct ProjectWorkspaceView: WorkspacePage {
                 }
             }.disabled(!canManage)
             Divider()
-            if project.resources.isEmpty {
-                ContentUnavailableView("还没有关联资源", systemImage: "link", description: Text("点按编辑，从现有工具中选择资源与启动项。"))
+            if project.resources.isEmpty && project.dockerContainers.isEmpty {
+                ContentUnavailableView("还没有关联资源", systemImage: "link", description: Text("点按编辑，选择关联资源、启动项或 Docker 容器。"))
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 8) {
+                        if !project.dockerContainers.isEmpty {
+                            ProjectDockerSummary(names: project.dockerContainers, client: store.dockerClient,
+                                                 busy: store.isBusy, uses: store.stopPlan(for: project)?.containers ?? [])
+                                .id(project.id)
+                        }
                         ForEach(project.resources) { ref in
                             if let row = resources[ref] {
                                 Button { activity.review(row.entry.id) } label: {
@@ -298,7 +326,7 @@ struct ProjectWorkspaceView: WorkspacePage {
                                     OverviewToolIcon(ref.kind.page, size: 32)
                                     ProjectResourceSummary(reference: ref, resource: nil, startupNumber: numbers[ref], compact: compact)
                                     Button("重新关联…") { if canManage { editing = .init(draft: project) } }
-                                        .fixedSize().disabled(!canManage)
+                                        .fixedSize().disabled(!canManage || running)
                                 }.padding(12).appSurface()
                             }
                         }
@@ -323,7 +351,7 @@ struct ProjectWorkspaceView: WorkspacePage {
         }
     }
 
-    private func perform(_ action: ProjectAction) async throws {
+    private func perform(_ action: ProjectAction, projectID: UUID) async throws {
         switch action {
         case .launch(let item):
             do { _ = try await LaunchpadOpenService.open(item) }
@@ -332,7 +360,7 @@ struct ProjectWorkspaceView: WorkspacePage {
                 throw error
             }
             if launchpad.stillTargets(item) { launchpad.markOpened(itemID: item.id) }
-        case .run(let task): try runner.startApproved(task.id)
+        case .run(let task): try runner.startForProject(task, projectID: projectID)
         }
     }
 
@@ -381,12 +409,13 @@ private struct ProjectResourceSummary: View {
     }
 }
 
-private struct ProjectEditor: View {
-    private enum Page { case resources, startup }
+struct ProjectEditor: View {
+    private enum Page { case resources, docker, startup }
 
     @State var draft: WorkspaceProject
     var templateName: String?
     let catalog: [ProjectResource]
+    let client: any ProjectDockerClient
     let save: (WorkspaceProject) throws -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var page: Page = .resources
@@ -409,12 +438,13 @@ private struct ProjectEditor: View {
             HStack {
                 Picker("项目设置", selection: $page) {
                     Text("关联资源").tag(Page.resources)
+                    Text("Docker 容器").tag(Page.docker)
                     Text("启动顺序（\(draft.startup.count)）").tag(Page.startup)
                 }.pickerStyle(.segmented).labelsHidden().fixedSize()
                 Spacer(minLength: AppTokens.inlineGap)
                 if page == .resources {
                     // Filtering is live. Keep Return in the search field instead of saving the sheet.
-                    LocalToolSearchField(prompt: "筛选收藏、服务器、任务、环境和对话", text: $query,
+                    LocalToolSearchField(prompt: "筛选关联资源", text: $query,
                                          findTitle: "搜索可关联的项目资源",
                                          onCancel: { if query.isEmpty { dismiss() } else { query = "" } }, onSubmit: {})
                 }
@@ -423,11 +453,13 @@ private struct ProjectEditor: View {
             Group {
                 if page == .resources {
                     resourceList
+                } else if page == .docker {
+                    ProjectDockerPicker(selection: $draft.dockerContainers, client: client)
                 } else if draft.startup.isEmpty {
                     ContentUnavailableView {
-                        Label("还没有启动项", systemImage: "list.number")
+                        Label("还没有收藏或命令启动项", systemImage: "list.number")
                     } description: {
-                        Text("关联启动台收藏或命令任务，然后勾选「一起启动」。")
+                        Text(draft.dockerContainers.isEmpty ? "关联启动台收藏或命令任务，然后勾选「一起启动」。" : "项目可以只启动 Docker 容器。")
                     } actions: {
                         Button("选择关联资源") { query = ""; page = .resources }
                     }
@@ -437,7 +469,9 @@ private struct ProjectEditor: View {
             }.frame(maxWidth: .infinity).frame(height: 245)
             if let error { Text(error).foregroundStyle(.red) }
             HStack {
-                Text("已关联 \(draft.resources.count) 项 · 启动 \(draft.startup.count) 项").foregroundStyle(.secondary)
+                Text(draft.dockerContainers.isEmpty ? "已关联 \(draft.resources.count) 项 · 启动 \(draft.startup.count) 项" :
+                        "先准备 \(draft.dockerContainers.count) 个容器" + (draft.startup.isEmpty ? "" : " · 再启动 \(draft.startup.count) 项"))
+                    .foregroundStyle(.secondary)
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("保存") {
@@ -448,8 +482,12 @@ private struct ProjectEditor: View {
     }
 
     private var instructions: String {
-        if page == .startup { return "按清单顺序发起启动，不等待命令执行结束。可在「关联资源」中更改启动项。" }
-        if templateName != nil { return "两个项目共用关联的资源。需要一起启动的收藏和任务，请重新勾选。" }
+        if page == .docker { return "勾选本机已有的容器。启动项目时会先等容器就绪。" }
+        if page == .startup {
+            return draft.dockerContainers.isEmpty ? "按清单顺序发起启动，不等待命令执行结束。可在「关联资源」中更改启动项。"
+                : "先等 \(draft.dockerContainers.count) 个 Docker 容器就绪，再按以下顺序启动，不等待命令执行结束。"
+        }
+        if templateName != nil { return "两个项目共用关联的资源。请重新勾选需要一起启动的收藏、任务和 Docker 容器。" }
         return "先关联资源，再勾选「一起启动」。启动前会显示确认清单。"
     }
 
@@ -557,19 +595,35 @@ private struct ProjectStartupOrder: View {
     }
 }
 
-private struct ProjectLaunchReview: View {
+struct ProjectLaunchReview: View {
     let plan: ProjectLaunchPlan
+    var title: String?
     let perform: () -> Void
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("启动“\(plan.project.name)”").font(.title2.bold()).lineLimit(1)
-            Text("按清单顺序发起启动，不等待命令执行结束。某项未能启动时，保留已启动的项目并停止后续操作。")
-                .foregroundStyle(.secondary)
+            Text("启动“\(title ?? plan.project.name)”").font(.title2.bold()).lineLimit(1).truncationMode(.middle)
+            if plan.project.dockerContainers.isEmpty {
+                Text("按清单顺序发起启动，不等待命令执行结束。某项未能启动时，保留已启动的项目并停止后续操作。")
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("复用正在运行的容器，启动其余容器。有健康检查时会等检查通过。停止项目时只停由项目启动且不再共用的容器。")
+                    .foregroundStyle(.secondary)
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    if !plan.project.dockerContainers.isEmpty {
+                        Label("Docker 容器（\(plan.project.dockerContainers.count)）", systemImage: "shippingbox").font(.headline)
+                        ForEach(plan.project.dockerContainers, id: \.self) { name in
+                            Text(name).font(.body.monospaced()).textSelection(.enabled)
+                        }
+                        if !plan.actions.isEmpty {
+                            Divider()
+                            Text("容器全部就绪后依次启动").font(.headline)
+                        }
+                    }
                     ForEach(plan.actions.enumerated(), id: \.element.id) { index, row in
-                        Text("\(index + 1). \(row.action.name)").font(.headline).monospacedDigit()
+                        Text("\(index + 1). \(row.action.name)").font(.headline).monospacedDigit().textSelection(.enabled)
                         Text(row.action.summary).font(.system(.callout, design: .monospaced))
                             .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                         Divider()
@@ -579,7 +633,8 @@ private struct ProjectLaunchReview: View {
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("确认启动 \(plan.actions.count) 项", action: perform).buttonStyle(.borderedProminent)
+                Button(plan.project.dockerContainers.isEmpty ? "确认启动 \(plan.actions.count) 项" : "确认启动项目", action: perform)
+                    .buttonStyle(.borderedProminent)
             }
         }.padding(24).frame(width: 540)
     }

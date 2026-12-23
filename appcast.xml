@@ -3,6 +3,28 @@
     <channel>
         <title>inchspace</title>
         <item>
+            <title>0.0.26</title>
+            <pubDate>Wed, 23 Dec 2026 13:46:47 +0800</pubDate>
+            <link>https://github.com/usust/inchspace</link>
+            <sparkle:version>26</sparkle:version>
+            <sparkle:shortVersionString>0.0.26</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>26.5</sparkle:minimumSystemVersion>
+            <description sparkle:format="markdown"><![CDATA[# inchspace 0.0.26
+
+## 随项目启停 Docker 容器和命令
+
+- 在「项目工作区 → 编辑 → Docker 容器」中搜索并勾选本机已有的容器。可以只启动容器，也可以在数据库就绪后再启动开发任务。此功能需要 Docker Desktop 或 Docker CLI，并且能访问本机 Docker 服务。
+- 确认「启动项目」后，寸空间会复用正在运行的容器，启动其余容器。配置了健康检查时，最多等待 60 秒。未配置时只检查容器是否运行。检查通过后才会按顺序打开收藏、发起命令。
+- 点击「停止项目」并确认后，会先停止本次项目启动的命令，等命令退出再停止由项目启动的容器。多个项目共用的容器会保留到最后一个项目停止。原本就在运行、手动重启或同名重建的容器会保留。未使用 Docker 的项目也可单独停止命令。
+
+## 在 SSH 终端和远程文件之间切换
+
+- 在已保存服务器的 SSH 终端点击文件夹图标，「远程文件」会尝试打开当前分屏的目录。除了远端 Shell 上报的路径，现在还能识别常见提示符和终端标题中的路径。无法识别时，已连接的文件标签会保留当前位置。
+- 在「远程文件」点击「打开 SSH 终端」，会优先回到同一台服务器、同一目录的可用分屏。没有匹配的分屏时，会在该目录新建会话，保留原会话中的程序和未提交的输入。
+]]></description>
+            <enclosure url="https://github.com/usust/inchspace/releases/download/v0.0.26/inchspace-0.0.26.dmg" length="43417801" type="application/octet-stream" sparkle:edSignature="7gJ5b/YAR8rVZv9wTtGVJ1WgCipRB+IwkuQrVy89ygKSyeILUl0kaMbqHu4BAYYYHld59cBqxulIGnEBj+YABw=="/>
+        </item>
+        <item>
             <title>0.0.25</title>
             <pubDate>Wed, 23 Dec 2026 08:14:20 +0800</pubDate>
             <link>https://github.com/usust/inchspace</link>
@@ -47,26 +69,6 @@
 - 新增「开发工具箱」，可在本机校验、格式化或压缩 JSON，转换时间戳和 URL 编码。配置备份支持按分区导入和导出，导入前可预览变更并备份当前配置。
 ]]></description>
             <enclosure url="https://github.com/usust/inchspace/releases/download/v0.0.24/inchspace-0.0.24.dmg" length="38001847" type="application/octet-stream" sparkle:edSignature="cSqGrNjAONoCoAqwEMoVl+TGwPiEm3acicGCfMYKa6zWDgtrmYhA0pzpW1Xl0byTcFtMrxpEQgboKRa73cFtDw=="/>
-        </item>
-        <item>
-            <title>0.0.23</title>
-            <pubDate>Sun, 20 Dec 2026 20:37:04 +0800</pubDate>
-            <link>https://github.com/usust/inchspace</link>
-            <sparkle:version>23</sparkle:version>
-            <sparkle:shortVersionString>0.0.23</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>26.5</sparkle:minimumSystemVersion>
-            <description sparkle:format="markdown"><![CDATA[# inchspace 0.0.23
-
-- 侧栏新增「已打开」，可快速切换或关闭工具页。原先的「服务器」「文件同步」和「终端」入口移至「全部工具」，常用工具可固定到收藏。
-- 「远程文件」可用多个标签同时连接不同服务器，支持单层跳板机，也能与同一服务器的 SSH 终端互相切换。可拖放上传、下载，批量处理同名文件。非空普通文件支持暂停，退出应用后重连原服务器即可续传。
-- 可用系统文本编辑器修改不超过 4 MiB 的远程 UTF-8 文本。保存后由你确认回传，应用会先检查远端内容是否有变化。断开连接后，编辑副本仍保留在本机。
-- 新增「桌面宠物」，可从 19 个内置角色中挑选或导入自己的图片。支持专注计时、拖放处理文件，以及邮件、日程、下载和任务进度提醒。各项提醒默认关闭，部分功能需授予相应的 macOS 权限。
-- 新增「Bitwarden」。安装官方 CLI 并登录解锁后，可从独立页面或对话顶部的钥匙按钮查找登录项。显示或复制密码需验证 Mac 身份。切换页面后密码库仍保持解锁，离开设备前请手动锁定。
-- 「AI 对话」默认开启「智能助手」，可使用 19 个模块的 48 项工具。模型发起的工具调用和结果分享仍需分别确认。Bitwarden 查询结果不会发给模型，但在聊天中提问时，只有看到「仅本机」才表示问题也会留在本机。请勿在聊天中输入密码。
-- 新增「进制计算器」，支持 8、16、32 和 64 位整数运算、逐位编辑、二进制与十进制小数互转，以及按不同字节序解读整数和浮点数。
-- 「睡眠配置」可设置屏幕保护程序的启动时间。屏幕可能在屏保启动前休眠时，应用会提示你调整设置。
-]]></description>
-            <enclosure url="https://github.com/usust/inchspace/releases/download/v0.0.23/inchspace-0.0.23.dmg" length="35637835" type="application/octet-stream" sparkle:edSignature="xpL/AR4Z2ZDELE1xkg93JLUthsJ1yaTrrPK5poXwbynehaWCFEkF0sIbDpLL6oY4qRrBJuU+eqVV220uuZaJCg=="/>
         </item>
     </channel>
 </rss>

@@ -173,6 +173,10 @@ struct ContentView: View {
             PortManagerView()
         case .hotspot:
             HotspotAssistantView()
+        case .networkHealth:
+            NetworkHealthView(store: .shared)
+                .onAppear { NetworkHealthStore.shared.setPageVisible(true) }
+                .onDisappear { NetworkHealthStore.shared.setPageVisible(false) }
         case .screenTranslation:
             ScreenTranslationView()
         case .qrCodeReader:

@@ -63,7 +63,7 @@ final class AIChatToolRunTests: XCTestCase {
         let destinations = Set(ToolSection.allCases.flatMap(\.destinations) + [.workspace, .aiChat])
         XCTAssertEqual(Set(tools.map(\.destination)), destinations.subtracting([
             .desktopPet, .radixCalculator, .projects, .toolbox, .directoryComparison, .pdfPageSizes, .fileEncoding,
-            .qrCodeReader, .imageMetadata, .workdays, .transferEstimate
+            .qrCodeReader, .imageMetadata, .workdays, .transferEstimate, .networkHealth
         ]))
         XCTAssertTrue(tools.allSatisfy { !$0.example.isEmpty && !$0.detail.isEmpty })
         let schema = try JSONEncoder().encode(tools.map(\.schema))

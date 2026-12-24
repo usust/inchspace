@@ -31,7 +31,7 @@
 
 下面以一个文档站为例，演示从本地预览到发布文件的过程。点击截图可查看大图。
 
-> 截图中的项目、服务器、终端输出和对话均为示例数据。有关项目启停 Docker 容器、SSH 与 SFTP 目录切换的更新，请查看 [v0.0.26 发布说明](Support/Docs/ReleaseNotes/0.0.26.md)。
+> 截图中的项目、服务器、终端输出和对话均为示例数据。网络检测和桌宠提醒的使用方法见 [v0.0.27 发布说明](Support/Docs/ReleaseNotes/0.0.27.md)。
 
 ### 找到常用应用和项目资源
 
@@ -114,6 +114,12 @@
 [![「每次询问」模式下的端口检查确认卡，显示查询范围、接收模型和本次读取按钮][chat]][chat]
 
 可以接入本机 Ollama、OpenAI、DeepSeek 或其他兼容服务。详见[模型配置与故障排查](Support/Docs/AIModelConfiguration.md)和 [52 项工具目录](Support/Docs/AIChatToolCatalog.md)。助手可管理的配置见[应用偏好](Support/Docs/AIChatPreferenceFields.md)、[任务与资源](Support/Docs/AIChatResourceFields.md)和 [AI 服务](Support/Docs/AIChatModelFields.md)。
+
+### 检查内网、公网和外网的连接与延迟
+
+在「全部工具 → 连接与设备 → 网络状态」点 **「立即检测」**，核对地址后测一次。展开「本机网络详情」可看接口、IP、默认网关和 DNS。点开某个检测目标可查看最近 60 次的耗时趋势、成功率和超时次数。公网和外网分别汇总你选定的服务，单个站点超时会单独标出。
+
+需要持续检测时，点「检测设置」调整目标和阈值，再开启 **「自动监测」**。如果还希望收到气泡，请将桌面宠物放到桌面，并开启 **「桌宠提醒」**。两个开关默认都关闭。自动监测期间，同一目标连续 3 次失败或连续 3 次超过阈值才提醒，连续 2 次恢复正常后显示异常持续时长。[查看默认地址、隐私和判断规则](Support/Docs/NetworkHealth.md)
 
 ### 通过 SSH 和 SFTP 管理站点文件
 

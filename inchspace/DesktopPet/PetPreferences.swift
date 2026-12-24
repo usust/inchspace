@@ -71,6 +71,7 @@ extension PetAlert {
     /// Higher values can interrupt ordinary alerts. Never interrupt a button under the pointer.
     var priority: Int {
         if kind.interactive { return 6 }
+        if kind == .networkHealth { return mood == .offline ? 4 : 2 }
         if [.calendar, .reminders, .servers, .xen, .focus, .countdown].contains(kind) { return 5 }
         if kind == .aiApproval || mood == .failure || kind == .thermal { return 4 }
         if [.headphones, .volume, .display, .battery, .unplugged, .morning, .lateNight].contains(kind) { return 1 }

@@ -16,6 +16,7 @@ extension PetAlertKind {
         case .disk: ("磁盘空间", "internaldrive", "启动盘可用空间不足 10 GB 时提醒。")
         case .volume: ("移动磁盘", "externaldrive", "连接移动存储设备后，可打开或安全推出。")
         case .network: ("Wi-Fi 断开", "wifi.slash", "无线网络断开时提醒。")
+        case .networkHealth: ("网络异常与恢复", "network", "在「网络状态」开启自动监测后，内网、公网或外网连接异常、网络延迟持续过高和恢复时提醒。")
         case .headphones: ("蓝牙耳机", "headphones", "默认输出切换到蓝牙耳机或离开耳机时提醒。")
         case .microphone: ("麦克风使用", "mic", "系统报告麦克风开始或结束使用时提醒，不录音。")
         case .camera: ("摄像头使用", "camera", "系统报告摄像头开始或结束使用时提醒，不采集图像。")

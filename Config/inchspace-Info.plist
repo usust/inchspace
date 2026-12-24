@@ -6,6 +6,8 @@
 	<true/>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>桌面宠物需要访问「邮件」来显示新邮件的发件人和主题，并按你的点击打开邮件或将邮件移到废纸篓。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>「网络状态」会在你点击检测或开启自动监测时访问所选网关和内网服务，检查连接与响应耗时。</string>
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>桌面宠物会读取即将开始的日程，提醒你并提供加入会议的按钮。</string>
 	<key>NSRemindersFullAccessUsageDescription</key>

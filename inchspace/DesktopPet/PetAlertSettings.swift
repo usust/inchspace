@@ -59,6 +59,7 @@ extension PetAlertKind {
             labels += ["达到 \(folderLimit.initial) \(folderLimit.unit)时提醒", "提醒阈值"]
         case .dock: labels += ["跟随前台窗口边缘（需辅助功能权限）", "打开辅助功能设置"]
         case .servers: labels += ["打开服务器"]
+        case .networkHealth: labels += ["打开网络状态"]
         case .serviceReady, .portConflict, .dependencyInstall: labels += ["打开运行中心", "本机任务"]
         case .pythonReady: labels += ["打开 Python 环境"]
         case .git: labels += ["选择项目…", "Git 仓库根目录", "清除"]
@@ -104,7 +105,7 @@ nonisolated enum PetAlertGroup: String, CaseIterable {
         case .files: [.duplicates, .screenshotClutter, .desktopClutter, .downloadBacklog, .largeDownloads]
         case .clipboard: [.qr, .multiline, .code]
         case .system: [.battery, .unplugged, .disk, .externalSpace, .cpu, .memory, .thermal]
-        case .devices: [.volume, .network, .wifiRestored, .headphones, .headphoneBattery, .microphone, .camera, .display]
+        case .devices: [.volume, .network, .wifiRestored, .networkHealth, .headphones, .headphoneBattery, .microphone, .camera, .display]
         case .tasks: [.runner, .terminal, .fileSync, .autoArchive, .remoteFiles, .transferProgress, .transferNearEnd, .servers, .sshRecovered, .xen, .updates]
         case .developer: [.serviceReady, .portConflict, .dependencyInstall, .pythonReady, .docker, .git, .githubActions]
         case .ai: [.aiChat, .aiApproval, .aiActivity, .codex]
@@ -321,6 +322,8 @@ struct PetAlertSettings: View {
         }
         switch kind {
         case .drop: PetDropOptions(sink: sink)
+        case .networkHealth:
+            Button("打开网络状态") { sink.open(.networkHealth) }.buttonStyle(.link).font(.callout)
         case .screenshotClutter, .desktopClutter, .downloadBacklog, .largeDownloads:
             PetFolderLimitOptions(kind: kind, sink: sink)
         case .clipboard, .qr, .code, .multiline, .manual:

@@ -65,7 +65,10 @@ final class AIChatPreferenceFieldsTests: XCTestCase {
 
     func testRegistryHasDistinctAddressableKeysAndValidDefaults() throws {
         let f = try Fixture(self)
-        XCTAssertEqual(f.fields.count, 277)
+        XCTAssertEqual(f.fields.count, 279)
+        XCTAssertEqual(try f.field("shortcuts.toolNetworkHealth").reset, .string("none"))
+        XCTAssertEqual(try f.field("petAlerts.networkHealth").reset, .bool(false))
+        XCTAssertFalse(f.fields.contains { $0.key.hasPrefix("networkHealth.") })
         XCTAssertEqual(try f.field("shortcuts.toolFileEncoding").reset, .string("none"))
         XCTAssertEqual(try f.field("shortcuts.toolTransferEstimate").reset, .string("none"))
         XCTAssertEqual(try f.field("shortcuts.toolWorkdays").reset, .string("none"))

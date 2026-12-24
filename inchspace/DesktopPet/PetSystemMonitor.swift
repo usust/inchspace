@@ -5,6 +5,16 @@ import CoreGraphics
 import IOKit.ps
 import Network
 
+extension PetAlertAction {
+    static func settings(_ title: String, _ pane: String) -> PetAlertAction {
+        PetAlertAction(title) {
+            guard let url = URL(string: "x-apple.systempreferences:\(pane)"), NSWorkspace.shared.open(url) else {
+                throw PetSystemError.settings
+            }
+        }
+    }
+}
+
 @MainActor
 final class PetSystemMonitor: PetAlertMonitor {
     private let kind: PetAlertKind
@@ -80,14 +90,6 @@ final class PetSystemMonitor: PetAlertMonitor {
             .sink { [weak self] _ in if let self { check(self) } }.store(in: &observers)
     }
 
-    private func settings(_ title: String, _ pane: String) -> PetAlertAction {
-        PetAlertAction(title) {
-            guard let url = URL(string: "x-apple.systempreferences:\(pane)"), NSWorkspace.shared.open(url) else {
-                throw PetSystemError.settings
-            }
-        }
-    }
-
     private func watchBattery() {
         // This source is installed only on the main run loop and invalidated before deinit.
         let context = Unmanaged.passUnretained(self).toOpaque()
@@ -106,7 +108,7 @@ final class PetSystemMonitor: PetAlertMonitor {
         if kind == .unplugged {
             guard state.unplugged(reading) else { return }
             sink.post(PetAlert(kind: kind, title: "已切换到电池供电", detail: "剩余电量 \(reading.percent)%",
-                               actions: [settings("电池设置", "com.apple.Battery-Settings.extension")],
+                               actions: [.settings("电池设置", "com.apple.Battery-Settings.extension")],
                                isValid: { [weak self] in self?.state.onBattery == true }))
             return
         }
@@ -119,7 +121,7 @@ final class PetSystemMonitor: PetAlertMonitor {
         case .normal: return
         }
         sink.post(PetAlert(kind: kind, title: title, detail: detail, mood: mood,
-                           actions: [settings("电池设置", "com.apple.Battery-Settings.extension")],
+                           actions: [.settings("电池设置", "com.apple.Battery-Settings.extension")],
                            isValid: { [weak self] in self?.state.battery == reading.state }))
     }
 
@@ -131,7 +133,7 @@ final class PetSystemMonitor: PetAlertMonitor {
         guard state.changedDisk(free: free) else { return }
         let available = ByteCountFormatter.string(fromByteCount: free, countStyle: .file)
         sink.post(PetAlert(kind: kind, title: "启动磁盘空间不足", detail: "剩余 \(available)", mood: .failure,
-                           actions: [settings("储存空间", "com.apple.settings.Storage"),
+                           actions: [.settings("储存空间", "com.apple.settings.Storage"),
                                      PetAlertAction("压缩包清理") { [weak sink] in sink?.open(.archiveCleaner) }],
                            isValid: { [weak self] in self?.state.diskLow == true }))
     }
@@ -173,7 +175,9 @@ final class PetSystemMonitor: PetAlertMonitor {
             Task { @MainActor [weak self, weak monitor] in
                 guard let self, let monitor, self.wifi === monitor else { return }
                 if self.kind == .wifiRestored {
-                    if self.state.wifiRecovered(connected: connected, uptime: ProcessInfo.processInfo.systemUptime) {
+                    if !connected && self.state.wifi != false { self.sink.networkAlerts?.beginWiFiInterruption() }
+                    if self.state.wifiRecovered(connected: connected, uptime: ProcessInfo.processInfo.systemUptime),
+                       self.sink.networkAlerts?.handlesWiFiChange(restored: true) != true {
                         self.sink.post(PetAlert(kind: .wifiRestored, title: "Wi-Fi 连接已恢复", mood: .success,
                                                 isValid: { [weak self] in self?.state.wifi == true }))
                     }
@@ -184,9 +188,10 @@ final class PetSystemMonitor: PetAlertMonitor {
                 // Ignore brief handoffs between access points.
                 self.disconnect = Task { [weak self] in
                     do { try await Task.sleep(for: .seconds(3)) } catch { return }
-                    guard let self, self.state.wifi == false else { return }
+                    guard let self, self.state.wifi == false,
+                          self.sink.networkAlerts?.handlesWiFiChange(restored: false) != true else { return }
                     self.sink.post(PetAlert(kind: .network, title: "Wi-Fi 已断开", mood: .offline,
-                                            actions: [self.settings("Wi-Fi 设置", "com.apple.wifi-settings-extension")],
+                                            actions: [.settings("Wi-Fi 设置", "com.apple.wifi-settings-extension")],
                                             isValid: { [weak self] in self?.state.wifi == false }))
                 }
             }
@@ -201,7 +206,7 @@ final class PetSystemMonitor: PetAlertMonitor {
         guard state.changedHeadphones(resolved, transport: transport) else { return }
         let now = state.headphone
         sink.post(PetAlert(kind: kind, title: now == nil ? "已切离蓝牙耳机" : "已切到蓝牙耳机", detail: route.name,
-                           actions: [settings("声音设置", "com.apple.Sound-Settings.extension")],
+                           actions: [.settings("声音设置", "com.apple.Sound-Settings.extension")],
                            isValid: { [weak self] in self?.started == true && self?.state.headphone == now }))
     }
 
@@ -214,7 +219,7 @@ final class PetSystemMonitor: PetAlertMonitor {
         let device = camera ? "摄像头" : "麦克风"
         sink.post(PetAlert(kind: kind, title: device + (active ? "正在使用" : "已停止使用"),
                            detail: active ? "可在控制中心查看使用它的应用。" : "",
-                           actions: [settings("隐私设置", "com.apple.preference.security?\(privacy)")],
+                           actions: [.settings("隐私设置", "com.apple.preference.security?\(privacy)")],
                            isValid: { [weak self] in self?.started == true && self?.state.inUse == active }))
     }
 
@@ -234,7 +239,7 @@ final class PetSystemMonitor: PetAlertMonitor {
         let adding = !change.added.isEmpty
         sink.post(PetAlert(kind: kind, title: adding ? "显示器已连接" : "显示器已断开",
                            detail: (adding ? change.added : change.removed).joined(separator: "、"),
-                           actions: [settings("显示器设置", "com.apple.Displays-Settings.extension")],
+                           actions: [.settings("显示器设置", "com.apple.Displays-Settings.extension")],
                            isValid: { [weak self, external] in self?.state.displays == external }))
     }
 

@@ -845,6 +845,7 @@ final class InchspaceApplicationDelegate: NSObject, NSApplicationDelegate, Obser
         AppVisibilityController.shared.start()
         ScreenTranslationController.shared.start()
         ToolShortcuts.shared.start()
+        NetworkHealthStore.shared.start()
         DesktopPetController.shared.start()
     }
 
@@ -942,6 +943,7 @@ final class InchspaceApplicationDelegate: NSObject, NSApplicationDelegate, Obser
         ToolShortcuts.shared.suspend()
         BitwardenQuickPanel.shared.close()
         ScreenTranslationController.shared.suspendShortcuts()
+        NetworkHealthStore.shared.stop()
         DesktopPetController.shared.prepareForTermination()
     }
 }

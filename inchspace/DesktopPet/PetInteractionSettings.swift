@@ -19,6 +19,7 @@ extension PetAlertSink {
         if quiet { return "免打扰中" }
         if statuses[kind] != nil { return "请查看状态" }
         switch kind {
+        case .networkHealth: return networkAlerts?.monitoring == true ? "等待事件" : "待开启自动监测"
         case .clipboard: return PetClipboardType.allCases.contains(where: allows) ? "已开启" : "待选择识别内容"
         case .drop: return PetDropAction.allCases.contains(where: allows) ? "已开启" : "待选择拖放操作"
         case .dock where options.dockToWindow && !AXIsProcessTrusted(): return "跟随待授权"

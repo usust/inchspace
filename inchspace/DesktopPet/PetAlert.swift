@@ -3,7 +3,7 @@ import Combine
 
 nonisolated enum PetAlertKind: String, CaseIterable, Sendable {
     case downloads, screenshots, clipboard, calendar, reminders
-    case battery, disk, volume, network, headphones, microphone, camera, display, breakTime
+    case battery, disk, volume, network, networkHealth, headphones, microphone, camera, display, breakTime
     case runner, terminal, fileSync, autoArchive, remoteFiles, servers, xen, aiChat, codex, updates
     case wechat, qq, feishu, messages
     case music, idle, night
@@ -56,11 +56,14 @@ struct PetAlert: Identifiable {
     let thumbnail: NSImage?
     let mood: PetMood
     let actions: [PetAlertAction]
+    /// A queued alert can expire before it reaches the bubble. Resuming or replaying can present it again.
+    let onDisplay: (@MainActor () -> Void)?
     let isValid: @MainActor () -> Bool
 
     init(kind: PetAlertKind, title: String, detail: String = "", symbol: String? = nil,
          thumbnail: NSImage? = nil, mood: PetMood = .normal, actions: [PetAlertAction] = [],
-         fileCount: Int = 1, files: [PetFile] = [], isValid: @escaping @MainActor () -> Bool = { true }) {
+         fileCount: Int = 1, files: [PetFile] = [], onDisplay: (@MainActor () -> Void)? = nil,
+         isValid: @escaping @MainActor () -> Bool = { true }) {
         self.fileCount = fileCount
         self.files = files
         self.kind = kind
@@ -70,6 +73,7 @@ struct PetAlert: Identifiable {
         self.thumbnail = thumbnail
         self.mood = mood
         self.actions = actions
+        self.onDisplay = onDisplay
         self.isValid = isValid
     }
 }
@@ -99,6 +103,7 @@ final class PetAlertSink: ObservableObject {
     private var cleanup: Task<Void, Never>?
     private var activities: [PetActivity] = []
     weak var repository: LaunchpadRepository?
+    weak var networkAlerts: NetworkPetAlertBridge?
     @Published private(set) var enabled: Set<PetAlertKind>
     @Published private(set) var statuses: [PetAlertKind: String] = [:]
     @Published private(set) var notice: PetAlert?
@@ -216,6 +221,7 @@ final class PetAlertSink: ObservableObject {
         if value {
             for kind in PetAlertKind.allCases where enabled.contains(kind) { start(kind) }
         } else {
+            networkAlerts?.forgetDeliveries()
             for monitor in monitors.values { monitor.stop() }
             monitors.removeAll()
             activities.removeAll()
@@ -255,6 +261,7 @@ final class PetAlertSink: ObservableObject {
     }
 
     func invalidate(_ kind: PetAlertKind) {
+        if kind == .networkHealth { networkAlerts?.forgetDeliveries() }
         if pendingRequest?.context?.alert.kind == kind { pendingRequest = nil }
         if missed.contains(where: { $0.alert?.kind == kind }) { missed.removeAll { $0.alert?.kind == kind } }
         activities.removeAll { $0.kind == kind }

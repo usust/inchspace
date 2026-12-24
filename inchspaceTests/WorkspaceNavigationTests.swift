@@ -244,8 +244,22 @@ final class WorkspaceNavigationTests: XCTestCase {
 
     func testSidebarContainsEveryDestinationOnce() {
         let items = SidebarDestination.workspaceItems + ToolSection.allCases.flatMap(\.destinations)
-        XCTAssertEqual(items.count, 32)
+        XCTAssertEqual(items.count, 33)
         XCTAssertEqual(Set(items), Set(SidebarDestination.allCases))
+    }
+
+    func testNetworkHealthIsSearchableWithoutStartingAMonitor() {
+        XCTAssertEqual(SidebarDestination.networkHealth.section, .connections)
+        let index = WorkspaceSearchIndex()
+        let catalog = OverviewToolLibrary.toolEntries + WorkspaceEntry.toolboxEntries
+        for term in ["网络状态", "网络监测", "网络延迟", "内网", "公网", "外网", "网络检测", "网络监控", "Ping"] {
+            XCTAssertEqual(index.matches(term, entries: catalog).first?.id, .tool(.networkHealth), term)
+            let match = SettingsSearchEntry.matches(term).first
+            XCTAssertEqual(match?.target, .tool(.networkHealth), term)
+            XCTAssertNil(match?.action)
+        }
+        XCTAssertEqual(PinnedTools(rawValue: "networkHealth").destinations, [.networkHealth])
+        XCTAssertTrue(ToolTrigger.choices.contains(.tool(.networkHealth)))
     }
 
     func testLocalComparisonIsAnIndependentFileTool() {

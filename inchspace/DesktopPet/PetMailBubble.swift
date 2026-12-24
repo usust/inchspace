@@ -51,6 +51,7 @@ final class PetMailBubble: NSPanel {
         if sink.options.privateMode {
             showIcon(alert.kind.symbol, hover: { sink.hover($0, id: alert.id) }) { sink.respond(to: alert.id) }
         } else { present(.alert(alert, sink), hover: { sink.hover($0, id: alert.id) }) }
+        if isVisible { alert.onDisplay?() }
     }
 
     func dismiss() {

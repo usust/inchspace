@@ -20,7 +20,7 @@ enum ToolSection: String, CaseIterable, Identifiable {
         switch self {
         case .development: [.projects, .terminal, .runner, .toolbox, .pythonEnvironments, .environmentVariables, .radixCalculator, .codexChats]
         case .files: [.remoteFiles, .fileSync, .directoryComparison, .pdfPageSizes, .fileEncoding, .autoArchive, .archiveCleaner]
-        case .connections: [.servers, .developer, .portManager, .hotspot]
+        case .connections: [.servers, .networkHealth, .developer, .portManager, .hotspot]
         case .system: [.appLanguage, .appRepair, .sleepConfiguration]
         case .productivity: [.screenTranslation, .qrCodeReader, .imageMetadata, .workdays, .transferEstimate, .desktopPet, .bitwarden]
         }
@@ -31,7 +31,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Codable, Transferab
     case overview, workspace, aiChat
     case projects, terminal, runner, toolbox, pythonEnvironments, environmentVariables, radixCalculator, codexChats
     case servers, remoteFiles, fileSync, directoryComparison, pdfPageSizes, fileEncoding, autoArchive, archiveCleaner
-    case developer, portManager, hotspot, appLanguage, appRepair, sleepConfiguration
+    case developer, portManager, hotspot, networkHealth, appLanguage, appRepair, sleepConfiguration
     case screenTranslation, qrCodeReader, imageMetadata, workdays, transferEstimate, desktopPet, bitwarden
 
     var id: Self { self }
@@ -70,6 +70,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Codable, Transferab
         case .developer: "Hosts 管理"
         case .portManager: "端口管理"
         case .hotspot: "热点助手"
+        case .networkHealth: "网络状态"
         case .appLanguage: "应用语言"
         case .appRepair: "应用修复"
         case .sleepConfiguration: "睡眠配置"
@@ -107,6 +108,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Codable, Transferab
         case .developer: "point.3.connected.trianglepath.dotted"
         case .portManager: "network"
         case .hotspot: "personalhotspot"
+        case .networkHealth: "waveform.path.ecg"
         case .appLanguage: "character.bubble"
         case .appRepair: "wrench.and.screwdriver"
         case .sleepConfiguration: "moon.zzz"
@@ -144,6 +146,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Codable, Transferab
         case .developer: "编辑本机域名与 IP 映射"
         case .portManager: "查看监听端口与占用进程"
         case .hotspot: "通过 Mac 的 Wi-Fi 热点共享上网连接"
+        case .networkHealth: "检测内网、公网与外网的连接和延迟，查看异常与恢复记录"
         case .appLanguage: "按语言查找应用，为单个或多个应用指定语言"
         case .appRepair: "检查与修复应用启动问题"
         case .sleepConfiguration: "临时保持唤醒，设置系统睡眠、屏幕休眠和屏保启动时间"
@@ -177,6 +180,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Codable, Transferab
         case .codexChats: "会话 历史记录 归档 chat thread session cwd 工作目录"
         case .portManager: "TCP UDP port"
         case .hotspot: "互联网共享 网络共享 无线 WiFi 访客 上网 Internet Sharing hotspot"
+        case .networkHealth: "内网 公网 外网 网络检测 网络监测 网络监控 网络延迟 网络质量 网络异常 网络诊断 网关 Ping ICMP HTTPS 延迟趋势 network latency"
         case .sleepConfiguration: "电池 外接电源 屏幕保护程序 屏保时间 screensaver screen saver 防止睡眠 防休眠 保持唤醒 caffeinate"
         case .runner: "launchd Homebrew 任务 搜索任务 任务搜索 任务状态 任务分组 运行日志 实时日志 日志搜索 上下文 错误输出 stderr 运行历史 耗时趋势 对比输出 输出对比 关联项目 按任务排查失败 失败排查 启动失败 运行失败"
         case .appLanguage: "按语言查找应用 语言代码 声明语言"

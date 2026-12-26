@@ -3,6 +3,36 @@
     <channel>
         <title>inchspace</title>
         <item>
+            <title>0.0.28</title>
+            <pubDate>Sat, 26 Dec 2026 08:40:27 +0800</pubDate>
+            <link>https://github.com/usust/inchspace</link>
+            <sparkle:version>28</sparkle:version>
+            <sparkle:shortVersionString>0.0.28</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>26.5</sparkle:minimumSystemVersion>
+            <description sparkle:format="markdown"><![CDATA[# inchspace 0.0.28
+
+## 新增「Mac 互联」
+
+- 两台 Mac 使用同一 Apple 账户并开启 iCloud 云盘后，在「全部工具 → 连接与设备 → Mac 互联」分别开启「我的 Mac」，即可自动发现设备。公告、授权和接入凭证会在个人 iCloud 云盘中加密同步。允许本地网络访问后，应用会优先尝试局域网直连。
+- 可共享本机文件夹并设置只读或读写权限。对方可以浏览、下载，或在读写授权下上传文件、新建文件夹、重命名和删除普通文件。删除不会经过废纸篓，请在确认前核对设备和路径。
+- 没有实时连接时，目录操作和不超过 32 MiB 的文件可以按设置回退到 iCloud 云盘。实时连接支持单个最大 32 GiB 的文件，使用 2 MiB 分块、SHA-256 校验和断点续传。源文件变化、目标冲突或结果未知时会停止并要求核对，不会盲目重放修改。
+- 跨网时可在「公网连接」部署自己的 Linux 私有中继。服务器需要 Linux AMD64 或 ARM64、systemd 247 及以上，默认开放 TCP 8443 和 TCP/UDP 3478。局域网直连、WebRTC 直连和中继转发均使用端到端加密数据。
+- 「远程协助」每次都由被协助方选择共享显示器和是否允许键鼠控制，可随时停止。剪贴板只支持用户主动传递的文本。
+
+## AI、桌宠与服务器管理
+
+- 「终端上下文」和「最近输出」默认关闭。开启前会明确展示将发送的会话信息和输出范围，并继续要求敏感信息遮盖。终端中的「询问 AI」只会把选区放入输入框，仍需用户确认发送。自动执行只覆盖低风险命令，其他命令逐次确认。
+- 工具栏的「问 AI」会按当前模块提供受控能力上限和安全摘要。桌宠的「AI 已回复」只在真实模型生成完整回答时出现，本机撤销或未提交结果不会冒用模型提醒。
+- 邮件删除、桌宠破坏性操作和错过提醒增加二次确认或安全摘要。删除前会再次核对同一封邮件及账户，取消或目标变化都不会执行。
+- Xen 虚拟机页面可以把已选 VM 的 SSH 地址、端口和可识别的 IP 保存到服务器列表，保存前仍可修改和确认，Xen 连接不会自动改变保存后的 SSH 地址。
+
+## 网络状态改进
+
+- 自动监测按每个目标近期正常响应的平均耗时和波动幅度判断是否明显变慢。长期稳定的高延迟不会触发提醒。连续 3 次明显变慢或连续 3 次失败后才提醒，连续 2 次恢复正常后提示恢复。
+]]></description>
+            <enclosure url="https://github.com/usust/inchspace/releases/download/v0.0.28/inchspace-0.0.28.dmg" length="61871466" type="application/octet-stream" sparkle:edSignature="UxokTqbZt2sv01fi5I69jve3Fs1KMZ2dyUWzpbGX93mVm6aHdtj2yL8tcKNcUONA26YY5adjXUhVyCq6GTzJDg=="/>
+        </item>
+        <item>
             <title>0.0.27</title>
             <pubDate>Thu, 24 Dec 2026 22:52:07 +0800</pubDate>
             <link>https://github.com/usust/inchspace</link>
@@ -44,29 +74,6 @@
 - 在「远程文件」点击「打开 SSH 终端」，会优先回到同一台服务器、同一目录的可用分屏。没有匹配的分屏时，会在该目录新建会话，保留原会话中的程序和未提交的输入。
 ]]></description>
             <enclosure url="https://github.com/usust/inchspace/releases/download/v0.0.26/inchspace-0.0.26.dmg" length="43417801" type="application/octet-stream" sparkle:edSignature="7gJ5b/YAR8rVZv9wTtGVJ1WgCipRB+IwkuQrVy89ygKSyeILUl0kaMbqHu4BAYYYHld59cBqxulIGnEBj+YABw=="/>
-        </item>
-        <item>
-            <title>0.0.25</title>
-            <pubDate>Wed, 23 Dec 2026 08:14:20 +0800</pubDate>
-            <link>https://github.com/usust/inchspace</link>
-            <sparkle:version>25</sparkle:version>
-            <sparkle:shortVersionString>0.0.25</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>26.5</sparkle:minimumSystemVersion>
-            <description sparkle:format="markdown"><![CDATA[# inchspace 0.0.25
-
-**智能助手权限有变化。** 升级前的单次同意不会转为长期授权。首次需要授权时，可保留「每次询问」，也可分别允许助手自动查询和修改常规配置、向所选服务发送必要的脱敏结果。授权跨对话和重启保留，可在「设置 → AI → 智能助手权限」撤销。运行命令、恢复同步、切换 AI 服务等操作仍需确认。
-
-- 「AI 对话」现有 52 项工具。可直接要求助手调整启动台布局、终端字号等设置。在原对话中点「撤销」可恢复最近一批可撤销的修改，之后改过的值会跳过。退出应用后撤销记录会清除。
-- 「项目工作区」支持用现有项目作模板、调整启动顺序、对比两个项目的关联和启动设置。打开「资源引用」可查看哪些项目共用了同一项资源。
-- 「运行中心」支持按名称、分组或端口搜索任务，查看日志上下文、失败记录和耗时趋势。两次运行都保留了输出时，可逐处对比差异。终端可查找已打开的标签页。服务器状态会区分「连接失败」和「离线」，过期结果标为「待复检」。
-- 「文件同步」可按目录核对预览中的覆盖和删除项，估算传输用时，并跨历史版本查找旧文件。「自动归档」可在「整理记录」中核对并撤销整批操作。遇到冲突时会停止，已完成的撤销会保留，下次只列出剩余操作。
-- 新增「本机目录对比」，可查看两侧独有文件、容量变化和跳过原因。对比依据是路径、类型、大小和修改时间，属性相同的文件仍可能有不同内容。
-- 新增 PDF 页面尺寸检查、文本文件编码检查、图片二维码读取器和图片元数据检查。可在本机查找混用纸张的页面、定位无效字节、读取多个二维码，或检查图片中是否含有定位等信息。
-- 「开发工具箱」新增文本对比与检查、列表运算、表格转 JSON、逐行 JSON、配色检查、Cron 预览、跨时区排期和网址参数核对等功能。「Python 环境」可在 Python 3.8 及以上版本中对比包版本、生成和核对固定版本清单。
-- 新增「工作日计算器」和「传输用时估算」。节假日和调休需自行设置。「睡眠配置」可临时阻止系统因闲置而睡眠，屏幕仍可休眠。
-- 可在「设置 → 数据与备份」只读对比两份备份共有的分区，在「帮助 → 键盘快捷键」搜索操作和组合键。启动台可集中查看已知不可用的收藏并重新定位。
-]]></description>
-            <enclosure url="https://github.com/usust/inchspace/releases/download/v0.0.25/inchspace-0.0.25.dmg" length="43162763" type="application/octet-stream" sparkle:edSignature="gX++GIjLsgbQELDmfWucFn1lvZBKifyE/4mHDuJjHMPw1S+IThYKXsOGHa9Kp+2uyOnmv8SChO/kxDOpfb0hBA=="/>
         </item>
     </channel>
 </rss>

@@ -38,7 +38,9 @@ struct ServerDashboardView: WorkspacePage {
     var pageContent: some View {
         VStack(spacing: 0) {
             if let cluster = xenStore.clusters.first(where: { $0.id == openClusterID }) {
-                XenClusterView(store: xenStore, cluster: cluster) { openClusterID = nil }
+                XenClusterView(store: xenStore, cluster: cluster, addServers: { drafts in
+                    editorPresentation = ServerEditorPresentation(virtualMachines: drafts)
+                }) { openClusterID = nil }
             } else {
                 serverList
                     .appInspector(isPresented: $showsInspector, storageKey: "servers.inspectorWidth", selectionKey: selection, width: 340) {
@@ -70,11 +72,11 @@ struct ServerDashboardView: WorkspacePage {
             Button("好", role: .cancel) { xenStore.error = nil }
         } message: { Text(xenStore.error ?? "") }
         .sheet(item: $editorPresentation) { presentation in
-            ServerEditorView(manager: manager, server: presentation.server, dependencies: dependencies) { saved in
+            ServerEditorView(manager: manager, presentation: presentation, dependencies: dependencies) { ids in
                 openClusterID = nil
                 scope = "all"
                 serverSearch = ""
-                selection = [saved.id.uuidString]
+                selection = Set(ids.map(\.uuidString))
                 showsInspector = true
             }
         }
@@ -451,11 +453,6 @@ struct ServerDashboardView: WorkspacePage {
         pendingLocation = nil
         dependencies.locate(location, review: activity.review)
     }
-}
-
-struct ServerEditorPresentation: Identifiable {
-    let id = UUID()
-    var server: Server?
 }
 
 struct DashboardQuickConnectView: View {

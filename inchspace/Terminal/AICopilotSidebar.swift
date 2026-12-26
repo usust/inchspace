@@ -237,7 +237,7 @@ struct AICopilotSidebar: View {
 
     private var contextChip: some View {
         Button { settings.terminalContextEnabled.toggle() } label: {
-            Label(settings.terminalContextEnabled ? "终端上下文已开启" : "终端上下文已关闭",
+            Label(settings.terminalContextEnabled ? "将附带会话元数据" : "会话元数据默认不发送",
                   systemImage: settings.terminalContextEnabled ? "terminal.fill" : "terminal")
                 .font(.caption)
                 .foregroundStyle(settings.terminalContextEnabled ? Color.accentColor : .secondary)
@@ -246,7 +246,7 @@ struct AICopilotSidebar: View {
         .buttonBorderShape(.capsule)
         .controlSize(.small)
         .accessibilityValue(settings.terminalContextEnabled ? "已开启" : "已关闭")
-        .help("开启后，发送消息时会附带当前终端的上下文")
+        .help("默认不发送。开启后，发送问题时会附带会话类型、工作目录、用户名、主机名、上次命令和退出码；最近输出由单独开关控制")
     }
 
     private var remoteLabel: String {

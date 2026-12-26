@@ -147,7 +147,8 @@ extension DesktopPetController {
         let menu = NSMenu()
         for item in alerts.missed {
             let time = item.date.formatted(date: .omitted, time: .shortened)
-            let title = item.title(privateMode: alerts.options.privateMode).replacingOccurrences(of: "\n", with: " ")
+            let title = item.title(privateMode: alerts.options.privateMode, detailsVisible: alerts.revealsDetails)
+                .replacingOccurrences(of: "\n", with: " ")
             let id = item.id
             menu.addItem(PetCommandItem("\(time)   \(title.prefix(42))", symbol: item.alert?.kind.symbol ?? "envelope") { [weak self] in
                 Task { [weak self] in

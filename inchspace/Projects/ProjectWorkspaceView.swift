@@ -142,7 +142,11 @@ struct ProjectWorkspaceView: WorkspacePage {
 
     var pageContent: some View {
         VStack(spacing: 0) {
-            if let notice = store.notice ?? chat.startError { AppBanner(notice, severity: store.loadFailed ? .error : .info).padding(12) }
+            if let feedback = store.feedback {
+                AppBanner(feedback.text, severity: feedback.severity).padding(12)
+            } else if let error = chat.startError {
+                AppBanner(error, severity: .error).padding(12)
+            }
             if let progress = store.launchProgress {
                 HStack {
                     ProgressView().controlSize(.small)
@@ -295,7 +299,7 @@ struct ProjectWorkspaceView: WorkspacePage {
                                 let ref = startup[index]
                                 let name = resources[ref]?.entry.title ?? "\(ref.kind.page.title) · 关联失效"
                                 let remedy = ref.kind == .task && resources[ref] != nil ? "请检查运行状态、工作目录和 Python 环境。" : "请重新定位或编辑项目中的关联。"
-                                store.notice = "无法启动第 \(index + 1) 项“\(name)”。\(remedy)"
+                                store.showNotice("无法启动第 \(index + 1) 项“\(name)”。\(remedy)", severity: .error)
                             } else { attempt { plan = try ProjectLaunchPlan(project: project, resolve: resolve) } }
                         }.buttonStyle(.borderedProminent).fixedSize()
                     }
@@ -365,7 +369,7 @@ struct ProjectWorkspaceView: WorkspacePage {
     }
 
     private func attempt(_ operation: () throws -> Void) {
-        do { try operation() } catch { store.notice = error.localizedDescription }
+        do { try operation() } catch { store.showNotice(error.localizedDescription, severity: .error) }
     }
 
     private func saveProject(_ draft: WorkspaceProject) throws {

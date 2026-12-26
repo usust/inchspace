@@ -215,6 +215,7 @@ extension AIChatStore {
             return summary
         }
         guard !summaries.isEmpty else { return }
+        run.request.replySource = .localToolResult
         run.request.pending = ""
         chat.messages[chat.messages.count - 1].content = summaries.joined(separator: "\n\n")
     }

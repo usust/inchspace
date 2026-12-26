@@ -192,6 +192,91 @@ final class RemoteFileWorkspaceTests: XCTestCase {
         XCTAssertEqual(workspace.tabs.count, 2)
     }
 
+    func testMacLinkRequiresHostTrustThenOperatesOnTheRemoteHomeOnly() async throws {
+        let (workspace, manager) = try makeWorkspace([], trusted: false)
+        defer { workspace.disconnectAll() }
+        let device = try MacLinkDevice(name: "书房", host: "Studio.local.", share: "访达共享").validated()
+        var draft = try XCTUnwrap(ServerEditorPresentation(macName: device.title, host: device.host).macDraft)
+        draft.user = "alex"
+        let login = SSHCredential(id: draft.credentialID, serverID: draft.id, authentication: .agent)
+        try manager.saveServer(draft, credential: login, password: nil, adding: true)
+        let server = try XCTUnwrap(device.logins(in: manager).first)
+        let tab = workspace.active
+        workspace.open(server, in: manager, directory: "~")
+        try await wait { tab.pendingTrust != nil }
+        let trust = try XCTUnwrap(tab.pendingTrust)
+        XCTAssertEqual(trust.host, device.host)
+        XCTAssertTrue(tab.remoteItems.isEmpty)
+        tab.trustAndConnect(trust, server: server, credential: login)
+        try await wait { tab.connectionState == .connected && !tab.isRemoteLoading }
+        XCTAssertEqual(tab.remotePath, remote.path)
+        XCTAssertEqual(tab.localPath, local.path)
+
+        tab.promptForNewDirectory(isLocal: false)
+        var create = try XCTUnwrap(tab.fileNamePrompt)
+        create.name = "项目 草稿"
+        tab.applyFileNamePrompt(create)
+        try await wait { tab.remoteItems.first?.name == create.name }
+        tab.promptForRename(try XCTUnwrap(tab.remoteItems.first), isLocal: false)
+        var rename = try XCTUnwrap(tab.fileNamePrompt)
+        rename.name = "项目 定稿"
+        tab.applyFileNamePrompt(rename)
+        try await wait { tab.remoteItems.first?.name == rename.name }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: remote.path), [rename.name])
+        try await tab.delete(XCTUnwrap(tab.remoteItems.first), local: false, generation: tab.connectionGeneration)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: remote.path).isEmpty)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: local.path).isEmpty)
+        XCTAssertNil(tab.presentedError)
+    }
+
+    func testPublicMacLinkIsolatesLoginsAndHostTrustByPortAndRoundTripsBinaryFile() async throws {
+        let (workspace, manager) = try makeWorkspace([], trusted: false)
+        defer { workspace.disconnectAll() }
+        let device = try MacLinkDevice(name: "书房", host: "Home.example.", publicSSHPort: 2222).validated()
+        let other = try MacLinkDevice(name: "客厅", host: "home.example", publicSSHPort: 2223).validated()
+        for mac in [other, device] {
+            let presentation = ServerEditorPresentation(macName: mac.title, host: mac.host, publicSSHPort: mac.publicSSHPort)
+            var draft = try XCTUnwrap(presentation.macDraft)
+            draft.user = "alex"
+            let credential = SSHCredential(id: draft.credentialID, serverID: draft.id, authentication: .agent)
+            try manager.saveServer(draft, credential: credential, password: nil, adding: true)
+        }
+        let logins = device.logins(in: manager)
+        XCTAssertEqual(logins.map(\.port), [2222])
+        XCTAssertEqual(other.logins(in: manager).map(\.port), [2223])
+        let server = try XCTUnwrap(logins.first)
+
+        // The same fixture key has already been trusted for the other Mac on this domain.
+        let otherKey = "[home.example]:2223 ssh-ed25519 fixture"
+        try Data((otherKey + "\n").utf8).write(to: knownHosts)
+        workspace.open(server, in: manager, directory: "~")
+        let tab = workspace.active
+        try await wait { tab.pendingTrust != nil }
+        let trust = try XCTUnwrap(tab.pendingTrust)
+        XCTAssertEqual(trust.host, "[home.example]:2222")
+        XCTAssertFalse(trust.changed)
+        XCTAssertEqual(trust.keyLine, "[home.example]:2222 ssh-ed25519 fixture")
+        tab.trustAndConnect(trust, server: server, credential: manager.credential(for: server))
+        try await wait { tab.connectionState == .connected && !tab.isRemoteLoading }
+        let keys = try String(contentsOf: knownHosts, encoding: .utf8).split(separator: "\n").map(String.init)
+        XCTAssertEqual(Set(keys), [otherKey, trust.keyLine])
+
+        let source = local.appending(path: "跨网 测试.bin")
+        let payload = Data(UInt8.min...UInt8.max)
+        try payload.write(to: source)
+        tab.uploadURLs([source], to: tab.remotePath, generation: tab.connectionGeneration)
+        try await wait { tab.remoteItems.first?.name == source.lastPathComponent }
+        XCTAssertEqual(try Data(contentsOf: remote.appending(path: source.lastPathComponent)), payload)
+        let downloads = local.appending(path: "下载")
+        try FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: false)
+        tab.navigateLocal(to: downloads.path)
+        tab.download(tab.remoteItems)
+        try await wait { workspace.transfers.transfers.count == 2 && workspace.transfers.transfers.allSatisfy { $0.state == .completed } }
+        XCTAssertEqual(tab.localItems.first?.name, source.lastPathComponent)
+        XCTAssertEqual(try Data(contentsOf: downloads.appending(path: source.lastPathComponent)), payload)
+        XCTAssertNil(tab.presentedError)
+    }
+
     func testSSHDirectoryUsesRemoteHomeAfterTrustAndOnTabReuse() async throws {
         let (workspace, manager) = try makeWorkspace([first], trusted: false)
         defer { workspace.disconnectAll() }

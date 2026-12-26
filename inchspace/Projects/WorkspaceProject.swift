@@ -111,12 +111,17 @@ extension WorkspaceProject {
     }
 }
 
+struct ProjectNotice: Equatable {
+    let text: String
+    let severity: AppSeverity
+}
+
 @MainActor
 final class ProjectStore: ObservableObject {
     @Published private(set) var projects: [WorkspaceProject] = []
     @Published private(set) var loadFailed = false
     @Published var selectedID: UUID?
-    @Published var notice: String?
+    @Published private(set) var feedback: ProjectNotice?
     @Published private(set) var launching: UUID?
     @Published private(set) var closing: UUID?
     @Published private(set) var launchProgress: String?
@@ -126,6 +131,8 @@ final class ProjectStore: ObservableObject {
     private let docker: ProjectDockerManager
     private let url: URL
 
+    var notice: String? { feedback?.text }
+    var noticeSeverity: AppSeverity { feedback?.severity ?? .info }
     var isBusy: Bool { launching != nil || closing != nil || terminating }
     var dockerClient: any ProjectDockerClient { docker.client }
 
@@ -144,8 +151,16 @@ final class ProjectStore: ObservableObject {
             selectedID = saved.first(where: \.pinned)?.id ?? saved.first?.id
         } catch {
             loadFailed = true
-            notice = "项目无法读取，已保留原文件并停止写入。\(error.localizedDescription)"
+            showNotice("项目无法读取，已保留原文件并停止写入。\(error.localizedDescription)", severity: .error)
         }
+    }
+
+    func showNotice(_ text: String, severity: AppSeverity) {
+        feedback = ProjectNotice(text: text, severity: severity)
+    }
+
+    func clearNotice() {
+        feedback = nil
     }
 
     func save(_ draft: WorkspaceProject) throws {
@@ -174,18 +189,21 @@ final class ProjectStore: ObservableObject {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try PrivateFile.writeAtomically(JSONEncoder().encode(value), to: url)
         projects = value
-        notice = nil
+        clearNotice()
     }
 
     func extras(python: PythonEnvironmentStore, chat: AIChatStore) -> WorkspaceExtras {
         WorkspaceExtras(entries: {
             let names = WorkspaceProject.displayNames(self.projects)
-            return self.projects.map { project in
+            let projectEntries = self.projects.map { project in
                 let suffix = names[project.id].map { String($0.dropFirst(project.name.count)) } ?? ""
                 return WorkspaceEntry(id: .project(project.id), title: project.name,
                                       subtitle: "项目\(suffix) · \(project.resourceSummary)")
-            } +
-            python.environments.map { WorkspaceEntry(id: .python($0.id), title: $0.name, subtitle: "Python 环境") }
+            }
+            let pythonEntries = python.environments.map {
+                WorkspaceEntry(id: .python($0.id), title: $0.name, subtitle: "Python 环境")
+            }
+            return projectEntries + pythonEntries + self.linkedConversationEntries(chat: chat)
         }, isValid: { target in
             switch target {
             case .project(let id): self.projects.contains { $0.id == id }
@@ -204,6 +222,27 @@ final class ProjectStore: ObservableObject {
         }, selectedProjectID: { self.selectedID })
     }
 
+    private func linkedConversationEntries(chat: AIChatStore) -> [WorkspaceEntry] {
+        let names = WorkspaceProject.displayNames(projects)
+        var order: [UUID] = []
+        var projectsByConversation: [UUID: [String]] = [:]
+        for project in projects {
+            let projectName = names[project.id] ?? project.name
+            for reference in project.resources where reference.kind == .conversation {
+                if projectsByConversation[reference.objectID] == nil { order.append(reference.objectID) }
+                guard projectsByConversation[reference.objectID]?.contains(projectName) != true else { continue }
+                projectsByConversation[reference.objectID, default: []].append(projectName)
+            }
+        }
+        return order.compactMap { id in
+            guard let session = chat.sessions.first(where: { $0.id == id }), !session.info.isBlank,
+                  let projectNames = projectsByConversation[id], !projectNames.isEmpty else { return nil }
+            let context = projectNames.map { "“\($0)”" }.joined(separator: "、")
+            return WorkspaceEntry(id: .conversation(id), title: session.info.title,
+                                  subtitle: "AI 对话 · 项目\(context)")
+        }
+    }
+
     func isRunning(_ id: UUID) -> Bool {
         docker.hasSession(id) || runner?.hasProjectRun(id) == true
     }
@@ -220,7 +259,7 @@ final class ProjectStore: ObservableObject {
         guard !isBusy, !isRunning(plan.id) else { return }
         launching = plan.id
         stopping = false
-        notice = nil
+        clearNotice()
         defer { launching = nil; launchProgress = nil; stopping = false }
         var completed = 0
         var startedCommand = false
@@ -251,24 +290,33 @@ final class ProjectStore: ObservableObject {
                 if case .run = entry.action { startedCommand = true }
                 completed += 1
             }
-            if project.dockerContainers.isEmpty { notice = "“\(project.name)”已启动 \(completed) 项。" }
+            if project.dockerContainers.isEmpty { showNotice("“\(project.name)”已启动 \(completed) 项。", severity: .success) }
             else {
                 let actions = completed == 0 ? "" : "，已启动 \(completed) 项"
-                notice = "“\(project.name)”的 \(project.dockerContainers.count) 个容器已就绪\(actions)。"
+                showNotice("“\(project.name)”的 \(project.dockerContainers.count) 个容器已就绪\(actions)。", severity: .success)
             }
         } catch {
             let count = plan.actions.isEmpty ? "" : "已启动 \(completed)/\(plan.actions.count) 项，"
             let reason = error is CancellationError ? "已取消后续启动。" : "后续操作已停止。\(error.localizedDescription)"
             var message = "“\(project.name)”" + count + reason
+            let cleanup: ProjectDockerManager.Release?
             if !startedCommand, docker.hasSession(plan.id) {
                 stopping = true
                 // Switching pages cancels the launch task. Cleanup must still reach Docker.
-                let cleanup = await Task { await docker.release(plan.id, progress: progress) }.value
-                message += cleanup.message
+                let result = await Task { await docker.release(plan.id, progress: progress) }.value
+                message += result.message
+                cleanup = result
             } else if startedCommand, isRunning(plan.id) {
                 message += "可点「停止项目」结束已启动的服务。"
+                cleanup = nil
+            } else {
+                cleanup = nil
             }
-            notice = message
+            let severity: AppSeverity
+            if let cleanup, !cleanup.failed.isEmpty { severity = .error }
+            else if error is CancellationError || completed > 0 || cleanup?.changed.isEmpty == false { severity = .warning }
+            else { severity = .error }
+            showNotice(message, severity: severity)
         }
     }
 
@@ -279,22 +327,23 @@ final class ProjectStore: ObservableObject {
     func stop(_ plan: ProjectStopPlan) async {
         guard !isBusy else { return }
         guard stopPlan(for: plan.project) == plan else {
-            notice = "项目的运行状态已变更，请重新核对后停止。"
+            showNotice("项目的运行状态已变更，请重新核对后停止。", severity: .warning)
             return
         }
         closing = plan.id
-        notice = nil
+        clearNotice()
         defer { closing = nil; launchProgress = nil }
         if let runner, !plan.runs.isEmpty {
             launchProgress = "正在停止“\(plan.project.name)”的命令任务…"
             guard await runner.stopProjectRuns(plan.runs, projectID: plan.id) else {
-                notice = "“\(plan.project.name)”的命令尚未全部退出。已保留容器，请稍后重试「停止项目」。"
+                showNotice("“\(plan.project.name)”的命令尚未全部退出。已保留容器，请稍后重试「停止项目」。", severity: .error)
                 return
             }
         }
         let result = await docker.release(plan.id) { self.launchProgress = $0 }
         let summary = result.failed.isEmpty ? "已停止项目“\(plan.project.name)”。" : "“\(plan.project.name)”尚未完全停止。"
-        notice = summary + result.message
+        let severity: AppSeverity = !result.failed.isEmpty ? .error : (result.changed.isEmpty ? .success : .warning)
+        showNotice(summary + result.message, severity: severity)
     }
 
     var terminationNotice: String? {

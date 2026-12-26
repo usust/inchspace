@@ -15,7 +15,7 @@ final class WorkspaceNavigationTests: XCTestCase {
         XCTAssertEqual(Array(rows.prefix(3)), ["目录 · 东区/资料", "目录 · 西区/资料", "目录 · 北区"])
         XCTAssertEqual(Array(rows.suffix(3)), ["网站 · docs.test", "网站 · help.test · 同名 1/2", "网站 · help.test · 同名 2/2"])
         XCTAssertTrue(library.searchEntries(matching: ["secret"]).isEmpty)
-        XCTAssertFalse(WorkspaceSearchKind.global.contains(.conversation))
+        XCTAssertTrue(WorkspaceSearchKind.global.contains(.conversation))
     }
 
     func testHistoryRestoresObjectsOnSamePageAndSkipsExpiredOrClosedTargets() {
@@ -244,8 +244,24 @@ final class WorkspaceNavigationTests: XCTestCase {
 
     func testSidebarContainsEveryDestinationOnce() {
         let items = SidebarDestination.workspaceItems + ToolSection.allCases.flatMap(\.destinations)
-        XCTAssertEqual(items.count, 33)
+        XCTAssertEqual(items.count, 34)
         XCTAssertEqual(Set(items), Set(SidebarDestination.allCases))
+    }
+
+    func testMacLinkSearchAndShortcutsOpenOnlyTheTool() {
+        XCTAssertEqual(SidebarDestination.macLink.section, .connections)
+        let index = WorkspaceSearchIndex()
+        let catalog = OverviewToolLibrary.toolEntries + WorkspaceEntry.toolboxEntries
+        for term in ["Mac 互联", "Mac互联", "文件共享", "屏幕共享", "远程协助", "远程登录", "Bonjour", "SMB", "VNC", "screen sharing",
+                     "公网访问", "公网 SSH", "异地访问", "异地互联", "跨网", "我的设备", "iCloud 云盘"] {
+            XCTAssertEqual(index.matches(term, entries: catalog).first?.id, .tool(.macLink), term)
+            let match = SettingsSearchEntry.matches(term).first
+            XCTAssertEqual(match?.target, .tool(.macLink), term)
+            XCTAssertNil(match?.action, term)
+            XCTAssertNil(match?.petQuery, term)
+        }
+        XCTAssertEqual(PinnedTools(rawValue: "macLink").destinations, [.macLink])
+        XCTAssertTrue(ToolTrigger.choices.contains(.tool(.macLink)))
     }
 
     func testNetworkHealthIsSearchableWithoutStartingAMonitor() {

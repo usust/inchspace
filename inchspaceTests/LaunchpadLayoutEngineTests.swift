@@ -606,11 +606,29 @@ final class LaunchpadLayoutEngineTests: XCTestCase {
 
     func testKeyboardCanEnterAndExitEditingWithoutHoldingPointer() {
         let coordinator = LaunchpadDragCoordinator()
+        XCTAssertTrue(coordinator.state.allowsAdding)
         coordinator.enterEditing()
         XCTAssertTrue(coordinator.state.isEditing)
+        XCTAssertFalse(coordinator.state.allowsAdding)
         XCTAssertFalse(coordinator.state.isDragging)
         coordinator.reset()
         XCTAssertEqual(coordinator.state.phase, .idle)
+        XCTAssertTrue(coordinator.state.allowsAdding)
+    }
+
+    func testAllEditingPhasesDisableAddingWithoutChangingDragCapability() {
+        let editingPhases: [LaunchDragState.Phase] = [.editing, .dragging, .hoveringForFolder, .folderReady, .edgePaging]
+        for phase in editingPhases {
+            var state = LaunchDragState()
+            state.phase = phase
+            XCTAssertTrue(state.isEditing)
+            XCTAssertFalse(state.allowsAdding)
+        }
+        for phase in [LaunchDragState.Phase.idle, .pressing] {
+            var state = LaunchDragState()
+            state.phase = phase
+            XCTAssertTrue(state.allowsAdding)
+        }
     }
 
     func testCancelRestoresOriginalSnapshot() throws {

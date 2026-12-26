@@ -10,6 +10,182 @@ final class PetAlertTests: XCTestCase {
         return try XCTUnwrap(UserDefaults(suiteName: name))
     }
 
+    func testDetailsRequireExplicitAuthorizationAndLegacyPreferencesStayHidden() throws {
+        let store = try defaults()
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(PetPreferences())) as? [String: Any])
+        legacy.removeValue(forKey: "storedShowsDetails")
+        legacy["privateMode"] = false
+        store.set(try JSONSerialization.data(withJSONObject: legacy), forKey: "desktopPet.preferences.v1")
+        XCTAssertFalse(PetPreferences.load(from: store).showsDetails)
+
+        let sink = PetAlertSink(defaults: store, factory: { _, _ in nil })
+        sink.setEnabled(.servers, true)
+        sink.setPetVisible(true)
+        defer { sink.setPetVisible(false) }
+        let alert = PetAlert(kind: .servers, title: "生产数据库", detail: "prod-db.internal", mood: .offline)
+        XCTAssertFalse(sink.revealsDetails)
+        XCTAssertEqual(sink.displayedTitle(for: alert), "服务器断连")
+        XCTAssertEqual(sink.displayedDetail(for: alert), "连接状态异常，请打开寸空间查看。")
+
+        var saved = PetPreferences.load(from: store)
+        saved.showsDetails = true
+        saved.save(to: store)
+        XCTAssertTrue(PetPreferences.load(from: store).showsDetails)
+        sink.options.showsDetails = true
+        XCTAssertTrue(sink.revealsDetails)
+        XCTAssertEqual(sink.displayedTitle(for: alert), "生产数据库")
+        XCTAssertEqual(sink.displayedDetail(for: alert), "prod-db.internal")
+
+        sink.options.privateMode = true
+        XCTAssertFalse(sink.revealsDetails)
+        sink.options.privateMode = false
+        sink.mute(until: Date().addingTimeInterval(60))
+        XCTAssertTrue(sink.quiet)
+        XCTAssertFalse(sink.revealsDetails)
+        sink.mute(until: nil)
+        XCTAssertTrue(sink.revealsDetails)
+
+        sink.setEnabled(.focus, true)
+        sink.options.importantOnly = true
+        sink.companion.begin(.focus, minutes: 25)
+        XCTAssertTrue(sink.focused)
+        XCTAssertFalse(sink.revealsDetails)
+        sink.companion.end(.focus)
+        XCTAssertTrue(sink.revealsDetails)
+    }
+
+    func testDestructiveActionRequiresExplicitConfirmationAndRevalidates() async throws {
+        let sink = PetAlertSink(defaults: try defaults(), factory: { _, _ in nil })
+        sink.setEnabled(.runner, true)
+        sink.setPetVisible(true)
+        defer { sink.setPetVisible(false) }
+
+        var performed = 0
+        var valid = true
+        let alert = PetAlert(
+            kind: .runner,
+            title: "任务已启动",
+            detail: "开发服务器",
+            actions: [PetAlertAction("停止", destructive: true) { performed += 1 }],
+            isValid: { valid }
+        )
+        sink.post(alert)
+        sink.respond(to: alert.id, action: 0)
+        XCTAssertEqual(performed, 0)
+        XCTAssertEqual(sink.notice?.id, alert.id)
+        XCTAssertEqual(sink.confirmation?.subject, .alert(id: alert.id, actionIndex: 0))
+        sink.respond(to: alert.id, action: 0)
+        XCTAssertEqual(performed, 0)
+        XCTAssertEqual(sink.confirmation?.subject, .alert(id: alert.id, actionIndex: 0))
+
+        sink.cancelDestructiveConfirmation(for: .alert(id: alert.id, actionIndex: 0))
+        XCTAssertNil(sink.confirmation)
+        sink.respond(to: alert.id, action: 0)
+        sink.setPaused(true)
+        XCTAssertNil(sink.confirmation)
+        sink.setPaused(false)
+        XCTAssertEqual(performed, 0)
+        XCTAssertEqual(sink.notice?.id, alert.id)
+
+        sink.respond(to: alert.id, action: 0)
+        valid = false
+        sink.pruneInvalid()
+        XCTAssertNil(sink.confirmation)
+        XCTAssertNil(sink.notice)
+        XCTAssertEqual(performed, 0)
+
+        valid = true
+        let successful = PetAlert(
+            kind: .runner,
+            title: "任务已启动",
+            actions: [PetAlertAction("停止", destructive: true) { performed += 1 }],
+            isValid: { valid }
+        )
+        sink.post(successful)
+        sink.respond(to: successful.id, action: 0)
+        XCTAssertEqual(performed, 0)
+        sink.respond(to: successful.id, action: 0)
+        XCTAssertEqual(performed, 0)
+        XCTAssertNotNil(sink.confirmation)
+        sink.confirmDestructiveAction(to: successful.id, action: 0)
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(performed, 1)
+        XCTAssertNil(sink.notice)
+        XCTAssertNil(sink.confirmation)
+
+        sink.seconds = 1
+        let expiring = PetAlert(
+            kind: .runner,
+            title: "即将超时",
+            actions: [PetAlertAction("停止", destructive: true) { performed += 1 }]
+        )
+        sink.post(expiring)
+        sink.respond(to: expiring.id, action: 0)
+        XCTAssertNotNil(sink.confirmation)
+        try await Task.sleep(for: .milliseconds(1150))
+        XCTAssertNil(sink.notice)
+        XCTAssertNil(sink.confirmation)
+        XCTAssertEqual(performed, 1)
+    }
+
+    func testBubbleDestructiveActionsRequireDetailsAuthorization() {
+        XCTAssertFalse(PetDestructivePolicy.allowsBubbleAction(detailsVisible: false))
+        XCTAssertTrue(PetDestructivePolicy.allowsBubbleAction(detailsVisible: true))
+    }
+
+    func testMissedPersistenceStoresOnlySafeNonActionableSummaries() async throws {
+        let store = try defaults()
+        let sink = PetAlertSink(defaults: store, factory: { _, _ in nil })
+        sink.options.keepMissed = true
+        sink.setEnabled(.servers, true)
+        sink.setPetVisible(true)
+        var performed = 0
+        let image = NSImage(size: NSSize(width: 20, height: 20))
+        let alert = PetAlert(
+            kind: .servers,
+            title: "生产数据库",
+            detail: "prod-db.internal",
+            thumbnail: image,
+            mood: .offline,
+            actions: [PetAlertAction("停止服务", destructive: true) { performed += 1 }]
+        )
+        sink.remember(alert: alert)
+
+        let raw = try XCTUnwrap(store.data(forKey: PetAlertSink.missedStorageKey))
+        let text = String(decoding: raw, as: UTF8.self)
+        XCTAssertFalse(text.contains("生产数据库"))
+        XCTAssertFalse(text.contains("prod-db.internal"))
+        XCTAssertFalse(text.contains("停止服务"))
+        let stored = try JSONDecoder().decode([PetMissedSummary].self, from: raw)
+        XCTAssertEqual(stored, [PetMissedSummary(kind: .servers, date: stored[0].date, title: "服务器断连",
+                                                 detail: "连接状态异常，请打开寸空间查看。")])
+
+        let restored = PetAlertSink(defaults: store, factory: { _, _ in nil })
+        XCTAssertEqual(restored.enabled, [.servers])
+        let item = try XCTUnwrap(restored.missed.first)
+        XCTAssertEqual(item.alert?.title, "服务器断连")
+        XCTAssertEqual(item.alert?.detail, "连接状态异常，请打开寸空间查看。")
+        XCTAssertTrue(item.alert?.actions.isEmpty == true)
+        XCTAssertNil(item.alert?.thumbnail)
+        XCTAssertNil(item.alert?.onDisplay)
+        XCTAssertTrue(item.alert?.files.isEmpty == true)
+
+        let freshCopy = PetAlertSink(defaults: store, factory: { _, _ in nil })
+        XCTAssertEqual(freshCopy.missed.count, 1)
+        restored.setPetVisible(true)
+        defer { restored.setPetVisible(false) }
+        let mail = PetMailAlerts(defaults: store)
+        await restored.replay(item.id, mail: mail)
+        XCTAssertEqual(restored.notice?.actions.count, 0)
+        XCTAssertEqual(restored.notice?.title, "服务器断连")
+        XCTAssertTrue(restored.missed.isEmpty)
+        XCTAssertEqual(performed, 0)
+
+        sink.setPetVisible(false)
+        XCTAssertNil(store.data(forKey: PetAlertSink.missedStorageKey))
+        XCTAssertTrue(PetAlertSink(defaults: store, factory: { _, _ in nil }).missed.isEmpty)
+    }
+
     func testSettingsIncludeEverySourceOnceAndUseAvailableSymbols() {
         let kinds = PetAlertGroup.frequent + PetAlertGroup.allCases.flatMap(\.kinds)
         XCTAssertEqual(kinds.count, Set(kinds).count)
@@ -31,7 +207,7 @@ final class PetAlertTests: XCTestCase {
         XCTAssertTrue(PetAlertSettings.search("邮件 自动化").mail)
         XCTAssertEqual(PetSettingsQuery("桌宠 剪贴板 排除应用").matchingLabel(in: PetAlertKind.clipboard.settingsLabels), "排除应用…")
         XCTAssertTrue(PetSettingsSection.matches("免打扰").contains(.general))
-        for label in ["按账户合并同时到达的邮件", "静音时长", "到明天早上 8 点", "清空错过的提醒"] {
+        for label in ["按账户合并同时到达的邮件", "允许气泡显示具体详情", "静音时长", "到明天早上 8 点", "清空错过的提醒"] {
             XCTAssertTrue(PetSettingsSection.matches(label).contains(.general), label)
         }
         for (label, kind) in ["跟随前台窗口边缘": PetAlertKind.dock, "排除应用": .clipboard, "选择城市": .weatherSun, "选择项目": .git,

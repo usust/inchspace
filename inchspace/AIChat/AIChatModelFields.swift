@@ -52,8 +52,8 @@ enum AIChatModelFields {
             })
         }
         func context(_ key: String, _ title: String, path: ReferenceWritableKeyPath<TerminalAISettings, Bool>) -> AIConfigField {
-            AIConfigField(key, title, .bool, reset: .bool(true),
-                          risk: "开启终端上下文后，终端提问可附带会话信息。开启最近输出还会附带终端内容。",
+            AIConfigField(key, title, .bool, reset: .bool(false),
+                          risk: "两项终端数据附带开关默认关闭。开启终端上下文会发送会话类型、工作目录、用户名、主机名、上次命令和退出码；开启最近输出还会发送至多 200 行、20,000 字符的终端内容。",
                           read: { .bool(settings[keyPath: path]) }, write: { value in
                 guard case .bool(let enabled) = value else { throw AIChatToolError.invalidCall }
                 if enabled {

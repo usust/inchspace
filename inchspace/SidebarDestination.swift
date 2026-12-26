@@ -20,7 +20,7 @@ enum ToolSection: String, CaseIterable, Identifiable {
         switch self {
         case .development: [.projects, .terminal, .runner, .toolbox, .pythonEnvironments, .environmentVariables, .radixCalculator, .codexChats]
         case .files: [.remoteFiles, .fileSync, .directoryComparison, .pdfPageSizes, .fileEncoding, .autoArchive, .archiveCleaner]
-        case .connections: [.servers, .networkHealth, .developer, .portManager, .hotspot]
+        case .connections: [.servers, .macLink, .networkHealth, .developer, .portManager, .hotspot]
         case .system: [.appLanguage, .appRepair, .sleepConfiguration]
         case .productivity: [.screenTranslation, .qrCodeReader, .imageMetadata, .workdays, .transferEstimate, .desktopPet, .bitwarden]
         }
@@ -30,7 +30,7 @@ enum ToolSection: String, CaseIterable, Identifiable {
 enum SidebarDestination: String, CaseIterable, Identifiable, Codable, Transferable, Sendable {
     case overview, workspace, aiChat
     case projects, terminal, runner, toolbox, pythonEnvironments, environmentVariables, radixCalculator, codexChats
-    case servers, remoteFiles, fileSync, directoryComparison, pdfPageSizes, fileEncoding, autoArchive, archiveCleaner
+    case servers, macLink, remoteFiles, fileSync, directoryComparison, pdfPageSizes, fileEncoding, autoArchive, archiveCleaner
     case developer, portManager, hotspot, networkHealth, appLanguage, appRepair, sleepConfiguration
     case screenTranslation, qrCodeReader, imageMetadata, workdays, transferEstimate, desktopPet, bitwarden
 
@@ -60,6 +60,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Codable, Transferab
         case .radixCalculator: "进制计算器"
         case .codexChats: "Codex 对话"
         case .servers: "服务器"
+        case .macLink: "Mac 互联"
         case .remoteFiles: "远程文件"
         case .fileSync: "文件同步"
         case .directoryComparison: "本机目录对比"
@@ -98,6 +99,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Codable, Transferab
         case .radixCalculator: "plus.forwardslash.minus"
         case .codexChats: "bubble.left.and.bubble.right"
         case .servers: "server.rack"
+        case .macLink: "desktopcomputer.and.macbook"
         case .remoteFiles: "folder"
         case .fileSync: "arrow.triangle.2.circlepath"
         case .directoryComparison: "rectangle.split.2x1"
@@ -136,6 +138,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Codable, Transferab
         case .radixCalculator: "进制转换、位运算与二进制类型推测"
         case .codexChats: "按工作目录浏览、查找和删除本机 Codex 对话"
         case .servers: "管理主机、凭据与 Xen 集群"
+        case .macLink: "自动发现同一 iCloud 云盘中的 Mac，互传文件和远程协助"
         case .remoteFiles: "浏览目录与传输文件"
         case .fileSync: "从服务器同步到 Mac"
         case .directoryComparison: "只读对比两个文件夹的目录结构、文件大小和修改时间"
@@ -167,6 +170,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Codable, Transferab
         case .developer: "开发工具 DNS hosts 复核重复与多地址"
         case .appRepair: "quarantine 签名 隔离"
         case .servers: "SSH Xen 虚拟机 集群"
+        case .macLink: "Mac互联 我的Mac 我的设备 iCloud云盘 Apple账户 局域网 附近设备 公网访问 公网SSH 异地访问 异地互联 跨网 文件共享 文件传输 远程登录 远程协助 远程控制 私有中继 公网连接 P2P WebRTC 远程桌面 屏幕共享 访达 Finder Bonjour SMB VNC file sharing screen sharing"
         case .remoteFiles: "SFTP 下载 上传"
         case .fileSync: "rsync 同步任务 预览变更 核对全部目录 同步预览 目录核对 同步用时 同步耗时估算"
         case .directoryComparison: "文件夹对比 文件夹比较 目录比较 对比目录 对比文件夹 目录差异 文件夹差异 容量变化 文件大小变化 目录容量 按原因核对未比较项 未比较原因 跳过原因 folder directory diff compare"

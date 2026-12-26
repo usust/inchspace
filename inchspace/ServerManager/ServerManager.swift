@@ -72,7 +72,7 @@ final class ServerManager: ObservableObject {
         didBootstrap = true
         configurePeriodicChecks()
         // The initial results are shared with the overview even if the server page disappears.
-        await Task { await refreshAllStatus() }.value
+        await Task { await refreshAllStatus(automatic: true) }.value
     }
 
     func credential(for server: Server) -> SSHCredential? {
@@ -329,9 +329,12 @@ final class ServerManager: ObservableObject {
         }
     }
 
-    func refreshAllStatus() async {
+    func refreshAllStatus(automatic: Bool = false) async {
+        // A background check of another server can also open its SSH gateway.
+        let excluded = Set(servers.filter { automatic && $0.skipsAutomaticChecks == true }.map(\.id))
         await withTaskGroup(of: Void.self) { group in
-            for server in servers {
+            for server in servers where !excluded.contains(server.id) {
+                if let gateway = server.jumpHostID, excluded.contains(gateway) { continue }
                 group.addTask { await self.refreshStatus(for: server) }
             }
         }
@@ -616,7 +619,7 @@ final class ServerManager: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(ServerStatus.refreshInterval))
                 guard !Task.isCancelled else { return }
-                await self?.refreshAllStatus()
+                await self?.refreshAllStatus(automatic: true)
             }
         }
     }

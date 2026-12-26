@@ -21,33 +21,12 @@ nonisolated enum TerminalAISecretRedactor {
 
 nonisolated enum TerminalAICommandPolicy {
     private static let safeNames: Set<String> = [
-        "pwd", "ls", "whoami", "uname", "which", "whereis", "cat", "head", "tail", "grep", "ps", "printenv",
+        "pwd", "uname",
     ]
 
     static func isSafe(_ command: String) -> Bool {
         guard let tokens = simpleWords(command), let executable = tokens.first else { return false }
-        if safeNames.contains(executable) { return true }
-        let arguments = tokens.dropFirst()
-        switch executable {
-        case "env": return arguments.isEmpty
-        case "find":
-            // Recognize a small read-only subset. Other predicates and actions require approval.
-            let predicates: Set<String> = ["-name", "-iname", "-path", "-type", "-maxdepth", "-mindepth", "-print", "-print0"]
-            return arguments.allSatisfy { !$0.hasPrefix("-") || predicates.contains($0) }
-        case "git":
-            guard let subcommand = arguments.first else { return false }
-            let flags = arguments.dropFirst()
-            switch subcommand {
-            case "branch": return flags.allSatisfy { ["-a", "-r", "-v", "-vv", "--all", "--list", "--remotes", "--show-current"].contains($0) }
-            case "remote": return flags.isEmpty || flags.elementsEqual(["-v"]) || flags.elementsEqual(["--verbose"])
-            case "status", "diff", "log", "show":
-                let display: Set<String> = ["-s", "-b", "--short", "--branch", "--porcelain", "--stat", "--cached", "--staged",
-                                            "--name-only", "--name-status", "--oneline", "--graph", "--all", "--decorate", "-n", "--"]
-                return flags.allSatisfy { !$0.hasPrefix("-") || display.contains($0) || $0.range(of: #"^-\d+$"#, options: .regularExpression) != nil }
-            default: return false
-            }
-        default: return false
-        }
+        return safeNames.contains(executable)
     }
 
     static func isHighRisk(_ command: String) -> Bool {

@@ -17,6 +17,7 @@ struct OverviewToolIcon: View {
         case .toolbox: (ink(0xC28CFF), ink(0x683AC4))
         case .terminal: (ink(0x60646D), ink(0x1F2228))
         case .hotspot, .screenTranslation: (ink(0x9087FF), ink(0x324FFE))
+        case .macLink: (ink(0x51B9F4), ink(0x3648B7))
         case .networkHealth: (ink(0x2CCDB3), ink(0x0963AC))
         case .remoteFiles, .appLanguage: (ink(0x31B7FF), ink(0x0068EF))
         case .portManager, .codexChats: (ink(0xA273FF), ink(0x382BCF))

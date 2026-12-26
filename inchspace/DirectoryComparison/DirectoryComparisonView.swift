@@ -35,6 +35,12 @@ struct DirectoryComparisonView: WorkspacePage {
             }
         }
         .appWindowToolbar(.directoryComparison, subtitle: "按相对路径对比，不读取文件内容") {
+            if let report = model.report {
+                AppCopyButton("复制摘要", text: { LocalReportArtifact.directoryComparison(report).plainText })
+                    .labelStyle(.titleOnly)
+                    .disabled(model.isRunning || presenting)
+                    .help("复制不含路径、文件名和文件内容的聚合摘要")
+            }
             Button("清空", systemImage: "xmark.circle", action: model.clear)
                 .labelStyle(.titleOnly).disabled(!hasFolders || model.isRunning || presenting)
                 .help("清空两个目录的选择和对比结果，保留磁盘上的文件")

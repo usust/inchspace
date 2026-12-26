@@ -53,17 +53,20 @@ final class TerminalAISecurityTests: XCTestCase {
         XCTAssertTrue(source.contains("hunter2"), "Redaction must not mutate terminal content")
     }
 
-    func testSafeCommandsRequireSingleReadOnlyCommand() {
+    func testSafeCommandsAllowOnlyMinimalPureCommands() {
         XCTAssertTrue(TerminalAICommandPolicy.isSafe("pwd"))
-        XCTAssertTrue(TerminalAICommandPolicy.isSafe("ls -la '/tmp/a b'"))
-        XCTAssertTrue(TerminalAICommandPolicy.isSafe("git status --short"))
-        XCTAssertFalse(TerminalAICommandPolicy.isSafe("git push"))
-        XCTAssertFalse(TerminalAICommandPolicy.isSafe("ls && rm -rf build"))
-        XCTAssertFalse(TerminalAICommandPolicy.isSafe("cat token | sh"))
-        XCTAssertFalse(TerminalAICommandPolicy.isSafe("echo $(whoami)"))
+        XCTAssertTrue(TerminalAICommandPolicy.isSafe("uname -a"))
+        for command in [
+            "ls -la '/tmp/a b'", "whoami", "which python3", "ps aux", "cat /etc/passwd", "head private.log",
+            "tail private.log", "grep secret private.log", "printenv HOME", "env", "find . -name '*.swift'",
+            "git status --short", "git diff", "git log", "git remote -v", "git push", "ls && rm -rf build",
+            "cat token | sh", "echo $(whoami)",
+        ] {
+            XCTAssertFalse(TerminalAICommandPolicy.isSafe(command), command)
+        }
     }
 
-    func testSafeModeOnlyRunsLiteralReadOnlyCommands() throws {
+    func testSafeModeOnlyRunsMinimalPureCommands() throws {
         let name = "TerminalAISecurityTests.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
@@ -74,13 +77,46 @@ final class TerminalAISecurityTests: XCTestCase {
         controller.runHandler = { command, _, _ in ran.append(command) }
         for command in [#"ls "$(pwd)""#, #"cat "`pwd`""#, "ls <(pwd)", "ls >(pwd)", "ls\rwhoami", "ls 'unfinished",
                         "find . -delete", "find . -exec pwd +", "env sh", "./ls", "git branch -d topic", "git branch new",
-                        "git remote remove old", "git diff --output=file", "git log --output=log", "ls\u{1b}[A"] {
+                        "git remote remove old", "git diff --output=file", "git log --output=log", "ls\u{1b}[A",
+                        "ls -la", "whoami", "ps", "cat /etc/passwd", "head private.log", "tail private.log",
+                        "grep secret private.log", "printenv HOME", "env", "find . -name '*.swift'",
+                        "git status --short", "git diff", "git log"] {
             controller.requestRun(command, sessionID: id)
             XCTAssertEqual(controller.conversation(for: id).commandStates[command], .awaitingApproval, command)
         }
-        let readOnly = ["pwd", "ls -la '中文目录'", "ls '$(pwd)'", "find . -name '*.swift'", "git branch --list", "git status --short"]
+        let readOnly = ["pwd", "uname -s"]
         for command in readOnly { controller.requestRun(command, sessionID: id) }
         XCTAssertEqual(ran, readOnly)
+    }
+
+    @MainActor
+    func testTerminalContextAndOutputRequireFreshExplicitConsent() throws {
+        let freshSuite = "TerminalAISecurityTests.fresh.\(UUID())"
+        let legacySuite = "TerminalAISecurityTests.legacy.\(UUID())"
+        let freshDefaults = try XCTUnwrap(UserDefaults(suiteName: freshSuite))
+        let legacyDefaults = try XCTUnwrap(UserDefaults(suiteName: legacySuite))
+        defer {
+            freshDefaults.removePersistentDomain(forName: freshSuite)
+            legacyDefaults.removePersistentDomain(forName: legacySuite)
+        }
+
+        let fresh = TerminalTestSupport.makeSettings(defaults: freshDefaults)
+        XCTAssertFalse(fresh.terminalContextEnabled)
+        XCTAssertFalse(fresh.recentOutputEnabled)
+
+        legacyDefaults.set(true, forKey: "terminal.ai.context")
+        legacyDefaults.set(true, forKey: "terminal.ai.recentOutput")
+        let migrated = TerminalTestSupport.makeSettings(defaults: legacyDefaults)
+        XCTAssertFalse(migrated.terminalContextEnabled)
+        XCTAssertFalse(migrated.recentOutputEnabled)
+        XCTAssertFalse(legacyDefaults.bool(forKey: "terminal.ai.context"))
+        XCTAssertFalse(legacyDefaults.bool(forKey: "terminal.ai.recentOutput"))
+
+        migrated.terminalContextEnabled = true
+        migrated.recentOutputEnabled = true
+        let restored = TerminalTestSupport.makeSettings(defaults: legacyDefaults)
+        XCTAssertTrue(restored.terminalContextEnabled)
+        XCTAssertTrue(restored.recentOutputEnabled)
     }
 
     func testRedactionPreservesSeparatorsQuotesAndOrdinaryText() {

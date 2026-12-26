@@ -5,8 +5,8 @@ struct WorkspaceActivity {
     var items: [WorkspaceEntry] = []
     var showAll: () -> Void = {}
     var review: (WorkspaceEntry.Target) -> Void = { _ in }
-
     var reviewIssue: (WorkspaceEntry.Target) -> Void = { _ in }
+    var unread: (WorkspaceEntry.Target) -> Bool = { _ in false }
     var recent: () -> [WorkspaceEntry] = { [] }
     var recordProjectSelection: (UUID) -> Void = { _ in }
 
@@ -169,6 +169,7 @@ struct WorkspaceActivityResults {
 struct WorkspaceActivityMenu: View {
     let items: [WorkspaceEntry]
     let review: (WorkspaceEntry.Target) -> Void
+    var unread: (WorkspaceEntry.Target) -> Bool = { _ in false }
     @Binding var showing: Bool
 
     var body: some View {
@@ -181,7 +182,7 @@ struct WorkspaceActivityMenu: View {
         .accessibilityIdentifier("workspace.activity")
         .accessibilityLabel("待处理事项，\(items.count) 项").help("待处理事项（\(items.count)）")
         .popover(isPresented: $showing, arrowEdge: .bottom) {
-            WorkspaceActivityPanel(items: items) { target in
+            WorkspaceActivityPanel(items: items, unread: unread) { target in
                 showing = false
                 review(target)
             }
@@ -191,6 +192,7 @@ struct WorkspaceActivityMenu: View {
 
 private struct WorkspaceActivityPanel: View {
     let items: [WorkspaceEntry]
+    var unread: (WorkspaceEntry.Target) -> Bool = { _ in false }
     let review: (WorkspaceEntry.Target) -> Void
     @State private var source = WorkspaceActivityResults.Source.all
     private let rowHeight: CGFloat = 56
@@ -226,7 +228,8 @@ private struct WorkspaceActivityPanel: View {
     }
 
     private func row(_ item: WorkspaceEntry) -> some View {
-        Button { review(item.id) } label: {
+        let isUnread = unread(item.id)
+        return Button { review(item.id) } label: {
             HStack(spacing: AppTokens.rowGap) {
                 OverviewToolIcon(item.id.page, size: 32)
                 VStack(alignment: .leading, spacing: 3) {
@@ -234,9 +237,13 @@ private struct WorkspaceActivityPanel: View {
                     Text(item.subtitle).font(.callout).foregroundStyle(.secondary)
                 }.lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 0)
+                if isUnread {
+                    Circle().fill(Color.accentColor).frame(width: 7, height: 7)
+                        .accessibilityHidden(true)
+                }
                 Image(systemName: "chevron.forward").foregroundStyle(.secondary).accessibilityHidden(true)
             }.padding(AppTokens.inlineGap).frame(height: rowHeight).contentShape(Rectangle())
         }.buttonStyle(AppCardButtonStyle()).help("\(item.title) · \(item.subtitle)")
-            .accessibilityLabel("\(item.title)，\(item.subtitle)")
+            .accessibilityLabel("\(item.title)，\(item.subtitle)\(isUnread ? "，未读" : "")")
     }
 }

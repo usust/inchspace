@@ -846,11 +846,14 @@ final class InchspaceApplicationDelegate: NSObject, NSApplicationDelegate, Obser
         ScreenTranslationController.shared.start()
         ToolShortcuts.shared.start()
         NetworkHealthStore.shared.start()
+        MacCloudModel.shared.restore()
         DesktopPetController.shared.start()
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
-        guard presentsWorkspace, !checkingTermination, xenStore.configurationError != nil else { return }
+        guard presentsWorkspace, !checkingTermination else { return }
+        MacCloudModel.shared.applicationBecameActive()
+        guard xenStore.configurationError != nil else { return }
         xenStore.retryConfiguration()
         guard xenStore.configurationError == nil else { return }
         xenStartup = Task { [xenStore] in await xenStore.restoreConnections() }
@@ -944,6 +947,7 @@ final class InchspaceApplicationDelegate: NSObject, NSApplicationDelegate, Obser
         BitwardenQuickPanel.shared.close()
         ScreenTranslationController.shared.suspendShortcuts()
         NetworkHealthStore.shared.stop()
+        MacCloudModel.shared.stop(disable: false)
         DesktopPetController.shared.prepareForTermination()
     }
 }

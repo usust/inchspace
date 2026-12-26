@@ -121,6 +121,7 @@ struct LaunchpadGridView: View {
                             .padding(.top, 8)
                         Button(category.addTitle, systemImage: "plus", action: onAddItem)
                             .buttonStyle(WorkspacePrimaryButtonStyle())
+                            .disabled(!dragCoordinator.state.allowsAdding)
                             .padding(.top, 16)
                     }
                     .multilineTextAlignment(.center)
@@ -179,7 +180,9 @@ struct LaunchpadGridView: View {
                     Button("全选当前页") { selection = Set(entries.map(\.id)) }
                     Button("清除选择") { selection = [] }.disabled(selection.isEmpty)
                 }
-                Button(category.addTitle, systemImage: "plus", action: onAddItem)
+                if !editing {
+                    Button(category.addTitle, systemImage: "plus", action: onAddItem)
+                }
             }
             .background {
                 LaunchpadInputMonitor(onKeyboardNavigation: { showsKeyboardFocus = $0 }) { direction in
@@ -197,7 +200,7 @@ struct LaunchpadGridView: View {
                 AppBatchBar(count: selected.count, clear: { selection = [] }) {
                     selectedActions(selected, groups: availableGroups)
                 }
-            } else if !entries.isEmpty {
+            } else if editing || !entries.isEmpty {
                 HStack(spacing: 8) {
                     Button(dragCoordinator.state.isEditing ? "完成整理" : "整理项目", systemImage: dragCoordinator.state.isEditing ? "checkmark" : "arrow.up.and.down.and.arrow.left.and.right") {
                         if dragCoordinator.state.isEditing { exitEditing() } else { dragCoordinator.enterEditing() }

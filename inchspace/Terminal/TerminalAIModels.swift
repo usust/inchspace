@@ -9,7 +9,7 @@ enum TerminalAICommandPermission: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .askEveryTime: "每次询问"
-        case .autoApproveSafe: "自动执行安全命令"
+        case .autoApproveSafe: "自动执行极少数命令"
         case .autoApproveSession: "本次会话自动执行"
         }
     }

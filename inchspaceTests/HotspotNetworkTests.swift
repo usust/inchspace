@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @testable import inchspace
 
@@ -44,5 +45,22 @@ final class HotspotNetworkTests: XCTestCase {
         XCTAssertFalse(single.routeDiagram().hasBothRoles)
         let tunnel = HotspotNetwork(hasNetworkPath: true, primaryDevices: ["utun3"], interfaces: [wifi, ethernet])
         XCTAssertEqual(tunnel.routeDiagram(previewUplink: "en5"), .init())
+    }
+
+    func testClipboardCopyRequiresASuccessfulWriteAndReportsFailure() {
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+
+        let copied = HotspotClipboardWriter.copy("en0", to: pasteboard)
+
+        XCTAssertEqual(copied, .copied)
+        XCTAssertEqual(pasteboard.string(forType: .string), "en0")
+        XCTAssertEqual(copied.announcement, "已复制")
+        XCTAssertNil(copied.errorMessage)
+
+        let failed = HotspotCopyOutcome(didWrite: false)
+        XCTAssertEqual(failed, .failed)
+        XCTAssertEqual(failed.announcement, "复制失败，请重试")
+        XCTAssertEqual(failed.errorMessage, "无法复制到剪贴板，请手动选择并复制。")
     }
 }

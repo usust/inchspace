@@ -52,7 +52,7 @@ struct NetworkProbeConfirmation: View {
                                 Text("\(review.settings.name(for: target.group)) · \(target.name)").font(.headline)
                                 Text(verbatim: review.address(target)).font(.callout.monospaced())
                                     .textSelection(.enabled).privacySensitive()
-                                Text("\(target.method.title) · 超时 \(target.timeout) 秒 · 延迟阈值 \(target.threshold) ms")
+                                Text("\(target.method.title) · 超时 \(target.timeout) 秒")
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                             Divider()
@@ -80,7 +80,7 @@ struct NetworkProbeConfirmation: View {
 extension NetworkHealthSettings {
     func newTarget(in group: NetworkGroup) -> NetworkTarget {
         let method: NetworkMethod = group == .lan && !targets.contains(where: { $0.method == .gateway }) ? .gateway : .https
-        return NetworkTarget(group: group, method: method, threshold: NetworkTarget.defaultThreshold(for: group, method: method))
+        return NetworkTarget(group: group, method: method)
     }
 
     func updating(_ target: NetworkTarget) -> Self {
@@ -186,7 +186,7 @@ struct NetworkHealthEditor: View {
                 }
             }
         }
-        Section("检测目标 · 每组首个启用的目标用于概览") {
+        Section("检测目标 · 概览优先显示每组首个有明确结果的目标") {
             ForEach($draft.targets) { $target in
                 HStack(spacing: AppTokens.inlineGap) {
                     Toggle("启用\(target.name)", isOn: $target.enabled).labelsHidden().toggleStyle(.checkbox)
@@ -242,7 +242,8 @@ private struct NetworkTargetFields: View {
         }
         Section("判断条件") {
             NetworkNumberField(title: "超时时间", unit: "秒", range: 1...30, value: $target.timeout)
-            NetworkNumberField(title: "高延迟阈值", unit: "ms", range: 1...30000, value: $target.threshold)
+            Text("自动监测会根据每个目标近期的平均耗时判断是否明显变慢。")
+                .font(.caption).foregroundStyle(.secondary)
         }
         Section {
             Toggle("启用此目标", isOn: $target.enabled)
@@ -254,9 +255,6 @@ private struct NetworkTargetFields: View {
     }
 
     private func configure(_ group: NetworkGroup, method: NetworkMethod) {
-        if target.threshold == NetworkTarget.defaultThreshold(for: target.group, method: target.method) {
-            target.threshold = NetworkTarget.defaultThreshold(for: group, method: method)
-        }
         if target.method != method { target.address = "" }
         target.group = group
         target.method = method

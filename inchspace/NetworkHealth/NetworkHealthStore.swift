@@ -67,6 +67,7 @@ final class NetworkHealthStore: ObservableObject {
     var events: [NetworkHealthEvent] { analyzer.events }
     func samples(for id: UUID) -> [NetworkSample] { analyzer.samples(for: id) }
     func lastSuccess(for id: UUID) -> Date? { analyzer.lastSuccess(for: id) }
+    func recentAverage(for id: UUID) -> Double? { analyzer.recentAverage(for: id) }
     func nextAllowedCheck(for target: NetworkTarget) -> Date? {
         guard let until = limitedUntil[target.endpointKey], until > now() else { return nil }
         return until
@@ -92,6 +93,10 @@ final class NetworkHealthStore: ObservableObject {
         return NetworkHealthAnalyzer.groupStatus(targets.map { status(for: $0.id) })
     }
 
+    func overviewTarget(in targets: [NetworkTarget]) -> NetworkTarget? {
+        targets.first { analyzer.samples(for: $0.id).last?.isInconclusive == false } ?? targets.first
+    }
+
     var summary: String {
         if sleeping { return "等待 Mac 唤醒" }
         if reconnecting { return "网络发生变化，正在等待连接稳定" }
@@ -101,7 +106,10 @@ final class NetworkHealthStore: ObservableObject {
         if lastCheck == nil { return running ? "正在检测连接和延迟" : "选择检测目标，查看内网、公网与外网的访问情况" }
         let groups = NetworkGroup.allCases.filter { group in enabledTargets.contains { $0.group == group } }
         let results = groups.map { ($0, status(for: $0)) }
-        if results.allSatisfy({ $0.1 == .normal }) { return "所有已检测目标均正常" }
+        if results.allSatisfy({ $0.1 == .normal }) {
+            let pending = enabledTargets.count { status(for: $0.id) == .unknown }
+            return pending == 0 ? "所有已检测目标均正常" : "已确认的目标均正常，另有 \(pending) 个待确认"
+        }
         return results.map { group, state in
             let name = settings.name(for: group)
             guard state == .failed else { return name + state.title }

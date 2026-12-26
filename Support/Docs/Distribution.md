@@ -36,6 +36,8 @@ publish-sparkle.sh
 
 ## 本地验证
 
+请在开发机和自托管 Runner 安装 Go 1.27 或更高版本。Xcode 会先通过 `MacRelayTools` 目标运行 [build-mac-relay.sh](../Scripts/build-mac-relay.sh)，首次构建需下载 [Go 模块](../Tools/MacRelay/go.mod)。它会生成通用版 `Contents/Helpers/inchspace-bridge`、Linux AMD64 与 ARM64 服务包及校验文件、管理脚本和第三方许可。发布前可在 `Support/Tools/MacRelay` 运行 `go test -race ./...` 和 `python3 test_install.py -v` 验证传输与安装流程。
+
 ```bash
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
 xcodebuild -resolvePackageDependencies \

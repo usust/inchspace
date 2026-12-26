@@ -57,6 +57,45 @@ final class XenProtocolTests: XCTestCase {
         fields["current_operations"] = .dictionary(["task": .string("snapshot")])
         XCTAssertFalse(XenPowerAction.start.available(for: XenRecord(id: vm.id, kind: .vm, fields: fields)))
     }
+    func testServerDraftUsesOnlyThisGuestsAddressesInInterfaceOrder() throws {
+        let vm = XenRecord(id: "vm", kind: .vm, fields: [
+            "name_label": .string("  Web\n  节点  "), "guest_metrics": .string("guest"),
+            "name_description": .string("private notes"), "resident_on": .string("host")
+        ])
+        let metrics: [String: XenValue] = [
+            "host": .dictionary(["networks": .dictionary(["0/ip": .string("192.0.2.1")])]),
+            "guest": .dictionary(["networks": .dictionary([
+                "10/ip": .string("192.0.2.10"), "2/ipv4/0": .string("192.0.2.2"),
+                "0/ip": .string(" 192.0.2.99 "), "0/ipv4/0": .string("192.0.2.99"),
+                "0/ipv6/0": .string("fe80::9"), "0/ipv6/1": .string("2001:db8::9"),
+                "1/ipv6/0": .string("2001:0db8::9"), "1/ipv6/1": .string("fd00::1"),
+                "0/ipv4/gateway": .string("192.0.2.254"), "0/ip-netmask": .string("255.255.255.0")
+            ])])
+        ]
+        let draft = try XCTUnwrap(XenServerDraft(vm: vm, guestMetrics: metrics))
+        XCTAssertEqual(draft.name, "Web 节点")
+        XCTAssertEqual(draft.addresses, ["192.0.2.99", "192.0.2.2", "192.0.2.10", "2001:db8::9", "fd00::1"])
+        XCTAssertEqual(XenServerDraft.reportedAddresses(vm: vm, guestMetrics: metrics),
+                       ["192.0.2.99", "192.0.2.2", "192.0.2.10", "fe80::9", "2001:db8::9", "fd00::1"])
+    }
+    func testServerDraftAllowsManualAddressWhenGuestIsSilentOrHasNoUsableAddress() {
+        let vm = XenRecord(id: "vm", kind: .vm, fields: ["guest_metrics": .string("guest"), "power_state": .string("Halted")])
+        XCTAssertEqual(XenServerDraft(vm: vm, guestMetrics: [:])?.addresses, [])
+        let invalid = ["0.0.0.0", "127.0.0.2", "169.254.1.2", "224.0.0.1", "255.255.255.255",
+                       "::", "::1", "::ffff:127.0.0.1", "fe80::1", "ff02::1", "guest.example", "192.0.2.1:22"]
+        let networks = Dictionary(uniqueKeysWithValues: invalid.enumerated().map { ("\($0.offset)/ip", XenValue.string($0.element)) })
+        let metrics: [String: XenValue] = ["guest": .dictionary(["networks": .dictionary(networks)])]
+        XCTAssertEqual(XenServerDraft(vm: vm, guestMetrics: metrics)?.addresses, [])
+    }
+    func testServerDraftExcludesOtherResourcesAndSpecialDomains() {
+        for kind in XenResourceKind.allCases where kind != .vm {
+            XCTAssertNil(XenServerDraft(vm: XenRecord(id: "r", kind: kind, fields: [:]), guestMetrics: [:]))
+        }
+        for flag in ["is_control_domain", "is_a_template", "is_a_snapshot"] {
+            let vm = XenRecord(id: "vm", kind: .vm, fields: [flag: .bool(true)])
+            XCTAssertNil(XenServerDraft(vm: vm, guestMetrics: [:]))
+        }
+    }
     func testEveryProtectedCapabilityFailsClosed() {
         for capability in XenProtectedCapability.allCases { XCTAssertThrowsError(try capability.requireAvailable()) }
     }

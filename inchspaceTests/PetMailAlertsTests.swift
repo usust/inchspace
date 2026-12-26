@@ -83,12 +83,89 @@ final class PetMailAlertsTests: XCTestCase {
         try await waitUntil { alerts.notice != nil }
         guard case .message(let second) = alerts.notice else { return XCTFail() }
         alerts.respond(.trash, to: second)
+        XCTAssertEqual(alerts.confirmation?.subject, .mail(second))
+        XCTAssertEqual(alerts.notice, .message(second))
+        let pendingActions = await client.actions
+        XCTAssertEqual(pendingActions.map(\.0), [.read])
+        alerts.respond(.trash, to: second)
+        XCTAssertEqual(alerts.confirmation?.subject, .mail(second))
+        XCTAssertEqual(alerts.notice, .message(second))
+        let repeatedActions = await client.actions
+        XCTAssertEqual(repeatedActions.map(\.0), [.read])
+        alerts.confirmTrash(second)
         try await waitUntil { await client.actions.count == 2 }
         let actions = await client.actions
         XCTAssertEqual(actions.map(\.0), [.read, .trash])
         XCTAssertEqual(actions.map(\.1), [first, second])
         XCTAssertEqual(actions.map(\.1.accountID), ["personal", "work"])
         XCTAssertNil(alerts.notice)
+    }
+
+    func testTrashConfirmationCancelsOnPauseAndDoesNotRunTwice() async throws {
+        let store = try makeDefaults()
+        let sink = PetAlertSink(defaults: store, factory: { _, _ in nil })
+        let client = FakeMail(ids: [2])
+        let alerts = PetMailAlerts(defaults: store, client: client, confirmationSink: sink, pollInterval: .seconds(30))
+        alerts.setEnabled(true)
+        alerts.setPetVisible(true)
+        defer { alerts.setEnabled(false) }
+        try await waitUntil { alerts.notice != nil }
+        guard case .message(let message) = alerts.notice else { return XCTFail() }
+
+        alerts.respond(.trash, to: message)
+        XCTAssertEqual(alerts.confirmation?.subject, .mail(message))
+        let initialActions = await client.actions
+        XCTAssertTrue(initialActions.isEmpty)
+        alerts.respond(.trash, to: message)
+        XCTAssertEqual(alerts.confirmation?.subject, .mail(message))
+        XCTAssertEqual(alerts.notice, .message(message))
+        let repeatedActions = await client.actions
+        XCTAssertTrue(repeatedActions.isEmpty)
+        alerts.cancelTrashConfirmation(message)
+        XCTAssertNil(alerts.confirmation)
+
+        alerts.respond(.trash, to: message)
+        alerts.setHeld(true)
+        XCTAssertNil(alerts.confirmation)
+        alerts.setHeld(false)
+        XCTAssertEqual(alerts.notice, .message(message))
+        let pausedActions = await client.actions
+        XCTAssertTrue(pausedActions.isEmpty)
+
+        alerts.respond(.trash, to: message)
+        XCTAssertNotNil(alerts.confirmation)
+        alerts.confirmTrash(message)
+        try await waitUntil { await client.actions.count == 1 }
+        alerts.respond(.trash, to: message)
+        XCTAssertNil(alerts.confirmation)
+        try await Task.sleep(for: .milliseconds(30))
+        let actions = await client.actions
+        XCTAssertEqual(actions.count, 1)
+        XCTAssertNil(alerts.notice)
+    }
+
+    func testConfirmedTrashRevalidatesTheSameMessageBeforePerforming() async throws {
+        let store = try makeDefaults()
+        let sink = PetAlertSink(defaults: store, factory: { _, _ in nil })
+        let client = FakeMail(ids: [2])
+        let alerts = PetMailAlerts(defaults: store, client: client, confirmationSink: sink, pollInterval: .seconds(30))
+        alerts.setEnabled(true)
+        alerts.setPetVisible(true)
+        defer { alerts.setEnabled(false) }
+        try await waitUntil { alerts.notice != nil }
+        guard case .message(let message) = alerts.notice else { return XCTFail() }
+
+        alerts.respond(.trash, to: message)
+        XCTAssertNotNil(alerts.confirmation)
+        await client.markRead(2)
+        alerts.confirmTrash(message)
+        try await waitUntil { await client.lookups.count >= 2 }
+        try await waitUntil { if case .error = alerts.notice { return true }; return false }
+        let actions = await client.actions
+        XCTAssertTrue(actions.isEmpty)
+        let lookups = await client.lookups
+        XCTAssertEqual(lookups, [2, 2])
+        XCTAssertNil(alerts.confirmation)
     }
 
     func testMailClosedAndPermissionDeniedRecoverAndUnknownTrashDoesNotRetry() async throws {
@@ -106,6 +183,7 @@ final class PetMailAlertsTests: XCTestCase {
         try await waitUntil { alerts.notice != nil }
         guard case .message(let first) = alerts.notice else { return XCTFail() }
         alerts.respond(.trash, to: first)
+        alerts.confirmTrash(first)
         try await waitUntil { if case .error = alerts.notice { return true }; return false }
         try await waitUntil { if case .message = alerts.notice { return true }; return false }
         let actions = await client.actions
@@ -256,6 +334,7 @@ final class PetMailAlertsTests: XCTestCase {
         try await waitUntil { alerts.notice != nil }
         guard case .message(let first) = alerts.notice else { return XCTFail() }
         alerts.respond(.trash, to: first)
+        alerts.confirmTrash(first)
         try await waitUntil { alerts.notice != nil }
         guard case .error(let text) = alerts.notice else { return XCTFail() }
         alerts.dismissError("过期")
@@ -306,6 +385,7 @@ final class PetMailAlertsTests: XCTestCase {
         try await waitUntil { alerts.notice != nil }
         guard case .message(let message) = alerts.notice else { return XCTFail() }
         alerts.respond(.trash, to: message)
+        alerts.confirmTrash(message)
         try await waitUntil { if case .error = alerts.notice { return true }; return false }
         let error = try XCTUnwrap(alerts.notice)
         try await Task.sleep(for: .milliseconds(40))

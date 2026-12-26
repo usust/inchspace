@@ -87,6 +87,26 @@ final class RemoteFileService {
 
     func cancelAuthentication() { connection?.cancelAuthentication() }
 
+    /// Only use the exact SSH master authenticated by this SFTP login. A missing
+    /// master must fail closed instead of reconnecting with another identity.
+    func performRelayOperation(_ operation: MacRelayDeployment.Operation, after previous: MacRelayDeployment.Inspection?,
+                               on target: Server, verifiedHostID: String) async throws -> MacRelayDeployment.Response {
+        guard let login = connection, jumpHost == nil, server == target, verifiedTransferHostID == verifiedHostID else {
+            throw MacRelayDeployment.stale
+        }
+        _ = try MacRelayDeployment.Login(server: target, credential: login.credential)
+        let request = try await MacRelayDeployment.Invocation.prepare(operation, after: previous)
+        try Task.checkCancellation()
+        guard connection === login, login.verified, verifiedTransferHostID == verifiedHostID else { throw MacRelayDeployment.stale }
+        let arguments = ["-T", "-F", "/dev/null", "-S", login.controlPath, "-o", "ControlMaster=no",
+                         "-o", "ProxyCommand=/usr/bin/false", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                         "-p", String(target.port), "\(target.user)@\(target.host)", request.command]
+        let result = try await transport.run("/usr/bin/ssh", arguments, request.input, Self.sftpEnvironment, nil)
+        try Task.checkCancellation()
+        guard connection === login, login.verified else { throw MacRelayDeployment.stale }
+        return try operation.response(result, after: previous)
+    }
+
     @discardableResult
     func disconnectAndWait() -> Task<Void, Never>? {
         verifiedTransferHostID = nil

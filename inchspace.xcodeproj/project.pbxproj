@@ -6,6 +6,20 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXAggregateTarget section */
+		A40000013020D4E0005B5DCB /* MacRelayTools */ = {
+			isa = PBXAggregateTarget;
+			buildConfigurationList = A40000023020D4E0005B5DCB /* Build configuration list for PBXAggregateTarget "MacRelayTools" */;
+			buildPhases = (
+				A40000033020D4E0005B5DCB /* Build Mac relay tools */,
+			);
+			dependencies = (
+			);
+			name = MacRelayTools;
+			productName = MacRelayTools;
+		};
+/* End PBXAggregateTarget section */
+
 /* Begin PBXBuildFile section */
 		A20000013020D4E0005B5DCB /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = A20000033020D4E0005B5DCB /* Sparkle */; };
 		A30000013020D4E0005B5DCB /* SwiftTerm in Frameworks */ = {isa = PBXBuildFile; productRef = A30000033020D4E0005B5DCB /* SwiftTerm */; };
@@ -18,6 +32,13 @@
 			proxyType = 1;
 			remoteGlobalIDString = 589DE93D3020D4E0005B5DCB;
 			remoteInfo = inchspace;
+		};
+		A40000043020D4E0005B5DCB /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 589DE9363020D4E0005B5DCB /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A40000013020D4E0005B5DCB;
+			remoteInfo = MacRelayTools;
 		};
 /* End PBXContainerItemProxy section */
 
@@ -87,10 +108,12 @@
 				589DE93A3020D4E0005B5DCB /* Sources */,
 				589DE93B3020D4E0005B5DCB /* Frameworks */,
 				589DE93C3020D4E0005B5DCB /* Resources */,
+				A40000063020D4E0005B5DCB /* Embed Mac relay tools */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				A40000053020D4E0005B5DCB /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				589DE9403020D4E0005B5DCB /* inchspace */,
@@ -164,6 +187,7 @@
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
+				A40000013020D4E0005B5DCB /* MacRelayTools */,
 				589DE93D3020D4E0005B5DCB /* inchspace */,
 				A10000053020D4E0005B5DCB /* inchspaceTests */,
 			);
@@ -187,6 +211,59 @@
 		};
 /* End PBXResourcesBuildPhase section */
 
+/* Begin PBXShellScriptBuildPhase section */
+		A40000033020D4E0005B5DCB /* Build Mac relay tools */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = "Build Mac relay tools";
+			outputPaths = (
+				"$(BUILT_PRODUCTS_DIR)/MacRelayTools/inchspace-bridge",
+				"$(BUILT_PRODUCTS_DIR)/MacRelayTools/inchspace-relay-admin.sh",
+				"$(BUILT_PRODUCTS_DIR)/MacRelayTools/inchspace-relay-licenses.txt",
+				"$(BUILT_PRODUCTS_DIR)/MacRelayTools/inchspace-relay-linux-arm64.tar.gz",
+				"$(BUILT_PRODUCTS_DIR)/MacRelayTools/inchspace-relay-linux-arm64.tar.gz.sha256",
+				"$(BUILT_PRODUCTS_DIR)/MacRelayTools/inchspace-relay-linux-amd64.tar.gz",
+				"$(BUILT_PRODUCTS_DIR)/MacRelayTools/inchspace-relay-linux-amd64.tar.gz.sha256",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "\"$SRCROOT/Support/Scripts/build-mac-relay.sh\" \"$BUILT_PRODUCTS_DIR/MacRelayTools\"\n";
+		};
+		A40000063020D4E0005B5DCB /* Embed Mac relay tools */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(BUILT_PRODUCTS_DIR)/MacRelayTools/inchspace-bridge",
+				"$(BUILT_PRODUCTS_DIR)/MacRelayTools/inchspace-relay-admin.sh",
+				"$(BUILT_PRODUCTS_DIR)/MacRelayTools/inchspace-relay-licenses.txt",
+				"$(BUILT_PRODUCTS_DIR)/MacRelayTools/inchspace-relay-linux-arm64.tar.gz",
+				"$(BUILT_PRODUCTS_DIR)/MacRelayTools/inchspace-relay-linux-arm64.tar.gz.sha256",
+				"$(BUILT_PRODUCTS_DIR)/MacRelayTools/inchspace-relay-linux-amd64.tar.gz",
+				"$(BUILT_PRODUCTS_DIR)/MacRelayTools/inchspace-relay-linux-amd64.tar.gz.sha256",
+			);
+			name = "Embed Mac relay tools";
+			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/inchspace-bridge",
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/inchspace-relay-admin.sh",
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/inchspace-relay-licenses.txt",
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/inchspace-relay-linux-arm64.tar.gz",
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/inchspace-relay-linux-arm64.tar.gz.sha256",
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/inchspace-relay-linux-amd64.tar.gz",
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/inchspace-relay-linux-amd64.tar.gz.sha256",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "set -eu\nmkdir -p \"$(dirname \"$SCRIPT_OUTPUT_FILE_0\")\"\ncp -f \"$SCRIPT_INPUT_FILE_0\" \"$SCRIPT_OUTPUT_FILE_0\"\ncp -f \"$SCRIPT_INPUT_FILE_1\" \"$SCRIPT_OUTPUT_FILE_1\"\ncp -f \"$SCRIPT_INPUT_FILE_2\" \"$SCRIPT_OUTPUT_FILE_2\"\ncp -f \"$SCRIPT_INPUT_FILE_3\" \"$SCRIPT_OUTPUT_FILE_3\"\ncp -f \"$SCRIPT_INPUT_FILE_4\" \"$SCRIPT_OUTPUT_FILE_4\"\ncp -f \"$SCRIPT_INPUT_FILE_5\" \"$SCRIPT_OUTPUT_FILE_5\"\ncp -f \"$SCRIPT_INPUT_FILE_6\" \"$SCRIPT_OUTPUT_FILE_6\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
 /* Begin PBXSourcesBuildPhase section */
 		589DE93A3020D4E0005B5DCB /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
@@ -209,6 +286,11 @@
 			isa = PBXTargetDependency;
 			target = 589DE93D3020D4E0005B5DCB /* inchspace */;
 			targetProxy = A10000043020D4E0005B5DCB /* PBXContainerItemProxy */;
+		};
+		A40000053020D4E0005B5DCB /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = A40000013020D4E0005B5DCB /* MacRelayTools */;
+			targetProxy = A40000043020D4E0005B5DCB /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -344,7 +426,7 @@
 				CODE_SIGN_ENTITLEMENTS = inchspace/inchspace.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 27;
+				CURRENT_PROJECT_VERSION = 28;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = XNMRG4L2P5;
 				ENABLE_APP_SANDBOX = NO;
@@ -358,7 +440,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.0.27;
+				MARKETING_VERSION = 0.0.28;
 				PRODUCT_BUNDLE_IDENTIFIER = vip.lylab.inchspace.debug;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
@@ -379,7 +461,7 @@
 				CODE_SIGN_ENTITLEMENTS = inchspace/inchspace.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 27;
+				CURRENT_PROJECT_VERSION = 28;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = XNMRG4L2P5;
 				ENABLE_APP_SANDBOX = NO;
@@ -393,7 +475,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.0.27;
+				MARKETING_VERSION = 0.0.28;
 				PRODUCT_BUNDLE_IDENTIFIER = vip.lylab.inchspace;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
@@ -412,12 +494,12 @@
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 27;
+				CURRENT_PROJECT_VERSION = 28;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = XNMRG4L2P5;
 				GENERATE_INFOPLIST_FILE = YES;
 				MACOSX_DEPLOYMENT_TARGET = 26.5;
-				MARKETING_VERSION = 0.0.27;
+				MARKETING_VERSION = 0.0.28;
 				PRODUCT_BUNDLE_IDENTIFIER = vip.lylab.inchspaceTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
@@ -433,12 +515,12 @@
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 27;
+				CURRENT_PROJECT_VERSION = 28;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = XNMRG4L2P5;
 				GENERATE_INFOPLIST_FILE = YES;
 				MACOSX_DEPLOYMENT_TARGET = 26.5;
-				MARKETING_VERSION = 0.0.27;
+				MARKETING_VERSION = 0.0.28;
 				PRODUCT_BUNDLE_IDENTIFIER = vip.lylab.inchspaceTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
@@ -446,6 +528,22 @@
 				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
 				SWIFT_VERSION = 5.0;
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/inchspace.app/Contents/MacOS/inchspace";
+			};
+			name = Release;
+		};
+		A40000073020D4E0005B5DCB /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				SKIP_INSTALL = YES;
+			};
+			name = Debug;
+		};
+		A40000083020D4E0005B5DCB /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				SKIP_INSTALL = YES;
 			};
 			name = Release;
 		};
@@ -475,6 +573,15 @@
 			buildConfigurations = (
 				A100000B3020D4E0005B5DCB /* Debug */,
 				A100000C3020D4E0005B5DCB /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A40000023020D4E0005B5DCB /* Build configuration list for PBXAggregateTarget "MacRelayTools" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A40000073020D4E0005B5DCB /* Debug */,
+				A40000083020D4E0005B5DCB /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

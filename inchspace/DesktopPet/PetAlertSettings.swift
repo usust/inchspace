@@ -35,7 +35,7 @@ enum PetSettingsSection: CaseIterable {
         case .audio: ["外观与声音", "系统默认输出", "显示耳机与音箱装饰", "此设备的装饰", "自动识别", "扬声器"]
         case .shortcuts: ["快捷操作", "鼠标操作", "单击", "双击", "拖动调整宠物位置", "悬停显示设备和任务状态", "右键菜单"] + PetShortcut.allCases.map(\.rawValue)
         case .preset: ["通用", "快速配置", "预设"] + PetPreset.allCases.map(\.rawValue)
-        case .general: ["通用", "气泡与免打扰", "气泡停留时间", "优先显示会议、到期事项和重要故障", "合并下载完成提醒", "合并截图提醒", "按账户合并同时到达的邮件", "在宠物旁标记错过的提醒", "清空错过的提醒", "隐私模式 · 只显示图标", "临时静音", "静音时长", "取消静音", "全屏时暂停提醒", "定时免打扰", "开始", "结束", "全天", "次日"] + PetMuteDuration.allCases.map(\.rawValue)
+        case .general: ["通用", "气泡与免打扰", "气泡停留时间", "优先显示会议、到期事项和重要故障", "合并下载完成提醒", "合并截图提醒", "按账户合并同时到达的邮件", "在宠物旁标记错过的提醒", "清空错过的提醒", "允许气泡显示具体详情", "详情授权", "隐藏详情", "隐私模式 · 只显示图标", "临时静音", "静音时长", "取消静音", "全屏时暂停提醒", "定时免打扰", "开始", "结束", "全天", "次日"] + PetMuteDuration.allCases.map(\.rawValue)
         }
     }
 
@@ -389,10 +389,13 @@ struct PetAlertSettings: View {
                 PetSettingToggle("按账户合并同时到达的邮件", isOn: $sink.options.mergeMail)
                 PetSettingToggle("在宠物旁标记错过的提醒", isOn: $sink.options.keepMissed)
                 if sink.options.keepMissed {
-                    Text("点击圆点查看最近 10 分钟内超时的 8 条提醒。仅留在内存中，跳过剪贴板、手动操作和已关闭的提醒。")
+                    Text("点击圆点查看最近 10 分钟内超时的 8 条提醒。安全摘要保存在本机，重启后只显示摘要且不保留可执行操作；不保存文件名、邮件正文、命令或原始日志。")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     if !sink.missed.isEmpty { Button("清空错过的提醒") { sink.clearMissed() } }
                 }
+                PetSettingToggle("允许气泡显示具体详情", isOn: $sink.options.showsDetails)
+                Text("默认隐藏文件名、邮件发件人与主题、地址和任务名称。开启后气泡才显示具体详情；隐私模式、免打扰或开启「专注时只显示重要提醒」时仍会隐藏。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 PetSettingToggle("隐私模式 · 只显示图标", isOn: $sink.options.privateMode)
                 Divider()
                 HStack {

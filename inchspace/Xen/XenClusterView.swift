@@ -3,6 +3,7 @@ import SwiftUI
 struct XenClusterView: View {
     @ObservedObject var store: XenStore
     let cluster: XenCluster
+    let addServers: ([XenServerDraft]) -> Void
     let back: () -> Void
     @State private var section: XenResourceKind = .pool
     @State private var query = ""
@@ -20,12 +21,15 @@ struct XenClusterView: View {
     @StateObject private var batch = AppBatchOperation<String>()
     @State private var sortOrder = [KeyPathComparator(\XenRecord.name)]
     @State private var guestMetrics: [String: XenValue] = [:]
+    @State private var guestMetricsRevision = 0
     @State private var unavailableReason: String?
     @State private var batchRequest: BatchRequest?
     private struct BatchRequest { let action: XenPowerAction; let targets: [XenRecord]; let pool: String? }
 
-    init(store: XenStore, cluster: XenCluster, initialSection: XenResourceKind = .pool, back: @escaping () -> Void) {
+    init(store: XenStore, cluster: XenCluster, initialSection: XenResourceKind = .pool,
+         addServers: @escaping ([XenServerDraft]) -> Void, back: @escaping () -> Void) {
         self.store = store; self.cluster = cluster; self.back = back
+        self.addServers = addServers
         _section = State(initialValue: initialSection)
         _selectedIDs = SceneSelection("xen.\(cluster.id).resources")
     }
@@ -80,7 +84,7 @@ struct XenClusterView: View {
                 XenResourceDetail(store: store, cluster: cluster, record: selected, back: {
                     self.selected = resourceHistory.popLast()
                     if self.selected == nil { selectedIDs.removeAll() }
-                }, openResource: { resource in
+                }, saveAsServer: { saveAsServers([selected]) }, openResource: { resource in
                     resourceHistory.append(selected)
                     self.selected = resource
                 }).id(selected.id)
@@ -111,20 +115,20 @@ struct XenClusterView: View {
             }
         } message: { Text("仅移除本机连接配置和保存的密码，不修改远端资源。") }
         .task {
-            if state.connected && section != .pool {
-                await store.refresh(cluster.id, kind: section)
-                if section == .vm { guestMetrics = (try? await store.relatedRecords(cluster.id, api: "VM_guest_metrics")) ?? [:] }
-            }
+            if state.connected && section != .pool { await store.refresh(cluster.id, kind: section) }
+        }
+        .task(id: state.connected && section == .vm ? guestMetricsRevision : nil) {
+            guestMetrics = [:]
+            guard state.connected, section == .vm else { return }
+            let metrics = try? await store.relatedRecords(cluster.id, api: "VM_guest_metrics")
+            if !Task.isCancelled { guestMetrics = metrics ?? [:] }
         }
         .onChange(of: section) { _, kind in
             unavailableReason = nil
             selected = nil
             resourceHistory = []
             selectedIDs = []
-            Task {
-                await store.refresh(cluster.id, kind: kind)
-                if kind == .vm { guestMetrics = (try? await store.relatedRecords(cluster.id, api: "VM_guest_metrics")) ?? [:] }
-            }
+            Task { await store.refresh(cluster.id, kind: kind) }
         }
         .onChange(of: selectedIDs) { _, ids in
             resourceHistory = []
@@ -143,15 +147,12 @@ struct XenClusterView: View {
 
     private func refreshCurrentSection() {
         guard state.connected, !refreshing else { return }
-        let current = section
+        if section == .vm { guestMetricsRevision += 1 }
         let kinds = refreshKinds
         Task {
             for kind in kinds {
                 guard state.connected else { return }
                 await store.refresh(cluster.id, kind: kind)
-            }
-            if current == .vm, section == current, state.connected {
-                guestMetrics = (try? await store.relatedRecords(cluster.id, api: "VM_guest_metrics")) ?? [:]
             }
         }
     }
@@ -309,7 +310,10 @@ struct XenClusterView: View {
                         TableColumn("主机") { record in Text(hostName(record)).foregroundStyle(.secondary).lineLimit(1).help(hostName(record)) }.width(min: 85, ideal: 120)
                         TableColumn("CPU") { record in Text("\(record["VCPUs_at_startup"].string) vCPU").monospacedDigit() }.width(65)
                         TableColumn("内存上限") { record in Text(XenFormat.bytes(record["memory_static_max"])).monospacedDigit() }.width(80)
-                        TableColumn("IP 地址") { record in Text(ipAddresses(record)).foregroundStyle(.secondary).lineLimit(1).help(ipAddresses(record)) }.width(min: 110, ideal: 150)
+                        TableColumn("IP 地址") { record in
+                            let addresses = ipAddresses(record)
+                            Text(addresses).foregroundStyle(.secondary).lineLimit(1).help(addresses)
+                        }.width(min: 110, ideal: 150)
                     }.appTable()
                 } else {
                     Table(records, selection: $selectedIDs, sortOrder: $sortOrder) {
@@ -327,13 +331,17 @@ struct XenClusterView: View {
                     }.appTable()
                 }
             }
-            .appSelection($selectedIDs, visible: records.map(\.id), ready: state.records[section] != nil, actions: powerCommands)
+            .appSelection($selectedIDs, visible: records.map(\.id), ready: state.records[section] != nil, actions: vmCommands)
             .contextMenu(forSelectionType: String.self) { ids in
                 let targets = records.filter { ids.contains($0.id) }
                 if !targets.isEmpty {
                     Button("查看所选资源") { selectedIDs = ids; compactInspector = true }
                     AppCopyButton("复制所选 UUID") { targets.map(\.uuid).joined(separator: "\n") }
-                    if section == .vm { powerActions(targets) }
+                    if section == .vm {
+                        saveServersButton(targets)
+                        Divider()
+                        powerActions(targets)
+                    }
                 }
                 Button("全选可见资源") { selectedIDs = Set(records.map(\.id)) }
                 Button("清除选择") { selectedIDs.removeAll() }.disabled(selectedIDs.isEmpty)
@@ -347,19 +355,32 @@ struct XenClusterView: View {
             }
             if !selectedIDs.isEmpty {
                 AppBatchBar(count: selectedIDs.count, clear: { selectedIDs.removeAll() }) {
-                    if section == .vm { Menu("虚拟机操作") { powerActions(selectedRecords) }.disabled(batch.running) }
+                    if section == .vm {
+                        let targets = selectedRecords
+                        ViewThatFits(in: .horizontal) {
+                            saveServersButton(targets).fixedSize()
+                            saveServersButton(targets).labelStyle(.iconOnly).help("保存到服务器列表")
+                        }
+                        Menu("虚拟机操作") { powerActions(targets) }.disabled(batch.running)
+                    }
                     Button("查看详情") { compactInspector = true }
                 }
             }
             AppBatchFeedback(operation: batch)
         }
     }
-    private var powerCommands: [AppCommand] {
+    private var vmCommands: [AppCommand] {
         guard section == .vm, !batch.running, !selectedIDs.isEmpty else { return [] }
         let targets = selectedRecords
-        return [XenPowerAction.start, .shutdown, .reboot].map { action in
+        guard !targets.isEmpty else { return [] }
+        return [AppCommand("保存到服务器列表…") { saveAsServers(targets) }] + [XenPowerAction.start, .shutdown, .reboot].map { action in
             AppCommand("\(action.title) \(targets.count) 台虚拟机…") { batchRequest = BatchRequest(action: action, targets: targets, pool: state.poolUUID) }
         }
+    }
+
+    private func saveServersButton(_ targets: [XenRecord]) -> some View {
+        Button("保存到服务器列表…", systemImage: "server.rack") { saveAsServers(targets) }
+            .disabled(targets.isEmpty || batch.running)
     }
 
     @ViewBuilder private func powerActions(_ targets: [XenRecord]) -> some View {
@@ -368,6 +389,12 @@ struct XenClusterView: View {
                 batchRequest = BatchRequest(action: action, targets: targets, pool: state.poolUUID)
             }.disabled(batch.running || targets.isEmpty)
         }
+    }
+
+    private func saveAsServers(_ targets: [XenRecord]) {
+        let drafts = targets.compactMap { XenServerDraft(vm: $0, guestMetrics: guestMetrics) }
+        guard !drafts.isEmpty else { return }
+        addServers(drafts)
     }
 
     private func execute(_ request: BatchRequest) {
@@ -389,9 +416,8 @@ struct XenClusterView: View {
         state.records[.host]?.first { $0.id == record["resident_on"].string }?.name ?? "—"
     }
     private func ipAddresses(_ record: XenRecord) -> String {
-        let metrics = guestMetrics[record["guest_metrics"].string]?.dictionary["networks"]?.dictionary ?? [:]
-        let ips = Set(metrics.filter { $0.key.contains("ip") }.values.map(\.string).filter { !$0.isEmpty })
-        return ips.isEmpty ? "未上报" : ips.sorted().joined(separator: "、")
+        let ips = XenServerDraft.reportedAddresses(vm: record, guestMetrics: guestMetrics)
+        return ips.isEmpty ? "未上报" : ips.joined(separator: "、")
     }
     private func taskStatus(_ status: String) -> AppStatusBadge {
         switch status.lowercased() {

@@ -178,10 +178,12 @@ struct NetworkHealthView: WorkspacePage {
             let title = store.settings.name(for: group)
             let status = store.status(for: group)
             let statusTitle = targets.count > 1 && status == .failed ? "目标均异常" : status.title
-            let samples = targets.first.map { store.samples(for: $0.id) } ?? []
+            let primary = store.overviewTarget(in: targets)
+            let samples = primary.map { store.samples(for: $0.id) } ?? []
             let replies = targets.compactMap { store.samples(for: $0.id).last }
+            let pending = targets.count - replies.count + replies.count(where: \.isInconclusive)
             Button {
-                if let primary = targets.first { store.reveal(primary.id) }
+                if let primary { store.reveal(primary.id) }
                 else if !store.settings.isEnabled(group) { sheet = .settings() }
                 else { addTarget(in: group) }
             } label: {
@@ -191,7 +193,7 @@ struct NetworkHealthView: WorkspacePage {
                         Spacer(minLength: 0)
                         AppStatusBadge(statusTitle, severity: status.severity).fixedSize()
                     }
-                    if let primary = targets.first {
+                    if let primary {
                         HStack(spacing: 8) {
                             Text(NetworkTrendStats.ms(samples.last?.milliseconds))
                                 .font(.title.weight(.semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
@@ -205,7 +207,8 @@ struct NetworkHealthView: WorkspacePage {
                             .font(.callout).foregroundStyle(.secondary).lineLimit(1).help(primary.name)
                         HStack {
                             if replies.isEmpty { Text("\(targets.count) 个检测目标") }
-                            else { Text("\(replies.filter(\.success).count)/\(targets.count) 个目标成功") }
+                            else if pending > 0 { Text("\(replies.count(where: \.success))/\(targets.count) 成功 · \(pending) 待确认") }
+                            else { Text("\(replies.count(where: \.success))/\(targets.count) 个目标成功") }
                             Spacer()
                             Image(systemName: "chevron.forward").accessibilityHidden(true)
                         }.monospacedDigit().font(.caption).foregroundStyle(.secondary)
@@ -281,7 +284,8 @@ struct NetworkHealthView: WorkspacePage {
                     .labelStyle(.iconOnly).buttonStyle(.borderless).help("编辑检测目标")
             }
             if selected {
-                NetworkTrendDetail(target: target, samples: samples, lastSuccess: store.lastSuccess(for: target.id))
+                NetworkTrendDetail(target: target, samples: samples, lastSuccess: store.lastSuccess(for: target.id),
+                                   recentAverage: store.recentAverage(for: target.id))
                     .padding(.bottom, AppTokens.rowGap)
             }
         }

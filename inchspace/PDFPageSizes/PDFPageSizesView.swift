@@ -20,6 +20,12 @@ struct PDFPageSizesView: WorkspacePage {
             }
         }
         .appWindowToolbar(.pdfPageSizes, subtitle: "只读检查纸型、方向和裁切范围") {
+            if let report = model.report {
+                AppCopyButton("复制摘要", text: { LocalReportArtifact.pdfPageSizes(report).plainText })
+                    .labelStyle(.titleOnly)
+                    .disabled(model.isBusy || model.isChoosing)
+                    .help("复制不含正文、文件名和路径的页面尺寸摘要")
+            }
             Button(model.isBusy ? "取消检查" : "清空", systemImage: "xmark.circle", action: model.clear)
                 .labelStyle(.titleOnly)
                 .disabled(model.isChoosing || (!model.isBusy && model.report == nil && model.errorMessage == nil))

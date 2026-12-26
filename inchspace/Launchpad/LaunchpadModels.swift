@@ -341,6 +341,8 @@ struct LaunchDragState: Equatable {
         }
     }
 
+    var allowsAdding: Bool { !isEditing }
+
     var isDragging: Bool {
         switch phase {
         case .dragging, .hoveringForFolder, .folderReady, .edgePaging: true

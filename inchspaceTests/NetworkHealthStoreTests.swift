@@ -48,7 +48,7 @@ final class NetworkHealthStoreTests: XCTestCase {
     private let wifi = NetworkHealthPath(connected: true, interface: "Wi-Fi", gateway: "10.0.0.1", device: "en0")
     private let wired = NetworkHealthPath(connected: true, interface: "以太网", gateway: "10.1.0.1", device: "en1")
     private let site = NetworkTarget(group: .external, name: "服务", address: "https://one.invalid/health")
-    private let local = NetworkTarget(group: .lan, name: "内网", method: .ping, address: "10.0.0.2", threshold: 50)
+    private let local = NetworkTarget(group: .lan, name: "内网", method: .ping, address: "10.0.0.2")
     private let timeout = NetworkMeasurement(failure: .timeout)
     private let clock = Clock()
     private let responses = Responses()
@@ -101,6 +101,61 @@ final class NetworkHealthStoreTests: XCTestCase {
         XCTAssertEqual(store.status(for: .lan), .normal)
         XCTAssertTrue(store.events.isEmpty)
         XCTAssertNil(sink.notice)
+    }
+
+    func testUnknownGatewayDoesNotHideThreeLANRepliesOrSubsequentFailures() async throws {
+        let store = make(try preferences())
+        defer { store.stop() }
+        let gateway = NetworkTarget(group: .lan, name: "默认网关", method: .gateway)
+        let devices = (2...4).map {
+            NetworkTarget(group: .lan, name: "设备 \($0)", method: .ping, address: "10.0.0.\($0)")
+        }
+        store.save(.init(targets: [gateway] + devices))
+        store.updatePath(wifi)
+        responses.values[gateway.id] = [.init(failure: .noGateway), timeout, timeout, .init(milliseconds: 3), timeout]
+        for failure in [NetworkFailure.noGateway, .gatewaySilent] {
+            store.checkNow()
+            try await until { !store.running }
+            XCTAssertEqual(store.samples(for: gateway.id).last?.failure, failure)
+            XCTAssertEqual(store.status(for: gateway.id), .unknown)
+            XCTAssertEqual(store.status(for: .lan), .normal)
+            XCTAssertEqual(store.overviewTarget(in: store.enabledTargets), devices.first)
+            XCTAssertTrue(store.summary.contains("1 个待确认"))
+        }
+        responses.values[devices[1].id] = [timeout]
+        store.checkNow()
+        try await until { !store.running }
+        XCTAssertEqual(store.status(for: .lan), .partial)
+
+        store.checkNow()
+        try await until { !store.running }
+        XCTAssertEqual(store.overviewTarget(in: store.enabledTargets), gateway)
+        XCTAssertEqual(store.status(for: .lan), .normal)
+        store.checkNow()
+        try await until { !store.running }
+        XCTAssertEqual(store.status(for: gateway.id), .failed)
+        XCTAssertEqual(store.status(for: .lan), .partial)
+        XCTAssertEqual(store.overviewTarget(in: store.enabledTargets), gateway)
+    }
+
+    func testAllInconclusiveLANResultsStayUnknownAndDoNotTriggerReviews() async throws {
+        let store = make(try preferences())
+        defer { store.stop() }
+        let gateway = NetworkTarget(group: .lan, name: "默认网关", method: .gateway)
+        store.save(.init(targets: [gateway, local]))
+        store.updatePath(wifi)
+        responses.values[gateway.id] = [timeout, timeout]
+        responses.values[local.id] = [.init(failure: .permission)]
+        store.setAutomatic(true)
+        try await until { !store.running }
+        XCTAssertEqual(store.status(for: .lan), .unknown)
+        XCTAssertEqual(store.overviewTarget(in: store.enabledTargets), gateway)
+        XCTAssertFalse(store.reviewPending)
+        try await next(30)
+        try await until { store.samples(for: self.local.id).count == 2 }
+        XCTAssertEqual(store.status(for: .lan), .normal)
+        XCTAssertEqual(store.overviewTarget(in: store.enabledTargets), local)
+        XCTAssertTrue(store.events.isEmpty)
     }
 
     func testOnlyFailingTargetIsRetriedAndRecoveryIsSentOnceAfterTwoGoodSamples() async throws {
@@ -158,6 +213,68 @@ final class NetworkHealthStoreTests: XCTestCase {
         XCTAssertFalse(store.paused)
         XCTAssertEqual(store.samples(for: site.id).count, 7)
         XCTAssertTrue(clock.waits.isEmpty)
+    }
+
+    func testStableHighLatencyOnlyAlertsForASustainedJumpAndRecoversAtUsualLatency() async throws {
+        let defaults = try preferences()
+        let sink = PetAlertSink(defaults: defaults, factory: { _, _ in nil })
+        let store = make(defaults, sink: sink)
+        defer { store.stop(); sink.setPetVisible(false) }
+        sink.setEnabled(.networkHealth, true)
+        sink.setPetVisible(true)
+        let target = site
+        store.updatePath(wifi)
+        store.save(.init(targets: [target]))
+
+        func measure(_ milliseconds: Double, after seconds: TimeInterval = 30, line: UInt = #line) async throws {
+            responses.values[target.id] = [.init(milliseconds: milliseconds)]
+            if store.automatic { try await next(seconds, line: line) }
+            else { store.setAutomatic(true) }
+            try await until({ self.clock.waits.count == 1 }, line: line)
+        }
+
+        for latency in [1500.0, 1200, 1800, 1000, 2000, 1400, 1600] {
+            try await measure(latency)
+            XCTAssertFalse(store.reviewPending)
+            XCTAssertEqual(store.status(for: .external), .normal)
+            XCTAssertTrue(store.events.isEmpty)
+            XCTAssertNil(sink.notice)
+        }
+
+        for (latency, delay) in [(3000.0, 30.0), (3600.0, 5.0)] {
+            try await measure(latency, after: delay)
+            XCTAssertTrue(store.reviewPending)
+            XCTAssertTrue(store.events.isEmpty)
+            XCTAssertNil(sink.notice)
+        }
+        try await measure(4000, after: 5)
+        XCTAssertEqual(store.status(for: .external), .slow)
+        XCTAssertEqual(store.events.count, 1)
+        let alert = try XCTUnwrap(sink.notice)
+        XCTAssertEqual(alert.mood, .alarm)
+        XCTAssertEqual(store.recentAverage(for: target.id), 1500)
+        XCTAssertTrue(alert.detail.contains("近期平均 1500 ms"))
+        XCTAssertTrue(alert.detail.contains("4000 ms"))
+        alert.onDisplay?()
+        sink.respond(to: alert.id)
+
+        try await measure(3400, after: 20)
+        XCTAssertEqual(store.status(for: .external), .slow)
+        XCTAssertNil(sink.notice)
+        try await measure(1500)
+        XCTAssertTrue(store.reviewPending)
+        XCTAssertNil(sink.notice)
+        try await measure(1700, after: 5)
+        XCTAssertEqual(store.status(for: .external), .normal)
+        XCTAssertEqual(store.events.count, 1)
+        XCTAssertEqual(store.events.first?.resolved, true)
+        XCTAssertEqual(store.events.first?.duration(at: clock.now), 65)
+        let recovery = try XCTUnwrap(sink.notice)
+        XCTAssertEqual(recovery.mood, .success)
+        sink.respond(to: recovery.id)
+        try await measure(1200, after: 25)
+        XCTAssertNil(sink.notice)
+        XCTAssertFalse(store.reviewPending)
     }
 
     func testTwoTimeoutsThenSuccessNeverOpenIncident() async throws {

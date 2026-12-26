@@ -103,14 +103,16 @@ final class DesktopPetController: ObservableObject {
     private var mood = PetMood.normal
     private var showingMail: PetMailAlerts.Notice?
     private var showingAlert: UUID?
+    private var showingConfirmation: PetDestructiveConfirmation?
     private var greeting = 0
 
     init(defaults: UserDefaults = .standard, monitor: (any PetOutputMonitoring)? = nil,
          mailClient: any PetMailClient = AppleMailClient(), alerts: PetAlertSink? = nil) {
         self.defaults = defaults
         self.monitor = monitor ?? PetAudioMonitor()
-        self.alerts = alerts ?? PetAlertSink(defaults: defaults)
-        mailAlerts = PetMailAlerts(defaults: defaults, client: mailClient)
+        let resolvedAlerts = alerts ?? PetAlertSink(defaults: defaults)
+        self.alerts = resolvedAlerts
+        mailAlerts = PetMailAlerts(defaults: defaults, client: mailClient, confirmationSink: resolvedAlerts)
         isEnabled = defaults.bool(forKey: "desktopPet.enabled")
         showsAudio = !defaults.bool(forKey: "desktopPet.hideAudio")
         character = PetCharacter(rawValue: defaults.string(forKey: "desktopPet.character") ?? "") ?? .maltese
@@ -195,8 +197,13 @@ final class DesktopPetController: ObservableObject {
         }
         let active = mail == nil ? alerts.notice : nil
         let privacy = alerts.options.privateMode
+        let detailsVisible = alerts.revealsDetails
+        let confirmation = alerts.confirmation
         let changed = showingMail != mail || showingAlert != active?.id || privateDisplay != privacy
+            || detailsDisplay != detailsVisible || showingConfirmation != confirmation
         privateDisplay = privacy
+        detailsDisplay = detailsVisible
+        showingConfirmation = confirmation
         showingMail = mail
         showingAlert = active?.id
         mood = mail != nil ? .letter : (active?.displayMood ?? feedback ?? displayedActivity?.mood ?? alerts.ambientMood)
@@ -212,12 +219,19 @@ final class DesktopPetController: ObservableObject {
         switch mail {
         case .message(let message):
             let action: (PetMailAction) -> Void = { [weak mailAlerts] in mailAlerts?.respond($0, to: message) }
-            if privacy { bubble.showIcon("envelope.fill", hover: hover) { action(.dismiss) } }
-            else { bubble.show(message, onHover: hover, onAction: action) }
+            if privacy {
+                bubble.showIcon("envelope.fill", hover: hover) { action(.dismiss) }
+            } else {
+                let confirmed = confirmation?.subject == .mail(message) ? confirmation : nil
+                bubble.show(message, detailsVisible: detailsVisible, confirmation: confirmed, onHover: hover,
+                            onCancelTrash: { [weak mailAlerts] in mailAlerts?.cancelTrashConfirmation(message) },
+                            onConfirmTrash: { [weak mailAlerts] in mailAlerts?.confirmTrash(message) },
+                            onAction: action)
+            }
         case .summary(let summary):
             let action: (PetMailAction) -> Void = { [weak mailAlerts] in mailAlerts?.respond($0, to: summary) }
             if privacy { bubble.showIcon("envelope.fill", hover: hover) { action(.dismiss) } }
-            else { bubble.show(summary, onHover: hover, onAction: action) }
+            else { bubble.show(summary, detailsVisible: detailsVisible, onHover: hover, onAction: action) }
         case .error(let text):
             if privacy {
                 bubble.showIcon("exclamationmark.triangle", hover: hover) { [weak mailAlerts] in mailAlerts?.dismissError(text) }
@@ -227,8 +241,12 @@ final class DesktopPetController: ObservableObject {
         }
     }
 
-    private var displayedActivity: PetActivity? { alerts.quiet || alerts.options.privateMode ? nil : alerts.activity }
+    private var displayedActivity: PetActivity? {
+        guard alerts.visible, !alerts.quiet, !alerts.options.privateMode else { return nil }
+        return alerts.revealsDetails ? alerts.activity : alerts.activity?.redacted
+    }
     private var privateDisplay = false
+    private var detailsDisplay = false
     private var feedback: PetMood?
     private var resetFeedback: Task<Void, Never>?
     private var clickWork: Task<Void, Never>?
@@ -317,11 +335,11 @@ final class DesktopPetController: ObservableObject {
     }
 
     func prepareForTermination() {
-        stopPet()
+        stopPet(preservingMissed: true)
         if monitoring { monitor.stop(); monitoring = false }
     }
 
-    private func stopPet() {
+    private func stopPet(preservingMissed: Bool = false) {
         subscriptions.removeAll()
         clickWork?.cancel()
         resetFeedback?.cancel()
@@ -332,9 +350,10 @@ final class DesktopPetController: ObservableObject {
         mailAlerts.setHeld(false)
         mailAlerts.setCapturing(false)
         mailAlerts.setPetVisible(false)
-        alerts.setPetVisible(false)
+        alerts.setPetVisible(false, preservingMissed: preservingMissed)
         showingAlert = nil
         showingMail = nil
+        showingConfirmation = nil
         mood = .normal
         mailBubble?.dismiss()
         mailBubble = nil
@@ -390,7 +409,7 @@ final class DesktopPetController: ObservableObject {
         guard let panel else { return }
         let activity = displayedActivity
         var hint = ""
-        if alerts.options.hoverInfo && !alerts.options.privateMode {
+        if alerts.options.hoverInfo && alerts.revealsDetails {
             let name = alerts.style.displayName(for: character, kinds: alerts.enabled)
             hint = [name, showsAudio ? "\(output.name)（\(accessory.title)）" : nil, activity?.description, alerts.quiet ? "免打扰中" : nil]
                 .compactMap { $0 }.joined(separator: " · ")

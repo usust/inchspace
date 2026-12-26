@@ -47,6 +47,7 @@ final class PetMailAlerts: ObservableObject {
     @Published private(set) var isEnabled: Bool
     @Published private(set) var status: Status = .off
     @Published private(set) var notice: Notice?
+    var confirmation: PetDestructiveConfirmation? { confirmationSink.confirmation }
     var onTimeout: ((Notice) -> Void)?
     var onHoverChange: ((Bool) -> Void)?
     var onUnreadChange: ((Set<Int>) -> Void)?
@@ -56,6 +57,7 @@ final class PetMailAlerts: ObservableObject {
     private static let queueLimit = 16
     private let defaults: UserDefaults
     private let client: any PetMailClient
+    private let confirmationSink: PetAlertSink
     private let pollInterval: Duration
     private var displayDuration: Duration
     private var remaining: Duration = .zero
@@ -82,9 +84,11 @@ final class PetMailAlerts: ObservableObject {
     private var start = Date()
 
     init(defaults: UserDefaults, client: any PetMailClient = AppleMailClient(),
+         confirmationSink: PetAlertSink? = nil,
          pollInterval: Duration = .seconds(8), displayDuration: Duration = .seconds(8)) {
         self.defaults = defaults
         self.client = client
+        self.confirmationSink = confirmationSink ?? PetAlertSink(defaults: defaults, factory: { _, _ in nil })
         self.pollInterval = pollInterval
         self.displayDuration = displayDuration
         isEnabled = defaults.bool(forKey: Self.preference)
@@ -127,7 +131,10 @@ final class PetMailAlerts: ObservableObject {
     }
 
     private func pauseChanged() {
-        if paused { hovering = false }
+        if paused {
+            hovering = false
+            cancelConfirmation()
+        }
         scheduleDismissal()
         if !paused { showNext() }
     }
@@ -276,6 +283,7 @@ final class PetMailAlerts: ObservableObject {
     }
 
     private func show(_ next: Notice, ids: Set<Int> = [], replay: Bool = false) {
+        cancelConfirmation()
         visibleIDs = ids
         replaying = replay
         remaining = displayDuration
@@ -302,6 +310,7 @@ final class PetMailAlerts: ObservableObject {
     }
 
     private func clearNotice() {
+        cancelConfirmation()
         timer?.cancel()
         timer = nil
         deadline = nil
@@ -333,12 +342,33 @@ final class PetMailAlerts: ObservableObject {
 
     func respond(_ action: PetMailAction, to message: PetMailMessage) {
         guard !paused, notice == .message(message) else { return }
-        respond(action) { [client] in try await client.perform(action, on: message) }
+        if action == .trash {
+            guard confirmationSink.confirmation == nil else { return }
+            _ = confirmationSink.requestDestructiveConfirmation(Self.trashConfirmation(for: message))
+            return
+        }
+        guard confirmationSink.confirmation?.subject != .mail(message) else { return }
+        perform(action, on: message)
     }
 
     func respond(_ action: PetMailAction, to summary: PetMailSummary) {
         guard !paused, action != .trash, notice == .summary(summary) else { return }
-        respond(action) { [client] in try await client.openMail() }
+        perform(action) { [client] in try await client.openMail() }
+    }
+
+    func confirmTrash(_ message: PetMailMessage) {
+        guard !paused, notice == .message(message),
+              confirmationSink.confirmation == Self.trashConfirmation(for: message) else {
+            cancelConfirmation()
+            return
+        }
+        confirmationSink.cancelDestructiveConfirmation(for: .mail(message))
+        perform(.trash, on: message)
+    }
+
+    func cancelTrashConfirmation(_ message: PetMailMessage) {
+        guard notice == .message(message) else { return }
+        confirmationSink.cancelDestructiveConfirmation(for: .mail(message))
     }
 
     func dismissError(_ text: String) {
@@ -347,7 +377,30 @@ final class PetMailAlerts: ObservableObject {
         showNext()
     }
 
-    private func respond(_ action: PetMailAction, run: @escaping @MainActor () async throws -> Void) {
+    private static func trashConfirmation(for message: PetMailMessage) -> PetDestructiveConfirmation {
+        PetDestructiveConfirmation(
+            subject: .mail(message),
+            title: "确认移到废纸篓？",
+            detail: "邮件将移到所属账户的废纸篓，并再次核对目标。取消或超时不会执行。"
+        )
+    }
+
+    private func cancelConfirmation() {
+        guard let subject = confirmationSink.confirmation?.subject else { return }
+        if case .mail = subject { confirmationSink.cancelDestructiveConfirmation() }
+    }
+
+    private func perform(_ action: PetMailAction, on message: PetMailMessage) {
+        perform(action) { [client] in
+            if action == .trash {
+                let current = try await client.header(id: message.id)
+                guard current == message else { throw PetMailError.missingMessage }
+            }
+            try await client.perform(action, on: message)
+        }
+    }
+
+    private func perform(_ action: PetMailAction, run: @escaping @MainActor () async throws -> Void) {
         clearNotice()
         guard action != .dismiss else { showNext(); return }
         work = Task { [weak self] in

@@ -65,7 +65,9 @@ final class AIChatPreferenceFieldsTests: XCTestCase {
 
     func testRegistryHasDistinctAddressableKeysAndValidDefaults() throws {
         let f = try Fixture(self)
-        XCTAssertEqual(f.fields.count, 279)
+        XCTAssertEqual(f.fields.count, 280)
+        XCTAssertEqual(try f.field("shortcuts.toolMacLink").reset, .string("none"))
+        XCTAssertFalse(f.fields.contains { $0.key.hasPrefix("macLink.") })
         XCTAssertEqual(try f.field("shortcuts.toolNetworkHealth").reset, .string("none"))
         XCTAssertEqual(try f.field("petAlerts.networkHealth").reset, .bool(false))
         XCTAssertFalse(f.fields.contains { $0.key.hasPrefix("networkHealth.") })
@@ -221,6 +223,55 @@ final class AIChatPreferenceFieldsTests: XCTestCase {
         for key in ["terminal.fontSize", "terminal.fontFamily", "pet.bubbleSeconds", "pet.size",
                     "launchpad.rows", "launchpad.columns", "overview.showFavorites", "sidebar.chatHistoryVisible"] {
             XCTAssertNil(try f.field(key).risk, key)
+        }
+    }
+
+    func testEveryPetAlertAndMonitorControlRequiresConfirmation() throws {
+        let f = try Fixture(self)
+        let permissions = AIChatPermissions(defaults: f.defaults)
+        permissions.configure(manage: true, share: true, for: nil)
+        let configuration = AIChatConfiguration(f.fields)
+        let chat = AIChatSession(AIChatConversation())
+
+        let alertKeys = PetAlertKind.allCases.map { "petAlerts.\($0.rawValue)" } + ["petAlerts.mail"]
+        let monitorKeys = [PetAlertKind.screenshotClutter, .desktopClutter, .downloadBacklog, .largeDownloads]
+            .map { "petLimits.\($0.rawValue)" }
+            + PetClipboardType.allCases.map { "petClipboard.\($0)" }
+            + ["pet.enabled", "pet.keepMissed", "pet.privateMode", "pet.dockToWindow",
+               "pet.dockerTarget", "pet.githubActionsTarget"]
+
+        for key in alertKeys {
+            let field = try f.field(key)
+            XCTAssertFalse(try XCTUnwrap(field.risk, key).isEmpty, key)
+            let action = try AIChatToolAction(
+                call: .init(id: key, name: AIChatTool.updateSettings.rawValue,
+                            arguments: #"{"changes":[{"key":"\#(key)","value":true}]}"#),
+                allowed: [.updateSettings]
+            )
+            let plan = try configuration.plan(action, question: "开启\(field.title)", chat: chat)
+            XCTAssertTrue(plan.hasRisk, key)
+            guard case .confirm = permissions.decision(for: action, question: "开启\(field.title)",
+                                                       needsTarget: false, risk: plan.hasRisk) else {
+                return XCTFail("自动管理仍必须确认 \(key)")
+            }
+        }
+        for key in monitorKeys {
+            XCTAssertFalse(try XCTUnwrap(try f.field(key).risk, key).isEmpty, key)
+        }
+        for key in monitorKeys where key.hasPrefix("petLimits.") {
+            let field = try f.field(key)
+            guard case .int(let initial) = try field.read(nil) else {
+                XCTFail("阈值字段必须为整数：\(key)")
+                continue
+            }
+            let updated = initial + 10
+            let action = try AIChatToolAction(
+                call: .init(id: key, name: AIChatTool.updateSettings.rawValue,
+                            arguments: #"{"changes":[{"key":"\#(key)","value":\#(updated)}]}"#),
+                allowed: [.updateSettings]
+            )
+            let plan = try configuration.plan(action, question: "把\(field.title)改成 \(updated)", chat: chat)
+            XCTAssertTrue(plan.hasRisk, key)
         }
     }
 

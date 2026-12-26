@@ -1,7 +1,7 @@
 import AppKit
 import Combine
 
-nonisolated enum PetAlertKind: String, CaseIterable, Sendable {
+nonisolated enum PetAlertKind: String, CaseIterable, Codable, Sendable {
     case downloads, screenshots, clipboard, calendar, reminders
     case battery, disk, volume, network, networkHealth, headphones, microphone, camera, display, breakTime
     case runner, terminal, fileSync, autoArchive, remoteFiles, servers, xen, aiChat, codex, updates
@@ -43,6 +43,26 @@ struct PetAlertAction {
     }
 }
 
+enum PetDestructiveSubject: Equatable {
+    case alert(id: UUID, actionIndex: Int)
+    case mail(PetMailMessage)
+}
+
+struct PetDestructiveConfirmation: Equatable {
+    let subject: PetDestructiveSubject
+    let title: String
+    let detail: String
+}
+
+enum PetDestructiveDecision {
+    case requested, confirmed, cancelled
+}
+
+enum PetDestructivePolicy {
+    /// A confirmation is only meaningful when the bubble can identify the target first.
+    static func allowsBubbleAction(detailsVisible: Bool) -> Bool { detailsVisible }
+}
+
 @MainActor
 struct PetAlert: Identifiable {
     let id = UUID()
@@ -82,6 +102,7 @@ struct PetAlert: Identifiable {
 @MainActor
 final class PetAlertSink: ObservableObject {
     static let shared = PetAlertSink(defaults: .standard)
+    static let missedStorageKey = "desktopPet.missed.v1"
     typealias Factory = @MainActor (PetAlertKind, PetAlertSink) -> (any PetAlertMonitor)?
     private let factory: Factory
     let defaults: UserDefaults
@@ -92,6 +113,9 @@ final class PetAlertSink: ObservableObject {
             options.save(to: defaults)
             if !options.keepMissed { clearMissed() }
             if oldValue.importantOnly != options.importantOnly { refreshFocus() }
+            if oldValue.privateMode != options.privateMode || oldValue.showsDetails != options.showsDetails {
+                cancelDestructiveConfirmation()
+            }
         }
     }
     @Published private(set) var activity: PetActivity?
@@ -107,6 +131,7 @@ final class PetAlertSink: ObservableObject {
     @Published private(set) var enabled: Set<PetAlertKind>
     @Published private(set) var statuses: [PetAlertKind: String] = [:]
     @Published private(set) var notice: PetAlert?
+    @Published private(set) var confirmation: PetDestructiveConfirmation?
     @Published private(set) var visible = false
     @Published private(set) var quiet = false
     @Published private(set) var ambientMood = PetMood.normal
@@ -179,6 +204,7 @@ final class PetAlertSink: ObservableObject {
         schedule = defaults.data(forKey: "desktopPet.quietHours").flatMap {
             try? JSONDecoder().decode(PetQuietHours.self, from: $0)
         } ?? PetQuietHours()
+        restoreMissed()
     }
 
     private static func monitor(_ kind: PetAlertKind, _ sink: PetAlertSink) -> (any PetAlertMonitor)? {
@@ -203,6 +229,45 @@ final class PetAlertSink: ObservableObject {
 
     func isEnabled(_ kind: PetAlertKind) -> Bool { visible && enabled.contains(kind) }
 
+    var revealsDetails: Bool {
+        options.showsDetails && !options.privateMode && !quiet && !focused
+    }
+
+    func displayedTitle(for alert: PetAlert) -> String {
+        revealsDetails ? alert.title : alert.safeTitle
+    }
+
+    func displayedDetail(for alert: PetAlert) -> String {
+        revealsDetails ? alert.detail : alert.safeDetail
+    }
+
+    @discardableResult
+    func requestDestructiveConfirmation(_ request: PetDestructiveConfirmation) -> Bool {
+        guard !quiet, confirmation == nil else { return false }
+        confirmation = request
+        return true
+    }
+
+    @discardableResult
+    private func confirmDestructive(_ request: PetDestructiveConfirmation) -> PetDestructiveDecision {
+        guard !quiet else {
+            cancelDestructiveConfirmation()
+            return .cancelled
+        }
+        if confirmation == request {
+            confirmation = nil
+            return .confirmed
+        }
+        guard confirmation == nil else { return .cancelled }
+        confirmation = request
+        return .requested
+    }
+
+    func cancelDestructiveConfirmation(for subject: PetDestructiveSubject? = nil) {
+        guard subject == nil || confirmation?.subject == subject else { return }
+        if confirmation != nil { confirmation = nil }
+    }
+
     func setEnabled(_ kind: PetAlertKind, _ value: Bool) {
         guard enabled.contains(kind) != value else { return }
         if value { enabled.insert(kind) } else { enabled.remove(kind) }
@@ -212,7 +277,7 @@ final class PetAlertSink: ObservableObject {
         if [.idle, .night, .music].contains(kind) { updateEnvironment() }
     }
 
-    func setPetVisible(_ value: Bool) {
+    func setPetVisible(_ value: Bool, preservingMissed: Bool = false) {
         guard visible != value else { return }
         visible = value
         refreshMute()
@@ -229,7 +294,7 @@ final class PetAlertSink: ObservableObject {
             statuses.removeAll()
             for (_, task) in snoozed.values { task.cancel() }
             snoozed.removeAll()
-            clear()
+            clear(preservingMissed: preservingMissed)
             paused = false
         }
     }
@@ -263,7 +328,10 @@ final class PetAlertSink: ObservableObject {
     func invalidate(_ kind: PetAlertKind) {
         if kind == .networkHealth { networkAlerts?.forgetDeliveries() }
         if pendingRequest?.context?.alert.kind == kind { pendingRequest = nil }
-        if missed.contains(where: { $0.alert?.kind == kind }) { missed.removeAll { $0.alert?.kind == kind } }
+        if missed.contains(where: { $0.alert?.kind == kind }) {
+            missed.removeAll { $0.alert?.kind == kind }
+            persistMissed()
+        }
         activities.removeAll { $0.kind == kind }
         selectActivity()
         queue.removeAll { $0.alert.kind == kind }
@@ -284,7 +352,10 @@ final class PetAlertSink: ObservableObject {
     func setPaused(_ value: Bool) -> Bool {
         guard value != paused else { return false }
         paused = value
-        if value { hovering = false }
+        if value {
+            hovering = false
+            cancelDestructiveConfirmation()
+        }
         if !value, let notice, !notice.isValid() { advance(); return true }
         scheduleDismissal()
         return false
@@ -358,19 +429,26 @@ final class PetAlertSink: ObservableObject {
         guard value != focused else { return }
         focused = value
         if value {
+            cancelDestructiveConfirmation()
             queue.removeAll { $0.alert.priority < 4 }
             if let notice, notice.priority < 4 { advance() }
         }
     }
 
-    func clearMissed() { if !missed.isEmpty { missed = [] } }
+    func clearMissed() {
+        if !missed.isEmpty { missed = [] }
+        persistMissed()
+    }
     func clearMissedMail() { pruneMail(unread: []) }
     func pruneMail(unread: Set<Int>) {
         let keep = missed.filter { entry in
             if case .message(let message) = entry.mail { return unread.contains(message.id) }
             return true
         }
-        if keep.count != missed.count { missed = keep }
+        if keep.count != missed.count {
+            missed = keep
+            persistMissed()
+        }
     }
 
     func remember(alert: PetAlert? = nil, mail: PetMailAlerts.Notice? = nil, now: Date = .now) {
@@ -384,10 +462,14 @@ final class PetAlertSink: ObservableObject {
         }
         missed.insert(PetMissed(date: now, alert: alert, mail: mail), at: 0)
         if missed.count > 8 { missed.removeLast() }
+        persistMissed()
         scheduleCleanup()
     }
 
-    func forget(_ id: UUID) { missed.removeAll { $0.id == id } }
+    func forget(_ id: UUID) {
+        missed.removeAll { $0.id == id }
+        persistMissed()
+    }
 
     func replay(_ id: UUID, mail: PetMailAlerts) async {
         pruneInvalid()
@@ -405,12 +487,15 @@ final class PetAlertSink: ObservableObject {
     func pruneInvalid(now: Date = .now) {
         queue.removeAll { !$0.alert.isValid() }
         let remaining = missed.filter { now.timeIntervalSince($0.date) < 600 && ($0.alert?.isValid() ?? true) }
-        if remaining.count != missed.count { missed = remaining }
+        if remaining.count != missed.count {
+            missed = remaining
+            persistMissed()
+        }
         if let notice, !notice.isValid() { advance() }
     }
 
     private func scheduleCleanup() {
-        guard cleanup == nil, notice != nil || !missed.isEmpty else { return }
+        guard visible, cleanup == nil, notice != nil || !missed.isEmpty else { return }
         cleanup = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(5)) } catch { return }
@@ -498,12 +583,62 @@ final class PetAlertSink: ObservableObject {
 
     func respond(to id: UUID, action index: Int? = nil) {
         guard !paused, !quiet, let alert = notice, alert.id == id else { return }
+        guard let index, alert.actions.indices.contains(index) else {
+            cancelDestructiveConfirmation()
+            advance()
+            return
+        }
+        let action = alert.actions[index]
+        if action.destructive {
+            guard isEnabled(alert.kind), alert.isValid() else {
+                cancelDestructiveConfirmation()
+                advance()
+                return
+            }
+            guard confirmation == nil else { return }
+            _ = requestDestructiveConfirmation(Self.destructiveConfirmation(for: alert, action: action, index: index))
+            return
+        } else {
+            guard confirmation == nil else { return }
+        }
+        guard isEnabled(alert.kind), !quiet, alert.isValid(), notice?.id == alert.id else {
+            cancelDestructiveConfirmation()
+            if notice?.id == alert.id { advance() }
+            return
+        }
+        cancelDestructiveConfirmation()
+        run(action, for: alert)
+    }
+
+    func confirmDestructiveAction(to id: UUID, action index: Int) {
+        guard !paused, !quiet, let alert = notice, alert.id == id,
+              alert.actions.indices.contains(index) else { return }
+        let action = alert.actions[index]
+        let request = Self.destructiveConfirmation(for: alert, action: action, index: index)
+        guard action.destructive, confirmation == request else { return }
+        guard isEnabled(alert.kind), alert.isValid(), notice?.id == alert.id else {
+            cancelDestructiveConfirmation()
+            if notice?.id == alert.id { advance() }
+            return
+        }
+        guard confirmDestructive(request) == .confirmed else { return }
+        run(action, for: alert)
+    }
+
+    private static func destructiveConfirmation(for alert: PetAlert, action: PetAlertAction,
+                                                  index: Int) -> PetDestructiveConfirmation {
+        PetDestructiveConfirmation(
+            subject: .alert(id: alert.id, actionIndex: index),
+            title: "确认\(action.title)？",
+            detail: "此操作会立即执行，并再次核对当前目标。取消或超时不会执行。"
+        )
+    }
+
+    private func run(_ action: PetAlertAction, for alert: PetAlert) {
         advance()
-        guard let index, alert.actions.indices.contains(index) else { return }
         // Copy actions must reserve the pasteboard on this click, before another event can run.
         Task.immediate { [weak self] in
             guard let self, isEnabled(alert.kind), !quiet, alert.isValid() else { return }
-            let action = alert.actions[index]
             do {
                 try await Self.$actionContext.withValue((alert, action)) { try await action.run() }
             }
@@ -516,16 +651,18 @@ final class PetAlertSink: ObservableObject {
         }
     }
 
-    private func clear() {
+    private func clear(preservingMissed: Bool = false) {
         pendingRequest = nil
         queue.removeAll()
-        clearMissed()
+        if !preservingMissed { clearMissed() }
+        cancelDestructiveConfirmation()
         cleanup?.cancel()
         cleanup = nil
         if notice != nil { show(nil) }
     }
 
     private func advance() {
+        cancelDestructiveConfirmation()
         while !queue.isEmpty {
             let next = queue.removeFirst()
             if next.alert.isValid() { resume(next); return }
@@ -544,6 +681,7 @@ final class PetAlertSink: ObservableObject {
     }
 
     private func show(_ alert: PetAlert?, replay: Bool = false, remaining: Duration? = nil) {
+        if notice?.id != alert?.id { cancelDestructiveConfirmation() }
         dismissalDeadline = nil
         dismissalRemaining = remaining ?? .seconds(seconds)
         replaying = replay
@@ -609,6 +747,28 @@ final class PetAlertSink: ObservableObject {
     func copyObject(_ object: NSPasteboardWriting, to board: NSPasteboard = .general) {
         board.clearContents()
         if board.writeObjects([object]) { board.setData(Data(), forType: Self.copyMarker) }
+    }
+
+    private func restoreMissed() {
+        guard options.keepMissed, let data = defaults.data(forKey: Self.missedStorageKey),
+              let stored = try? JSONDecoder().decode([PetMissedSummary].self, from: data) else { return }
+        let cutoff = Date().addingTimeInterval(-600)
+        let current = stored.filter { $0.date > cutoff && enabled.contains($0.kind) }
+        missed = Array(current.prefix(8)).map(PetMissed.init(summary:))
+        if current.count != stored.count { persistMissed() }
+    }
+
+    private func persistMissed() {
+        guard options.keepMissed else {
+            defaults.removeObject(forKey: Self.missedStorageKey)
+            return
+        }
+        let summaries = missed.compactMap(\.summary)
+        guard !summaries.isEmpty else {
+            defaults.removeObject(forKey: Self.missedStorageKey)
+            return
+        }
+        defaults.set(try? JSONEncoder().encode(summaries), forKey: Self.missedStorageKey)
     }
 }
 

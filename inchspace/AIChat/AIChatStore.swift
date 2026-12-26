@@ -22,7 +22,9 @@ final class AIChatSession: Identifiable {
     var assistantEnabled = true {
         didSet { inputError = nil }
     }
-    var availableTools: [AIChatTool] { assistantEnabled ? AIChatTool.allCases : [] }
+    var availableTools: [AIChatTool] {
+        assistantEnabled ? AIChatTool.allCases.filter(FeatureCapabilityRegistry.allows) : []
+    }
     var toolsLocked: Bool { info.isGenerating && generation?.usesTools == true }
     var approval: AIChatApproval?
     var files: [UUID: URL] = [:]

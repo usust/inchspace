@@ -1,7 +1,64 @@
 import AppKit
+import Network
 import SwiftUI
 
+struct ServerEditorPresentation: Identifiable {
+    let id = UUID()
+    let server: Server?
+    let virtualMachines: [XenServerDraft]
+    let macDraft: Server?
+    private(set) var defaultAuthentication: ServerAuthentication = .sshKey
+
+    init(server: Server? = nil) {
+        self.server = server
+        virtualMachines = []
+        macDraft = nil
+    }
+
+    init(virtualMachines: [XenServerDraft]) {
+        server = nil
+        self.virtualMachines = virtualMachines
+        macDraft = nil
+    }
+
+    init(macName: String, host: String, publicSSHPort: Int? = nil) {
+        server = nil
+        virtualMachines = []
+        macDraft = Server(name: macName, host: host, user: "", port: publicSSHPort ?? 22, credentialID: UUID(),
+                          operatingSystem: .macOS, skipsAutomaticChecks: true)
+        defaultAuthentication = publicSSHPort == nil ? .password : .sshKey
+    }
+}
+
 struct ServerEditorView: View {
+    @Environment(\.dismiss) private var dismiss
+    let manager: ServerManager
+    var presentation = ServerEditorPresentation()
+    var dependencies = ServerDependencies()
+    let onSave: (Set<UUID>) -> Void
+    @State private var index = 0
+    @State private var savedIDs = Set<UUID>()
+
+    var body: some View {
+        ServerEditorForm(manager: manager, presentation: presentation, index: index,
+                         dependencies: dependencies, finish: finish, advance: advance)
+            // Each VM needs fresh form state, including the password and key bookmark.
+            .id(index)
+    }
+
+    private func advance(_ server: Server?) {
+        if let server { savedIDs.insert(server.id) }
+        if index + 1 < presentation.virtualMachines.count { index += 1 }
+        else { finish() }
+    }
+
+    private func finish() {
+        if !savedIDs.isEmpty { onSave(savedIDs) }
+        dismiss()
+    }
+}
+
+private struct ServerEditorForm: View {
     enum Step: Int, CaseIterable {
         case basic
         case authentication
@@ -17,12 +74,16 @@ struct ServerEditorView: View {
 
     }
 
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var manager: ServerManager
     let originalServer: Server?
+    let virtualMachine: XenServerDraft?
+    let isMacLogin: Bool
+    let index: Int
+    let count: Int
     let dependencies: ServerDependencies
-    let onSave: (Server) -> Void
+    let finish: () -> Void
+    let advance: (Server?) -> Void
 
     @State private var step: Step = .basic
     @State private var server: Server
@@ -34,21 +95,58 @@ struct ServerEditorView: View {
     @State private var changeReview: ServerImpactReview?
     @State private var confirmedChange = false
 
-    init(manager: ServerManager, server: Server?, dependencies: ServerDependencies = .init(), onSave: @escaping (Server) -> Void) {
+    private var duplicate: Server? {
+        if isMacLogin {
+            return MacLinkDevice(host: server.host).logins(in: manager).first {
+                $0.port == server.port && $0.user == server.user
+            }
+        }
+        guard virtualMachine != nil else { return nil }
+        let user = server.user.trimmingCharacters(in: .whitespacesAndNewlines)
+        let host = server.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !user.isEmpty, !host.isEmpty else { return nil }
+        let ipv6 = host.contains(":") ? IPv6Address(host) : nil
+        return manager.servers.first { existing in
+            guard existing.user == user, existing.port == server.port, existing.jumpHostID == server.jumpHostID else { return false }
+            if let ipv6 { return IPv6Address(existing.host) == ipv6 }
+            return existing.host.caseInsensitiveCompare(host) == .orderedSame
+        }
+    }
+
+    init(manager: ServerManager, presentation: ServerEditorPresentation, index: Int,
+         dependencies: ServerDependencies, finish: @escaping () -> Void, advance: @escaping (Server?) -> Void) {
         self.manager = manager
         self.dependencies = dependencies
+        self.finish = finish
+        self.advance = advance
+        self.index = index
+        count = presentation.virtualMachines.count
+        let vm = presentation.virtualMachines.isEmpty ? nil : presentation.virtualMachines[index]
+        virtualMachine = vm
+        let server = presentation.server
         originalServer = server
-        self.onSave = onSave
-        let credentialID = server?.credentialID ?? UUID()
-        _server = State(initialValue: server ?? Server(name: "", host: "", user: "", credentialID: credentialID))
-        _credential = State(initialValue: server.flatMap(manager.credential) ?? SSHCredential(id: credentialID, serverID: server?.id ?? UUID(), authentication: .sshKey))
+        isMacLogin = presentation.macDraft != nil
+        let draft = server ?? presentation.macDraft ?? Server(name: vm?.name ?? "", host: vm?.addresses.first ?? "", user: "", credentialID: UUID())
+        _server = State(initialValue: draft)
+        _credential = State(initialValue: server.flatMap(manager.credential) ?? SSHCredential(
+            id: draft.credentialID, serverID: draft.id, authentication: presentation.defaultAuthentication))
         _tagText = State(initialValue: server.map { manager.tags(for: $0).map(\.name).joined(separator: ", ") } ?? "")
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-            formContent
+            if isMacLogin {
+                macLoginForm
+            } else {
+                header
+                formContent
+            }
+            if let duplicate {
+                let notice = isMacLogin ? "已保存同一登录。如需更换凭据，请在「服务器」中编辑。" : "服务器列表中已有相同连接“\(duplicate.name)”。"
+                AppBanner(notice, severity: .info, actionTitle: "使用已有连接") {
+                    advance(duplicate)
+                }.lineLimit(2).padding([.horizontal, .bottom], AppTokens.compactMargin)
+            }
             if let errorMessage {
                 AppBanner(errorMessage, severity: .error).padding([.horizontal, .bottom], AppTokens.compactMargin)
             }
@@ -56,7 +154,6 @@ struct ServerEditorView: View {
             footer
         }
         .frame(width: AppTokens.sheetWide, height: 515)
-        .onAppear { credential.serverID = server.id }
         .sheet(item: $changeReview, onDismiss: {
             guard confirmedChange else { return }
             confirmedChange = false
@@ -70,9 +167,31 @@ struct ServerEditorView: View {
         }
     }
 
+    private var macLoginForm: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                AppFeatureTitle("添加 Mac 登录", subtitle: "\(server.name) · \(server.host) · SSH 端口 \(server.port)", tool: .servers)
+                    .textSelection(.enabled)
+                Text("请在对方 Mac 的「共享」中开启「远程登录」并允许此账户。此账户也能登录 SSH 终端，访问范围由账户权限决定。")
+                    .font(.callout).foregroundStyle(.secondary)
+                field("对方 Mac 的短用户名") { TextField("例如 alex", text: $server.user) }
+                authenticationForm
+                Text("登录信息会加入「服务器」，密码存入本机钥匙串。保存后不会自动连接或定时检测。")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            .padding(AppTokens.compactMargin)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
     private var header: some View {
         HStack {
-            AppFeatureTitle(originalServer == nil ? "添加服务器" : "编辑服务器", tool: .servers)
+            if let virtualMachine {
+                let progress = count > 1 ? "\(index + 1) / \(count) · " : ""
+                AppFeatureTitle("保存到服务器列表", subtitle: progress + virtualMachine.name, subtitleLineLimit: 1, tool: .servers)
+            } else {
+                AppFeatureTitle(originalServer == nil ? "添加服务器" : "编辑服务器", tool: .servers)
+            }
             Spacer(minLength: 12)
             Picker("设置步骤", selection: Binding(
                 get: { step },
@@ -106,9 +225,26 @@ struct ServerEditorView: View {
         VStack(alignment: .leading, spacing: 16) {
             editorTitle("基础信息", detail: "用于识别和连接这台远程服务器。")
             field("名称") { TextField("例如：Ubuntu Server", text: $server.name) }
-            field("服务器地址") { TextField("IP 地址或域名", text: $server.host) }
+            field("服务器地址") {
+                HStack {
+                    TextField("IP 地址或域名", text: $server.host)
+                    if let virtualMachine, virtualMachine.addresses.count > 1 {
+                        Menu("选择 IP") {
+                            ForEach(virtualMachine.addresses, id: \.self) { address in
+                                Button(address) { server.host = address }
+                            }
+                        }.fixedSize().help("从虚拟机上报的地址中选择")
+                    }
+                }
+                if let virtualMachine {
+                    Text(virtualMachine.addresses.isEmpty
+                         ? "虚拟机未上报可用 IP，请手动填写 SSH 地址。"
+                         : "请核对虚拟机的 SSH 地址。保存后，地址不会随 Xen 自动更新。")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            }
             HStack(spacing: 16) {
-                field("用户名") { TextField("root", text: $server.user) }
+                field(virtualMachine == nil ? "用户名" : "虚拟机 SSH 用户名") { TextField("root", text: $server.user) }
                 field("端口") { TextField("22", value: $server.port, format: .number.grouping(.never)).frame(width: 90) }
             }
         }
@@ -144,7 +280,7 @@ struct ServerEditorView: View {
                 case .password:
                     field("密码") {
                         RevealablePasswordField(
-                            originalServer == nil ? "服务器登录密码（可留空）" : "留空以保留当前密码",
+                            isMacLogin ? "对方 Mac 的登录密码" : (originalServer == nil ? "服务器登录密码（可留空）" : "留空以保留当前密码"),
                             text: $password
                         )
                         .disabled(usesEmptyPassword)
@@ -193,15 +329,23 @@ struct ServerEditorView: View {
         }
     }
 
+    private var saveTitle: String {
+        if originalServer != nil { return "保存更改" }
+        if isMacLogin { return "保存登录" }
+        if duplicate != nil { return "另存为新服务器" }
+        return index + 1 < count ? "保存并继续" : "添加服务器"
+    }
+
     private var footer: some View {
         HStack {
-            Button("取消") { dismiss() }
+            Button(index == 0 ? "取消" : "结束添加", action: finish)
                 .keyboardShortcut(.cancelAction)
+            if count > 1 { Button("跳过此台") { advance(nil) } }
             Spacer()
-            if step.rawValue > 0 {
+            if !isMacLogin && step.rawValue > 0 {
                 Button("上一步") { withAnimation(reduceMotion ? nil : AppMotion.feedback) { step = Step(rawValue: step.rawValue - 1)! } }
             }
-            if step != .advanced {
+            if !isMacLogin && (step == .basic || (step == .authentication && virtualMachine == nil)) {
                 Button("下一步") {
                     guard validateCurrentStep() else { return }
                     withAnimation(reduceMotion ? nil : AppMotion.feedback) { step = Step(rawValue: step.rawValue + 1)! }
@@ -209,7 +353,11 @@ struct ServerEditorView: View {
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
             } else {
-                Button(originalServer == nil ? "添加服务器" : "保存更改", action: save)
+                if !isMacLogin && step == .authentication {
+                    Button("高级配置") { if validateCurrentStep() { step = .advanced } }
+                }
+                Button(saveTitle, action: save)
+                    .disabled(isMacLogin && duplicate != nil)
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
             }
@@ -241,6 +389,10 @@ struct ServerEditorView: View {
         errorMessage = nil
         switch step {
         case .basic:
+            if isMacLogin && !Server.isValidMacLoginUser(server.user) {
+                errorMessage = "请填写短用户名，可用英文字母、数字、点、下划线和连字符，不能以点或连字符开头。"
+                return false
+            }
             server.host = server.host.trimmingCharacters(in: .whitespacesAndNewlines)
             server.user = server.user.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !server.name.trimmingCharacters(in: .whitespaces).isEmpty,
@@ -251,6 +403,10 @@ struct ServerEditorView: View {
                 return false
             }
         case .authentication:
+            if isMacLogin && credential.authentication == .password && password.isEmpty {
+                errorMessage = "请填写对方 Mac 的登录密码，或选择其他认证方式。"
+                return false
+            }
             if credential.authentication == .sshKey && credential.keyPath.isEmpty {
                 errorMessage = "请选择用于登录的 SSH 私钥。"
                 return false
@@ -280,6 +436,7 @@ struct ServerEditorView: View {
     }
 
     private func save() {
+        guard !isMacLogin || duplicate == nil else { return }
         guard validateAllSteps() else { return }
         if let originalServer, originalServer.savedConnection(in: [server]) == nil,
            !dependencies.impact(of: [originalServer], in: manager.servers).isEmpty {
@@ -298,8 +455,7 @@ struct ServerEditorView: View {
         do {
             let saved = try manager.saveServer(server, credential: credential, password: updatedPassword,
                                                adding: originalServer == nil, tagNames: names)
-            onSave(saved)
-            dismiss()
+            advance(saved)
         } catch {
             errorMessage = error.localizedDescription
         }

@@ -24,6 +24,12 @@ struct FileEncodingView: WorkspacePage {
             }
         }
         .appWindowToolbar(.fileEncoding, subtitle: "只读检查编码格式和零字节，不显示正文") {
+            if let report = model.report {
+                AppCopyButton("复制摘要", text: { LocalReportArtifact.fileEncoding(report).plainText })
+                    .labelStyle(.titleOnly)
+                    .disabled(model.isBusy || model.isChoosing)
+                    .help("复制不含文件名、路径和文件内容的编码检查摘要")
+            }
             Button(model.isBusy ? "取消检查" : "清空", systemImage: "xmark.circle", action: model.clear)
                 .labelStyle(.titleOnly)
                 .disabled(model.isChoosing || (!model.isBusy && model.report == nil && model.errorMessage == nil))

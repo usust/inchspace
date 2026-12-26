@@ -268,6 +268,7 @@ struct AppCopyButton: View {
     let title: String
     let text: () -> String
     @State private var copied = false
+    @State private var failed = false
     @State private var generation = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     init(_ title: String, text: @escaping () -> String) { self.title = title; self.text = text }
@@ -278,15 +279,26 @@ struct AppCopyButton: View {
             NSPasteboard.general.clearContents()
             if NSPasteboard.general.setString(value, forType: .string) {
                 copied = true
+                failed = false
                 generation += 1
                 AccessibilityNotification.Announcement("已复制").post()
+            } else {
+                copied = false
+                failed = true
+                generation += 1
+                AccessibilityNotification.Announcement("复制失败，请重试").post()
             }
         } label: {
-            Label(title, systemImage: copied ? "checkmark" : "doc.on.doc")
+            Label(copied ? "已复制" : failed ? "复制失败" : title,
+                  systemImage: copied ? "checkmark" : failed ? "exclamationmark.triangle" : "doc.on.doc")
                 .symbolEffect(.bounce, options: .nonRepeating, value: reduceMotion ? 0 : generation)
-        }.help(title).task(id: generation) {
-            guard copied else { return }
-            do { try await Task.sleep(for: .seconds(1.2)); copied = false } catch { }
+        }.help(failed ? "复制失败，请重试" : title).task(id: generation) {
+            guard copied || failed else { return }
+            do {
+                try await Task.sleep(for: .seconds(failed ? 2.5 : 1.2))
+                copied = false
+                failed = false
+            } catch { }
         }
     }
 }

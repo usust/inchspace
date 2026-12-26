@@ -88,7 +88,7 @@ struct TerminalAISettingsSection: View {
             Toggle(isOn: $settings.terminalContextEnabled) {
                 SettingsPreferenceLabel(
                     title: "终端上下文",
-                    description: "提交问题时附带当前 Session 元数据；终端输出始终视为不可信数据",
+                    description: "默认关闭。开启后，提交问题会附带会话类型、工作目录、用户名、主机名、上次命令和退出码",
                     systemImage: "terminal"
                 )
             }
@@ -96,7 +96,7 @@ struct TerminalAISettingsSection: View {
             Toggle(isOn: $settings.recentOutputEnabled) {
                 SettingsPreferenceLabel(
                     title: "最近输出",
-                    description: "最多附带最近 200 行 / 20,000 字符，不上传完整 Scrollback",
+                    description: "默认关闭。需先开启终端上下文；最多附带最近 200 行 / 20,000 字符，不上传完整 Scrollback",
                     systemImage: "text.line.last.and.arrowtriangle.forward"
                 )
             }
@@ -106,7 +106,7 @@ struct TerminalAISettingsSection: View {
             Toggle(isOn: $settings.secretRedactionEnabled) {
                 SettingsPreferenceLabel(
                     title: "敏感信息遮盖",
-                    description: "发送前过滤 API Key、Token、密码、Authorization 与私钥",
+                    description: "尽力遮盖常见 API Key、Token、密码、Authorization 与私钥；无法保证识别任意秘密或文件内容",
                     systemImage: "eye.slash"
                 )
             }
@@ -122,7 +122,7 @@ struct TerminalAISettingsSection: View {
             } label: {
                 SettingsPreferenceLabel(
                     title: "命令执行",
-                    description: "安全模式只放行解析后的只读单命令；复合与高风险命令需要确认",
+                    description: "自动模式仅放行 pwd、uname；文件、环境、进程、仓库内容读取及其他命令均需逐次确认",
                     systemImage: "exclamationmark.shield"
                 )
             }

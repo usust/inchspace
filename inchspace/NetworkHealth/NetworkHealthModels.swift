@@ -43,7 +43,6 @@ nonisolated struct NetworkTarget: Identifiable, Codable, Equatable, Sendable {
     var method: NetworkMethod = .https
     var address = ""
     var timeout = 5
-    var threshold = 500
     var enabled = true
     var alerts = true
 
@@ -51,11 +50,7 @@ nonisolated struct NetworkTarget: Identifiable, Codable, Equatable, Sendable {
 
     func hasSameMeasurement(as other: NetworkTarget) -> Bool {
         id == other.id && group == other.group && method == other.method && endpointKey == other.endpointKey &&
-            threshold == other.threshold && timeout == other.timeout
-    }
-
-    static func defaultThreshold(for group: NetworkGroup, method: NetworkMethod) -> Int {
-        method == .https ? (group == .external ? 1000 : 500) : 50
+            timeout == other.timeout
     }
 
     // Only store a service endpoint. Never persist URL credentials, query tokens or fragments.
@@ -93,7 +88,7 @@ nonisolated struct NetworkTarget: Identifiable, Codable, Equatable, Sendable {
 
     var validationError: String? {
         guard Self.validName(name) else { return "请输入 1 至 32 个字符的目标名称。" }
-        guard (1...30).contains(timeout), (1...30000).contains(threshold) else { return "请检查超时秒数和延迟阈值。" }
+        guard (1...30).contains(timeout) else { return "超时时间应为 1 至 30 秒。" }
         guard method == .https || group == .lan else { return "公网和外网目标需使用 HTTPS。" }
         switch method {
         case .gateway: return address.isEmpty ? nil : "默认网关由系统提供，请清空地址。"
@@ -110,11 +105,11 @@ nonisolated struct NetworkGroupSettings: Codable, Equatable, Sendable {
 
 nonisolated struct NetworkHealthSettings: Codable, Equatable, Sendable {
     var targets: [NetworkTarget] = [
-        .init(group: .lan, name: "默认网关", method: .gateway, threshold: 50),
+        .init(group: .lan, name: "默认网关", method: .gateway),
         .init(group: .internet, name: "小米网络检测", address: "https://connect.rom.miui.com/generate_204"),
         .init(group: .internet, name: "华为网络检测", address: "https://connectivitycheck.platform.hicloud.com/generate_204"),
-        .init(group: .external, name: "Cloudflare", address: "https://cp.cloudflare.com/generate_204", threshold: 1000),
-        .init(group: .external, name: "Google", address: "https://connectivitycheck.gstatic.com/generate_204", threshold: 1000)
+        .init(group: .external, name: "Cloudflare", address: "https://cp.cloudflare.com/generate_204"),
+        .init(group: .external, name: "Google", address: "https://connectivitycheck.gstatic.com/generate_204")
     ]
     var interval = 30
     var groups = Dictionary(uniqueKeysWithValues: NetworkGroup.allCases.map { ($0, NetworkGroupSettings(name: $0.title)) })
@@ -159,7 +154,7 @@ nonisolated enum NetworkFailure: Equatable, Sendable {
         case .permission: "网络访问权限受限"
         case .unavailable: "暂时无法检测"
         case .noGateway: "无法确定内网网关"
-        case .gatewaySilent: "网关未响应，内网状态待确认"
+        case .gatewaySilent: "网关未响应"
         case .connection: "连接失败"
         }
     }

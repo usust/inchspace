@@ -74,6 +74,7 @@ struct AppNavigationShell<Detail: View>: View {
     @State private var searchIndex = WorkspaceSearchIndex()
     @AppStorage(WorkspaceRecentResources.storageKey) private var viewed = WorkspaceRecentResources()
     @State private var issues: [WorkspaceEntry] = []
+    @ObservedObject private var outputInbox = FeatureOutputInbox.shared
     @State private var toolLibrary = OverviewLibraryState()
     @State private var navigation = WorkspaceNavigation()
     @AppStorage(RecentTools.storageKey) private var recent = RecentTools()
@@ -98,20 +99,41 @@ struct AppNavigationShell<Detail: View>: View {
     }
 
     private func reviewIssue(_ target: WorkspaceEntry.Target) {
-        guard let sources, sources.isPending(target) else { expiredTarget = true; return }
-        var route = sources.route(to: target)
-        route.isStillValid = { sources.isPending(target) }
+        guard let sources else { expiredTarget = true; return }
+        if sources.isPending(target) {
+            var route = sources.route(to: target)
+            route.isStillValid = { sources.isPending(target) }
+            openAndMarkRead(route, target: target)
+        } else if outputInbox.containsOpen(target), valid(target) {
+            openAndMarkRead(sources.route(to: target), target: target)
+        } else {
+            expiredTarget = true
+        }
+    }
+
+    private func openAndMarkRead(_ route: WorkspaceRoute, target: WorkspaceEntry.Target) {
+        var route = route
+        let perform = route.perform
+        route.perform = { [outputInbox] in
+            perform?()
+            outputInbox.markRead(target)
+        }
         request(.open(route))
     }
 
     private var activity: WorkspaceActivity {
-        WorkspaceActivity(items: issues, showAll: { showsActivity = true }, review: review,
-                          reviewIssue: reviewIssue, recent: { sources.map { viewed.entries(in: $0) } ?? [] },
-                          recordProjectSelection: { id in
+        WorkspaceActivity(items: visibleIssues, showAll: { showsActivity = true }, review: review,
+                          reviewIssue: reviewIssue, unread: { outputInbox.isUnread($0) },
+                          recent: { sources.map { viewed.entries(in: $0) } ?? [] }, recordProjectSelection: { id in
                               guard valid(.project(id)), navigation.recordProject(id, on: selection,
                                       selectedID: sources?.extras?.selectedProjectID()) else { return }
                               viewed.record(.project(id))
                           })
+    }
+
+    private var visibleIssues: [WorkspaceEntry] {
+        let live = Set(issues.map(\.id))
+        return WorkspaceActivity.distinct(issues + outputInbox.workspaceEntries.filter { !live.contains($0.id) })
     }
 
     private var sidebarSelection: Binding<SidebarDestination?> {
@@ -191,7 +213,11 @@ struct AppNavigationShell<Detail: View>: View {
         .background {
             if let sources {
                 WorkspaceActivityMonitor(runner: sources.runner, sync: sources.sync, remote: sources.remote, chat: sources.chat)
-                    .onPreferenceChange(WorkspaceActivityItems.self) { items in issues = WorkspaceActivity.distinct(items) }
+                    .onPreferenceChange(WorkspaceActivityItems.self) { items in
+                        let live = WorkspaceActivity.distinct(items)
+                        issues = live
+                        outputInbox.reconcileWorkspace(live)
+                    }
             }
         }
         .onGeometryChange(for: Bool.self) { $0.size.width < AppTokens.sidebarBreakpoint } action: { isCompact in
@@ -276,8 +302,16 @@ struct AppNavigationShell<Detail: View>: View {
             }
         }
         if sources != nil {
+            ToolbarItem(id: "workspace-ask-ai", placement: .primaryAction) {
+                Button("问 AI", systemImage: "sparkles") {
+                    NotificationCenter.default.post(name: .inchspaceAskAI, object: selection)
+                }
+                .accessibilityIdentifier("workspace.askAI")
+                .help("从当前功能向 AI 提问")
+            }
             ToolbarItem(id: "workspace-activity", placement: .primaryAction) {
-                WorkspaceActivityMenu(items: issues, review: reviewIssue, showing: $showsActivity)
+                WorkspaceActivityMenu(items: visibleIssues, review: reviewIssue,
+                                      unread: { outputInbox.isUnread($0) }, showing: $showsActivity)
             }
         }
         ToolbarItem(id: "overview-search", placement: .primaryAction) {
@@ -504,4 +538,5 @@ extension Notification.Name {
     static let inchspaceShowToolSearch = Notification.Name("inchspace.showToolSearch")
     static let inchspaceGoToTool = Notification.Name("inchspace.goToTool")
     static let inchspaceShowShortcuts = Notification.Name("inchspace.showShortcuts")
+    static let inchspaceAskAI = Notification.Name("inchspace.askAI")
 }

@@ -83,6 +83,8 @@ final class TerminalManagerTests: XCTestCase {
         let (preferences, suiteName) = makePreferences()
         defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
         let manager = TerminalTestSupport.makeManager(preferences: preferences, testCase: self)
+        manager.aiSettings.terminalContextEnabled = true
+        manager.aiSettings.recentOutputEnabled = true
         let session = manager.openLocalSession()
         defer { manager.close(session) }
         let first = session.activePane
@@ -856,6 +858,8 @@ final class TerminalManagerTests: XCTestCase {
         let (preferences, suiteName) = makePreferences()
         defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
         let manager = TerminalTestSupport.makeManager(preferences: preferences, testCase: self)
+        manager.aiSettings.terminalContextEnabled = true
+        manager.aiSettings.recentOutputEnabled = true
         let session = manager.openLocalSession()
         defer { manager.close(session) }
         session.terminalView.startProcess(executable: "/bin/cat")

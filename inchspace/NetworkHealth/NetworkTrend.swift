@@ -41,17 +41,17 @@ struct NetworkTrendStats {
         } else { deviation = nil }
     }
 
-    static func ms(_ value: Double?) -> String {
+    nonisolated static func ms(_ value: Double?) -> String {
         guard let value else { return "—" }
         if value > 0 && value < 0.01 { return "<0.01 ms" }
         let digits = value < 1 ? 2 : value < 10 ? 1 : 0
-        return value.formatted(.number.precision(.fractionLength(0...digits))) + " ms"
+        return value.formatted(.number.grouping(.never).precision(.fractionLength(0...digits))) + " ms"
     }
 
     static func reason(_ failure: NetworkFailure) -> String {
         switch failure {
         case .permission: "\(failure.title)。请检查「系统设置 → 隐私与安全性 → 本地网络」。"
-        case .gatewaySilent: "\(failure.title)。网关可能不回应 Ping，可添加内网服务。"
+        case .gatewaySilent: "\(failure.title)。部分网关会忽略 Ping，其他内网目标仍会单独检测。"
         case .http(405): "\(failure.title)，可能不支持 HEAD。"
         default: failure.title
         }
@@ -89,14 +89,19 @@ struct NetworkTrendDetail: View {
     let target: NetworkTarget
     let samples: [NetworkSample]
     let lastSuccess: Date?
+    let recentAverage: Double?
 
     var body: some View {
         let stats = NetworkTrendStats(samples)
         VStack(alignment: .leading, spacing: AppTokens.rowGap) {
             Text(verbatim: target.destination).font(.callout.monospaced()).textSelection(.enabled).privacySensitive()
                 .fixedSize(horizontal: false, vertical: true)
-            Text("\(target.method.metric) · 阈值 \(target.threshold) ms · 超时 \(target.timeout) 秒 · \(target.alerts ? "参与提醒" : "不参与提醒")")
+            Text("\(target.method.metric) · 超时 \(target.timeout) 秒 · \(target.alerts ? "参与提醒" : "不参与提醒")")
                 .font(.caption).foregroundStyle(.secondary)
+            if let recentAverage {
+                Text("自动监测参考均值 \(NetworkTrendStats.ms(recentAverage)) · 取最近最多 20 次正常耗时")
+                    .font(.callout).monospacedDigit()
+            }
             if stats.points.isEmpty {
                 Text("尚无样本。检测后可查看最近 60 次记录的延迟趋势。")
             } else {

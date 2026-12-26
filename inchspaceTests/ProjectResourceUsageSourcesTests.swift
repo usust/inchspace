@@ -207,4 +207,60 @@ final class ProjectResourceUsageSourcesTests: XCTestCase {
         XCTAssertEqual(stores.snapshot(projects), Snapshot(projects: projects,
                                                         labels: [.init(id: ref, title: "部署讨论")], unknown: []))
     }
+
+    func testProjectLinkedConversationsReachSearchRecentsAndMenuWithoutUnlinkedChats() async throws {
+        let root = try temporaryDirectory()
+        let stores = Stores(root)
+        let suite = "LinkedConversationSearch.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let projects = ProjectStore(url: root.appending(path: "projects.json"))
+        await stores.chat.start(settings: TerminalAISettings(defaults: defaults, keyStore: EmptyKeys()))
+
+        let linked = try XCTUnwrap(stores.chat.selected)
+        stores.chat.rename(linked, to: "关联方案")
+        stores.chat.newChat()
+        let unlinked = try XCTUnwrap(stores.chat.selected)
+        stores.chat.rename(unlinked, to: "未关联方案")
+
+        let reference = ProjectReference(kind: .conversation, objectID: linked.id)
+        try projects.save(WorkspaceProject(name: "服务端", resources: [reference]))
+        try projects.save(WorkspaceProject(name: "移动端", resources: [reference]))
+        let extras = projects.extras(python: stores.python, chat: stores.chat)
+        let entries = extras.entries()
+        let conversation = try XCTUnwrap(entries.first { $0.id == .conversation(linked.id) })
+        XCTAssertEqual(conversation.title, "关联方案")
+        XCTAssertEqual(conversation.subtitle, "AI 对话 · 项目“服务端”、“移动端”")
+        XCTAssertFalse(entries.contains { $0.id == .conversation(unlinked.id) })
+        XCTAssertFalse(entries.contains { $0.title == "未关联方案" })
+
+        let sources = WorkspaceSources(runner: stores.runner, servers: stores.servers, sync: stores.sync,
+                                       launchpad: stores.launchpad,
+                                       remote: RemoteFileWorkspace(defaults: defaults,
+                                                                   recoveryDirectory: root.appending(path: "remote")),
+                                       chat: stores.chat, extras: extras)
+        XCTAssertTrue(WorkspaceSearchKind.global.contains(.conversation))
+        XCTAssertEqual(sources.search("关联方案", from: .overview).map(\.id), [.conversation(linked.id)])
+        XCTAssertTrue(sources.search("未关联方案", from: .overview).isEmpty)
+        let route = sources.route(to: .conversation(linked.id))
+        XCTAssertEqual(route.destination, .aiChat)
+        route.perform?()
+        XCTAssertEqual(stores.chat.selected?.id, linked.id)
+
+        var recent = WorkspaceRecentResources()
+        recent.record(.conversation(linked.id))
+        defaults.set(recent.rawValue, forKey: WorkspaceRecentResources.storageKey)
+        XCTAssertEqual(recent.entries(in: sources).map(\.id), [.conversation(linked.id)])
+        let menu = WorkspaceMenuSnapshot(sources, defaults: defaults)
+        XCTAssertEqual(menu.recent.map(\.id), [.conversation(linked.id)])
+
+        stores.chat.delete(linked)
+        XCTAssertFalse(extras.isValid(.conversation(linked.id)))
+        XCTAssertNil(extras.entries().first { $0.id == .conversation(linked.id) })
+        XCTAssertTrue(sources.search("关联方案", from: .overview).isEmpty)
+        XCTAssertTrue(recent.entries(in: sources).isEmpty)
+        XCTAssertTrue(WorkspaceMenuSnapshot(sources, defaults: defaults).recent.isEmpty)
+        await stores.chat.flush()
+        await stores.chat.database.close()
+    }
 }

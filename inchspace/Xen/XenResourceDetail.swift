@@ -5,6 +5,7 @@ struct XenResourceDetail: View {
     let cluster: XenCluster
     let record: XenRecord
     let back: () -> Void
+    let saveAsServer: () -> Void
     var openResource: ((XenRecord) -> Void)? = nil
     @State private var tab = "概览"
     @State private var unavailableReason: String?
@@ -64,6 +65,10 @@ struct XenResourceDetail: View {
                     powerActions
                 }
                 Menu {
+                    if record.isVM {
+                        Button("保存到服务器列表…", systemImage: "server.rack", action: saveAsServer)
+                        Divider()
+                    }
                     if [.vm, .template, .storage, .network, .host, .pool].contains(record.kind) {
                         Button("编辑名称与简介…") { check { showsMetadata = true } }
                     }

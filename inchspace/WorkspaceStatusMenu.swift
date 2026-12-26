@@ -1,7 +1,8 @@
 import AppKit
 
 /// Materialize menu rows only while the user opens the status item. Never include commands,
-/// full paths, chat titles, credentials, or private arguments in a menu-bar preview.
+/// full paths, credentials, or private arguments. Linked conversation titles stay local and
+/// appear only after the user explicitly attaches that conversation to a project.
 struct WorkspaceMenuSnapshot {
     let pending: [WorkspaceEntry]
     let running: [WorkspaceEntry]
@@ -38,7 +39,7 @@ struct WorkspaceMenuSnapshot {
         running = active
         let pins = PinnedTools(rawValue: defaults.string(forKey: PinnedTools.storageKey) ?? "")
         favorites = (pins.destinations.isEmpty ? [.projects, .runner, .fileSync, .terminal, .toolbox] : pins.destinations).map { WorkspaceEntry.tool($0) }
-        recent = Array(WorkspaceRecentResources(defaults: defaults).entries(in: sources).filter { $0.id.kind != .conversation }.prefix(6))
+        recent = Array(WorkspaceRecentResources(defaults: defaults).entries(in: sources).prefix(6))
     }
 }
 

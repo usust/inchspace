@@ -87,11 +87,13 @@ final class ProjectDockerLifecycleTests: XCTestCase {
         let client = Client([container("db"), container("cache", state: "running")])
         let store = fixture(client), launch = try plan(["db", "cache"], in: store)
         for _ in 0..<2 { await store.launch(launch, resolve: { _ in nil }) { _ in XCTFail() } }
+        XCTAssertEqual(store.noticeSeverity, .success)
         XCTAssertTrue(store.isRunning(launch.id))
         XCTAssertThrowsError(try store.remove(launch.id))
         let stop = try XCTUnwrap(store.stopPlan(for: launch.project))
         XCTAssertEqual(stop.containers.filter(\.willStop).map(\.use.name), ["db"])
         await store.stop(stop)
+        XCTAssertEqual(store.noticeSeverity, .success)
         await store.stop(stop)
         XCTAssertFalse(store.isRunning(launch.id))
         await client.expectEvents(["start db", "stop db"])
@@ -106,9 +108,11 @@ final class ProjectDockerLifecycleTests: XCTestCase {
         await store.launch(second, resolve: { _ in nil }) { _ in XCTFail() }
         store.selectedID = first.id
         await store.stop(old)
+        XCTAssertEqual(store.noticeSeverity, .warning)
         let shared = try XCTUnwrap(store.stopPlan(for: first.project))
         XCTAssertEqual(shared.containers.map(\.shared), [true])
         await store.stop(shared)
+        XCTAssertEqual(store.noticeSeverity, .success)
         XCTAssertFalse(store.isRunning(first.id))
         await client.expectEvents(["start db"])
         store.selectedID = second.id
@@ -125,6 +129,7 @@ final class ProjectDockerLifecycleTests: XCTestCase {
         let stop = try XCTUnwrap(store.stopPlan(for: launch.project))
         await client.replace(with: [container("db", state: "running"), container("cache", state: "running", key: "a")])
         await store.stop(stop)
+        XCTAssertEqual(store.noticeSeverity, .warning)
         XCTAssertFalse(store.isRunning(launch.id))
         await client.expectEvents(["start db", "start cache"])
     }
@@ -137,9 +142,11 @@ final class ProjectDockerLifecycleTests: XCTestCase {
         let stop = try XCTUnwrap(store.stopPlan(for: launch.project))
         await store.stop(stop)
         XCTAssertTrue(store.notice?.contains("cache") == true)
+        XCTAssertEqual(store.noticeSeverity, .error)
         let retry = try XCTUnwrap(store.stopPlan(for: launch.project))
         XCTAssertEqual(retry.containers.map(\.use.name), ["cache"])
         await store.stop(retry)
+        XCTAssertEqual(store.noticeSeverity, .success)
         XCTAssertFalse(store.isRunning(launch.id))
         await client.expectEvents(["start db", "start cache", "ready db", "API", "Web", "stop cache", "stop db", "stop cache"])
     }
@@ -150,6 +157,7 @@ final class ProjectDockerLifecycleTests: XCTestCase {
             let launch = try plan(["db", "cache"], in: store)
             await store.launch(launch, resolve: { _ in nil }) { _ in XCTFail() }
             XCTAssertTrue(store.notice?.contains("cache") == true)
+            XCTAssertEqual(store.noticeSeverity, .error)
             XCTAssertFalse(store.isRunning(launch.id))
             await client.expectEvents([])
         }
@@ -180,9 +188,11 @@ final class ProjectDockerLifecycleTests: XCTestCase {
         await store.launch(launch, resolve: { _ in action }) { _ in XCTFail() }
         XCTAssertTrue(store.notice?.contains("cache") == true)
         XCTAssertTrue(store.notice?.contains("db") == true)
+        XCTAssertEqual(store.noticeSeverity, .error)
         let retry = try XCTUnwrap(store.stopPlan(for: launch.project))
         XCTAssertEqual(retry.containers.map(\.use.name), ["db"])
         await store.stop(retry)
+        XCTAssertEqual(store.noticeSeverity, .success)
         XCTAssertFalse(store.isRunning(launch.id))
         await client.expectEvents(["start db", "start cache", "stop db", "stop db"])
     }
@@ -194,6 +204,7 @@ final class ProjectDockerLifecycleTests: XCTestCase {
             let launch = try plan(["db", "cache"], in: store, actions: [action])
             await store.launch(launch, resolve: { _ in action }) { _ in XCTFail() }
             XCTAssertTrue(store.notice?.contains(reason) == true)
+            XCTAssertEqual(store.noticeSeverity, .error)
             XCTAssertFalse(store.isRunning(launch.id))
             await client.expectEvents(["start db", "start cache", "stop cache", "stop db"])
         }
@@ -212,6 +223,7 @@ final class ProjectDockerLifecycleTests: XCTestCase {
             }
             await store.launch(launch, resolve: { _ in action }) { _ in XCTFail() }
             XCTAssertTrue(store.notice?.contains(cancel ? "取消" : ProjectError.changed.localizedDescription) == true)
+            XCTAssertEqual(store.noticeSeverity, cancel ? .warning : .error)
             XCTAssertFalse(store.isRunning(launch.id))
             XCTAssertFalse(store.isBusy)
             await client.expectEvents(["start db", "stop db"])
@@ -226,6 +238,7 @@ final class ProjectDockerLifecycleTests: XCTestCase {
         operation = Task { await store.launch(launch, resolve: { _ in nil }) { _ in XCTFail() } }
         await operation?.value
         XCTAssertTrue(store.notice?.contains("取消") == true)
+        XCTAssertEqual(store.noticeSeverity, .warning)
         XCTAssertFalse(store.isRunning(launch.id))
         await client.expectEvents(["start db", "stop db"])
     }
@@ -251,6 +264,7 @@ final class ProjectDockerLifecycleTests: XCTestCase {
             try runner.startForProject(task, projectID: launch.id)
         }
         XCTAssertTrue(store.notice?.contains("1/2") == true)
+        XCTAssertEqual(store.noticeSeverity, .warning)
         XCTAssertNotNil(runner.snapshots[task.id]?.pid)
         var editing = launch.project
         editing.dockerContainers = []
@@ -259,6 +273,7 @@ final class ProjectDockerLifecycleTests: XCTestCase {
         XCTAssertEqual(stop.runs.map(\.taskID), [task.id])
         await client.beforeStop { XCTAssertNil(runner.snapshots[task.id]?.pid) }
         await store.stop(stop)
+        XCTAssertEqual(store.noticeSeverity, .success)
         await client.expectEvents(["start db", "stop db"])
         XCTAssertFalse(store.isRunning(launch.id))
         XCTAssertNoThrow(try store.save(editing))

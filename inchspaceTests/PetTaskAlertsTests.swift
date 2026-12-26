@@ -50,6 +50,34 @@ final class PetTaskAlertsTests: XCTestCase {
         await store.prepareForTermination()
     }
 
+    func testOnlyCompleteModelReplyQualifiesForReplyNotification() {
+        let request = AIChatGeneration(conversationID: UUID(), messageID: UUID(), usesTools: true)
+        let reply = AIChatMessage(sequence: 2, role: .assistant, content: "模型回答",
+                                  model: "test-model", provider: "test-provider")
+
+        XCTAssertEqual(request.replyNotification(for: reply, state: .complete), .modelReply)
+        XCTAssertNil(request.replyNotification(for: reply, state: .stopped))
+        XCTAssertNil(request.replyNotification(
+            for: AIChatMessage(sequence: 2, role: .assistant, content: " \n", model: "test-model", provider: "test-provider"),
+            state: .complete
+        ))
+
+        request.replySource = .localUndo
+        XCTAssertEqual(request.replyNotification(for: reply, state: .complete), .localUndo)
+
+        request.replySource = .localToolResult
+        XCTAssertEqual(request.replyNotification(for: reply, state: .complete), .localToolResult)
+
+        request.replySource = .model
+        var submitted = reply
+        submitted.toolRecords = [AIChatToolRecord(tool: .startTask, state: .submitted, summary: "已提交")]
+        XCTAssertEqual(request.replyNotification(for: submitted, state: .complete), .submitted)
+        submitted.toolRecords = [AIChatToolRecord(tool: .startTask, state: .interrupted, summary: "已中断")]
+        XCTAssertEqual(request.replyNotification(for: submitted, state: .complete), .submitted)
+        submitted.toolRecords = [AIChatToolRecord(tool: .tasks, state: .completed, summary: "已查询")]
+        XCTAssertEqual(request.replyNotification(for: submitted, state: .complete), .modelReply)
+    }
+
     func testArchivePreviewDetectsChangesEvenBeyondItsShortSample() async throws {
         let root = try directory()
         let folder = root.appending(path: "workspace", directoryHint: .isDirectory)

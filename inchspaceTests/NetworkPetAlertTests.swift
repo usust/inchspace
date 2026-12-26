@@ -159,7 +159,7 @@ final class NetworkPetAlertTests: XCTestCase {
         let alert = try XCTUnwrap(f.sink.notice)
         alert.onDisplay?()
         let slow = NetworkHealthNotice(id: item.id, targetID: item.targetID, group: item.group,
-                                       title: "外网目标已连接，响应仍慢", detail: "连续 3 次超过阈值。", offline: false, slow: true)
+                                       title: "外网目标已连接，响应仍慢", detail: "连续 3 次明显变慢。", offline: false, slow: true)
         f.bridge.update([slow], recovered: [])
         XCTAssertFalse(alert.isValid())
         XCTAssertNil(f.sink.notice)

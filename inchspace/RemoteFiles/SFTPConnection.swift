@@ -139,6 +139,10 @@ final class SFTPConnection {
         try await verifyHost(label: jump == nil ? hostToken : "目标服务器 · \(server.endpoint)")
     }
 
+    nonisolated static func algorithmLabel(for publicKey: String) -> String {
+        publicKey.prefix { !$0.isWhitespace }.replacingOccurrences(of: "ssh-", with: "").uppercased()
+    }
+
     private func verifyHost(label: String) async throws {
         try checkActive()
         let key = try await readHostKey()
@@ -150,7 +154,7 @@ final class SFTPConnection {
             guard result.status == 0, let fingerprint = result.output.split(separator: " ").dropFirst().first else {
                 throw RemoteFileError.processFailed("无法计算服务器指纹。")
             }
-            let algorithm = key.prefix { $0 != " " }.replacingOccurrences(of: "ssh-", with: "").uppercased()
+            let algorithm = Self.algorithmLabel(for: key)
             let request = PendingHostTrust(host: label, algorithm: algorithm, fingerprint: String(fingerprint),
                                            keyLine: line, changed: !matching.isEmpty)
             throw request.changed ? RemoteFileError.hostKeyChanged(request) : RemoteFileError.hostNotTrusted(request)

@@ -30,6 +30,7 @@ struct ContentView: View {
     @State private var imageMetadata = ImageMetadataModel()
     @State private var workdays = WorkdaysModel()
     @State private var transferEstimate = TransferEstimateModel()
+    @State private var askAIPreparation: Task<Void, Never>?
     @StateObject private var archiveModel = ArchiveViewModel.shared
     @State private var cleaningQueue = ArchiveCleaningQueue()
     @StateObject private var repairModel = AppRepairViewModel()
@@ -61,6 +62,20 @@ struct ContentView: View {
                 let directory = notification.object as? URL
                 WorkspaceRoute.request(.terminal) { [terminalManager] in
                     if let directory { terminalManager.openLocalSession(directory: directory.path) }
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .inchspaceAskAI)) { notification in
+                guard let destination = notification.object as? SidebarDestination else { return }
+                let prompt = FeatureContextPrompt.initial(for: destination)
+                askAIPreparation?.cancel()
+                WorkspaceRoute.request(.aiChat) { [aiChat, terminalManager] in
+                    askAIPreparation = Task {
+                        let prepared = await aiChat.preparePetDraft(prompt, settings: terminalManager.aiSettings)
+                        guard !Task.isCancelled else { return }
+                        if !prepared, aiChat.startError == nil {
+                            aiChat.notice = "未能从当前功能准备提问草稿，请重试。"
+                        }
+                    }
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: .petRequest)) { _ in handlePetRequest() }
@@ -148,6 +163,8 @@ struct ContentView: View {
                               dependencies: ServerDependencies(sync: fileSyncStore, terminal: terminalManager, files: remoteFiles)) {
                 openSFTP($0, directory: nil)
             }
+        case .macLink:
+            MacLinkView(manager: serverManager, openSFTP: openSFTP)
         case .remoteFiles:
             RemoteFileView(model: remoteFiles.active, workspace: remoteFiles, serverManager: serverManager, openSSH: openSSH)
                 .id(remoteFiles.active.id)
@@ -243,16 +260,19 @@ struct ContentView: View {
 }
 
 extension AIChatStore {
-    func preparePetDraft(_ text: String, settings: TerminalAISettings) async {
-        guard !text.isEmpty else { return }
+    @discardableResult
+    func preparePetDraft(_ text: String, settings: TerminalAISettings) async -> Bool {
+        guard !text.isEmpty, !Task.isCancelled else { return false }
         await start(settings: settings)
         while starting {
-            do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+            guard !Task.isCancelled else { return false }
+            do { try await Task.sleep(for: .milliseconds(50)) } catch { return false }
         }
-        guard selected != nil, startError == nil else { return }
+        guard !Task.isCancelled, selected != nil, startError == nil else { return false }
         newChat()
-        guard let chat = selected, chat.info.isBlank else { return }
+        guard let chat = selected, chat.info.isBlank, !Task.isCancelled else { return false }
         updateDraft(text, in: chat)
+        return true
     }
 }
 

@@ -2,17 +2,51 @@ import AppKit
 import Network
 import SwiftUI
 
+enum HotspotCopyOutcome: Equatable {
+    case copied
+    case failed
+
+    init(didWrite: Bool) {
+        self = didWrite ? .copied : .failed
+    }
+
+    var announcement: String {
+        switch self {
+        case .copied: "已复制"
+        case .failed: "复制失败，请重试"
+        }
+    }
+
+    var errorMessage: String? {
+        switch self {
+        case .copied: nil
+        case .failed: "无法复制到剪贴板，请手动选择并复制。"
+        }
+    }
+}
+
+enum HotspotClipboardWriter {
+    static func copy(_ value: String, to pasteboard: NSPasteboard = .general) -> HotspotCopyOutcome {
+        pasteboard.clearContents()
+        return HotspotCopyOutcome(didWrite: pasteboard.setString(value, forType: .string))
+    }
+}
+
 struct HotspotAssistantView: WorkspacePage {
     @State private var network: HotspotNetwork?
     @State private var readFailed = false
     @State private var refreshID = 0
     @State private var settingsFailed = false
+    @State private var copyFailure: String?
 
     @State private var refreshing = true
     private let settingsPath = "系统设置 → 通用 → 共享 → 互联网共享"
 
     var pageContent: some View {
         AppPage(.form) {
+            if let copyFailure {
+                AppBanner(copyFailure, severity: .error, actionTitle: "关闭") { self.copyFailure = nil }
+            }
             if settingsFailed {
                 AppBanner("无法打开系统设置。请前往\(settingsPath)。", severity: .error, retry: openSharingSettings)
             }
@@ -77,9 +111,9 @@ struct HotspotAssistantView: WorkspacePage {
     private func refresh() { refreshing = true; refreshID += 1 }
 
     private func copy(_ value: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
-        AccessibilityNotification.Announcement("已复制").post()
+        let outcome = HotspotClipboardWriter.copy(value)
+        copyFailure = outcome.errorMessage
+        AccessibilityNotification.Announcement(outcome.announcement).post()
     }
 
     @ViewBuilder private func advice(_ advice: HotspotNetwork.Advice) -> some View {

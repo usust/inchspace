@@ -378,7 +378,7 @@ private struct OverviewConnections: View {
             Divider()
             syncRow
         }
-        .sheet(isPresented: $addingServer) { ServerEditorView(manager: servers, server: nil) { _ in } }
+        .sheet(isPresented: $addingServer) { ServerEditorView(manager: servers) { _ in } }
         .alert(item: $servers.presentedError) { error in
             Alert(title: Text(error.title), message: Text(error.message), dismissButton: .default(Text("好")))
         }

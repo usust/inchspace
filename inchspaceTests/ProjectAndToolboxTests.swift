@@ -35,6 +35,7 @@ final class ProjectAndToolboxTests: XCTestCase {
         try bytes.write(to: url)
         let store = ProjectStore(url: url)
         XCTAssertTrue(store.loadFailed)
+        XCTAssertEqual(store.noticeSeverity, .error)
         XCTAssertThrowsError(try store.save(.init(name: "new")))
         XCTAssertEqual(try Data(contentsOf: url), bytes)
     }
@@ -79,6 +80,7 @@ final class ProjectAndToolboxTests: XCTestCase {
         }
         XCTAssertEqual(started, [.launch(app)])
         XCTAssertTrue(store.notice?.contains("1/2") == true)
+        XCTAssertEqual(store.noticeSeverity, .warning)
         XCTAssertNil(store.launching)
         await store.launch(preview, resolve: { actions[$0] }) { _ in XCTFail("stale start") }
         let bytes = try String(contentsOf: url, encoding: .utf8)

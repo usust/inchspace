@@ -33,7 +33,9 @@ struct AIChatAssistantToggle: View {
             if enabled {
                 Section("插入提问示例") {
                     ForEach(SidebarDestination.allCases) { module in
-                        let tools = AIChatTool.allCases.filter { $0.destination == module }
+                        let tools = AIChatTool.allCases.filter {
+                            FeatureCapabilityRegistry.allows($0) && $0.destination == module
+                        }
                         if !tools.isEmpty {
                             Menu(module.title, systemImage: module.systemImage) {
                                 ForEach(tools, id: \.self) { tool in

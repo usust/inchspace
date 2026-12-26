@@ -126,6 +126,7 @@ extension AIChatPreferenceFields {
             let limit = kind.folderLimit
             fields.append(integer("petLimits.\(kind.rawValue)", "桌宠\(kind.title)阈值（\(limit.unit)，步长 \(limit.step)）",
                                   limit.initial, limit.range, step: limit.step,
+                                  risk: "更改后会调整已启用文件夹监视的触发阈值，可能增加或减少扫描结果和提醒。",
                                   get: { sink.limit(kind) }, set: { sink.setLimit($0, for: kind) }))
         }
         for item in PetClipboardType.allCases {
@@ -149,7 +150,7 @@ extension AIChatPreferenceFields {
         return fields
     }
 
-    private static func petRisk(_ kind: PetAlertKind) -> String? {
+    private static func petRisk(_ kind: PetAlertKind) -> String {
         if kind.clipboardSource { return "开启后会持续在本机识别新复制的剪贴板内容。" }
         if kind.petFolder != nil { return "开启后会监视对应本机文件夹，可能申请系统访问权限。" }
         switch kind {
@@ -162,7 +163,8 @@ extension AIChatPreferenceFields {
         case .weatherRain, .weatherSun: return "启用后会将所选城市的大致坐标发送给天气服务。"
         case .focus, .countdown: return "关闭会停止正在进行的计时。"
         case .dock: return "设置为跟随窗口时需要 macOS 辅助功能授权。"
-        default: return nil
+        default:
+            return "开启后会监听\(kind.title)相关事件，并可能在桌宠中显示状态摘要、进度或提醒；请核对提醒来源、频率与隐私内容。"
         }
     }
 }

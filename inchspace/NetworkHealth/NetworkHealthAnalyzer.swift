@@ -1,5 +1,31 @@
 import Foundation
 
+/// Compare a response with earlier successful observations on the same path. Keep these
+/// separate from the chart so reviews and a long incident cannot replace their own reference.
+private nonisolated struct LatencyHistory {
+    private var values: [Double] = []
+
+    var average: Double? {
+        guard values.count >= 5 else { return nil }
+        return values.reduce(0, +) / Double(values.count)
+    }
+
+    mutating func record(_ milliseconds: Double) {
+        values.append(milliseconds)
+        if values.count > 20 { values.removeFirst() }
+    }
+
+    func isSlow(_ milliseconds: Double, method: NetworkMethod, ongoing: Bool) -> Bool {
+        guard let average, average > 0, milliseconds > average else { return false }
+        let variance = values.reduce(0) { $0 + ($1 - average) * ($1 - average) } / Double(values.count)
+        // Allow the target's usual jitter. Small ICMP times vary more in proportion than HTTPS.
+        let margin = max(average * (method == .https ? 0.5 : 2), 2.5 * variance.squareRoot())
+        if milliseconds >= average + margin { return true }
+        // Avoid repeated recovery/alert pairs close to the boundary, while accepting usual highs.
+        return ongoing && milliseconds > average + 0.8 * margin && milliseconds > (values.max() ?? average)
+    }
+}
+
 /// One streak per target. A failed request and a slow but successful response are different observations.
 private nonisolated struct TargetHistory {
     var samples: [NetworkSample] = []
@@ -10,6 +36,13 @@ private nonisolated struct TargetHistory {
     private var streak: NetworkHealthStatus = .unknown
     private var count = 0
     private var since = Date.distantPast
+    private(set) var latency = LatencyHistory()
+
+    private func classify(_ sample: NetworkSample, method: NetworkMethod, automatic: Bool) -> NetworkHealthStatus {
+        if sample.isInconclusive { return .unknown }
+        guard sample.success, let ms = sample.milliseconds else { return .failed }
+        return automatic && latency.isSlow(ms, method: method, ongoing: incident != nil && slow) ? .slow : .normal
+    }
 
     mutating func interrupt(keepingSamples: Bool) {
         let previous = samples
@@ -28,11 +61,7 @@ private nonisolated struct TargetHistory {
         if sample.success { lastSuccess = date }
         samples.append(sample)
         if samples.count > 60 { samples.removeFirst() }
-        let result: NetworkHealthStatus
-        if sample.isInconclusive { result = .unknown }
-        else if !sample.success { result = .failed }
-        else if let ms = sample.milliseconds, ms > Double(target.threshold) { result = .slow }
-        else { result = .normal }
+        let result = classify(sample, method: target.method, automatic: automatic)
 
         guard automatic, result != .unknown else {
             var stopped = incident
@@ -45,7 +74,11 @@ private nonisolated struct TargetHistory {
         if result != streak || count == 0 { streak = result; since = date; count = 0 }
         count += 1
         if result == .normal {
-            guard var resolved = incident else { status = .normal; return nil }
+            guard var resolved = incident else {
+                if let ms = sample.milliseconds { latency.record(ms) }
+                status = .normal
+                return nil
+            }
             guard count >= 2 else { status = .recovering; return nil }
             resolved.end = date
             resolved.resolved = true
@@ -64,9 +97,9 @@ private nonisolated struct TargetHistory {
         let scope = target.group.title
         let title: String
         let detail: String
-        if isSlow, let ms = sample.milliseconds {
-            title = incident == nil ? "\(scope)目标响应较慢" : "\(scope)目标已连接，响应仍慢"
-            detail = "连续 3 次超过 \(target.threshold) ms，最近一次 \(Int(ms.rounded())) ms。"
+        if isSlow, let ms = sample.milliseconds, let average = latency.average {
+            title = incident == nil ? "\(scope)目标响应明显变慢" : "\(scope)目标已连接，响应仍慢"
+            detail = "近期平均 \(NetworkTrendStats.ms(average))，连续 3 次明显变慢，最近一次 \(NetworkTrendStats.ms(ms))。"
         } else {
             title = target.method == .gateway ? "内网网关未响应" : "\(scope)目标访问异常"
             let last = sample.failure?.title ?? "连接失败"
@@ -93,6 +126,7 @@ nonisolated struct NetworkHealthAnalyzer {
 
     func samples(for id: UUID) -> [NetworkSample] { histories[id]?.samples ?? [] }
     func lastSuccess(for id: UUID) -> Date? { histories[id]?.lastSuccess }
+    func recentAverage(for id: UUID) -> Double? { histories[id]?.latency.average }
     func status(for id: UUID) -> NetworkHealthStatus { histories[id]?.status ?? .unknown }
     func needsReview(_ id: UUID) -> Bool { status(for: id) == .recovering }
 
@@ -103,7 +137,8 @@ nonisolated struct NetworkHealthAnalyzer {
         if states.contains(.slow) { return .slow }
         if states.contains(.recovering) { return .recovering }
         if states.contains(.checking) { return .checking }
-        return states.allSatisfy { $0 == .normal } ? .normal : .unknown
+        // A gateway that cannot be identified or has never answered says nothing about its peers.
+        return states.contains(.normal) ? .normal : .unknown
     }
 
     mutating func record(_ measurement: NetworkMeasurement, for target: NetworkTarget, at date: Date,

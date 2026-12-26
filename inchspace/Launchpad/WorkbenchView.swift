@@ -102,14 +102,15 @@ struct WorkbenchView: WorkspacePage {
             if count > 0 {
                 Button(category.addTitle, systemImage: "plus", action: addCurrentCategory)
                     .appPrimaryToolbarAction().help("\(category.addTitle)（⌘N）")
-                    .disabled(openedGroupID != nil || reviewingUnavailable)
+                    .disabled(openedGroupID != nil || reviewingUnavailable || !dragCoordinator.state.allowsAdding)
+                    .accessibilityIdentifier("launchpad.add")
             }
         }
         .appCommands {
             if canFocusSearch {
                 AppCommand("搜索启动台收藏", key: "f") { if canFocusSearch { focusSearch += 1 } }
             }
-            if openedGroupID == nil && !reviewingUnavailable {
+            if openedGroupID == nil && !reviewingUnavailable && dragCoordinator.state.allowsAdding {
                 AppCommand(category.addTitle, key: "n", action: addCurrentCategory)
             }
             if count > 0 && !search.isVisible && !reviewingUnavailable && !dragCoordinator.state.isDragging {
@@ -286,6 +287,7 @@ struct WorkbenchView: WorkspacePage {
     }
 
     private func addCurrentCategory() {
+        guard canAddItem else { return }
         switch category {
         case .application: chooseApplications()
         case .directory: chooseDirectory()
@@ -352,6 +354,7 @@ struct WorkbenchView: WorkspacePage {
     }
 
     private func addSelection(_ items: [LaunchItem], inaccessible: [String] = []) {
+        guard canAddItem else { return }
         do {
             let duplicates = try repository.addBatch(items, capacity: currentCapacity)
             guard !duplicates.isEmpty || !inaccessible.isEmpty else { return }
@@ -404,6 +407,10 @@ struct WorkbenchView: WorkspacePage {
 
     private func present(_ error: Error) {
         presentedError = PresentedError(title: "无法完成操作", message: error.localizedDescription)
+    }
+
+    private var canAddItem: Bool {
+        dragCoordinator.state.allowsAdding && openedGroupID == nil && !reviewingUnavailable
     }
 }
 

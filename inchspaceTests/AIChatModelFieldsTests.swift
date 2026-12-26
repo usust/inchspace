@@ -103,6 +103,10 @@ final class AIChatModelFieldsTests: XCTestCase {
         let context = try XCTUnwrap(fields.first { $0.key == "ai.terminalContext" })
         let output = try XCTUnwrap(fields.first { $0.key == "ai.recentOutput" })
         let width = try XCTUnwrap(fields.first { $0.key == "ai.sidebarWidth" })
+        XCTAssertFalse(settings.terminalContextEnabled)
+        XCTAssertFalse(settings.recentOutputEnabled)
+        XCTAssertEqual(context.reset, .bool(false))
+        XCTAssertEqual(output.reset, .bool(false))
         try await output.write(.bool(false), nil)
         try await context.write(.bool(false), nil)
         do {

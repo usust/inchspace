@@ -104,7 +104,8 @@ final class AIChatPermissions {
         func matches(_ pattern: String) -> Bool {
             text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
         }
-        if matches(#"(?:先?别|不(?:要|用|许|需|可|必)).{0,12}(?:动|改|修|执|写|保存|设置|调|操作|应用|重启|启动|删除|变更|关|开|停|切换|撤销|更新|传输|同步)"#) ||
+        if matches(#"不(?:要|用|许|需|可|必).{0,12}(?:动|改|修|执|写|保存|设置|调|操作|应用|重启|启动|删除|变更|关|开|停|切换|撤销|更新|传输|同步)"#) ||
+            matches(#"(?:先别|(?<![识特类区告性个])别)(?:再|去|帮我|请|把|将|动|改|修|删|清|关|开|设|调|操|执|写|保|存|应|重|启|停|切|撤|更|传|同)"#) ||
             matches(#"(?:仅仅?|只)(?:看|读|查|问|说明|解释|告诉|想知道|想了解|要建议|要步骤)|怎么(?:样)?(?:才?能|可以|去)?(?:改|设|调|开|关|操作|撤销)|如何|能不能|可否|是否(?:能|可)|可以.{0,40}吗|假如|如果|模拟"#) ||
             matches(#"\b(?:what if|how (?:to|do|can)|do not|don['’]t|preview|dry[- ]?run|read[- ]?only|explain|summarize|translate)\b"#) { return true }
         if matches("预览") && !matches("预览.{0,40}(?:然后|再|之后|接着)(?:帮我|请|进行)?(?:改|调|设|清理|执行|创建|启用|关闭)") { return true }

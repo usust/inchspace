@@ -20,6 +20,12 @@ struct ImageMetadataView: WorkspacePage {
             }
         }
         .appWindowToolbar(.imageMetadata, subtitle: "本机只读检查，不显示字段值") {
+            if let report = model.report {
+                AppCopyButton("复制摘要", text: { LocalReportArtifact.imageMetadata(report).plainText })
+                    .labelStyle(.titleOnly)
+                    .disabled(model.isBusy || model.isChoosing)
+                    .help("复制不含文件名、路径和元数据字段值的聚合摘要")
+            }
             Button(model.isBusy ? "取消检查" : "清空", systemImage: "xmark.circle", action: model.clear)
                 .labelStyle(.titleOnly)
                 .disabled(model.isChoosing || (!model.isBusy && model.report == nil && model.errorMessage == nil))

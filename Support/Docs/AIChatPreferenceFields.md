@@ -9,7 +9,9 @@
 - **仅本机**表示模型只能收到状态摘要，配置原文留在本机。用户自己写进提问的内容仍会随消息发送给所选服务。
 - 除自动更新外，下表字段都支持 `reset: true` 恢复应用初始值。涉及风险的重置也需确认。旧值不受支持、正在拖动、注册快捷键失败或业务模块拒绝保存时，不会报告修改成功。
 
-「网络状态」提供 `shortcuts.toolNetworkHealth` 快捷键和 `petAlerts.networkHealth` 桌宠提醒开关。两项都不会启动请求。检测地址、自动监测和阈值由你在[网络状态](NetworkHealth.md)页配置。
+「网络状态」提供 `shortcuts.toolNetworkHealth` 快捷键和 `petAlerts.networkHealth` 桌宠提醒开关。两项都不会启动请求。检测地址、自动监测、检测间隔和超时时间由你在[网络状态](NetworkHealth.md)页配置。
+
+[Mac 互联](MacLink.md) 的快捷键 `shortcuts.toolMacLink` 只打开工具页面。你在本机开启「我的 Mac」后，寸空间会通过同一 Apple 账户的 iCloud 云盘自动发现其他已开启的 Mac。互联开关、账户信息、设备列表、文件夹授权、私有中继配置和远程协助授权均不属于智能助手可管理的偏好。
 
 ## 通用、启动台和布局
 
@@ -66,8 +68,8 @@
 | `pet.quietHours`、`pet.quietFullScreen`、`pet.quietStart`、`pet.quietEnd` | 免打扰及全屏暂停开关，24 小时制 `HH:mm`，开始与结束相同表示全天 | 常规 |
 | `pet.focusMinutes`、`pet.restMinutes`、`pet.countdownMinutes` | 专注 1–180 分钟、休息 1–60 分钟、倒计时 5、10、30 或 60 分钟 | 常规 |
 | `pet.breakMinutes`、`pet.waterMinutes`、`pet.eyeMinutes`、`pet.stretchMinutes` | 久坐、喝水、护眼、伸展，5–180 分钟，步长 5 | 常规 |
-| `petAlerts.*` | 每项 `PetAlertKind` 的开关，另有邮件 `petAlerts.mail`。例如 `petAlerts.aiActivity` 和 `petAlerts.aiApproval` | 一般为常规。邮件、日历、提醒事项、剪贴板和文件夹监视、Codex 记录、归档监视、Git、Docker、GitHub Actions、天气、窗口跟随、专注和倒计时开关需确认 |
-| `petLimits.screenshotClutter`、`petLimits.desktopClutter`、`petLimits.downloadBacklog`、`petLimits.largeDownloads` | 截图和桌面 5–500，下载积压 5–1000，步长均为 5。大文件 10–100000 MB，步长 10 | 常规，已有监视使用新阈值 |
+| `petAlerts.*` | 每项 `PetAlertKind` 的开关，另有邮件 `petAlerts.mail`。例如 `petAlerts.aiActivity` 和 `petAlerts.aiApproval` | 所有开关均需确认，可能申请系统权限、启动监听或改变桌宠提醒；具体影响见风险说明 |
+| `petLimits.screenshotClutter`、`petLimits.desktopClutter`、`petLimits.downloadBacklog`、`petLimits.largeDownloads` | 截图和桌面 5–500，下载积压 5–1000，步长均为 5。大文件 10–100000 MB，步长 10 | 需确认；已启用的文件夹监视会使用新阈值 |
 | `petClipboard.*`、`petDrop.*` | 分别按 `PetClipboardType` 和 `PetDropAction` 生成开关 | 识别范围变化需确认。拖放菜单显示项属常规，不会执行文件操作 |
 | `pet.dockerTarget`、`pet.githubActionsTarget` | 单个合法容器名或 `owner/repo`，清空可移除。已开启的监视会切换到新目标 | 仅本机，需确认 Docker 命令或 GitHub CLI 联网查询 |
 

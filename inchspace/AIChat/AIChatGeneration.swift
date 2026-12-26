@@ -3,7 +3,10 @@ import Foundation
 @MainActor
 final class AIChatGeneration {
     enum PetPhase: String { case thinking = "AI 正在思考", writing = "AI 正在回答", executing = "AI 正在执行工具", waiting = "AI 等待确认" }
+    enum ReplySource: Equatable { case model, localToolResult, localUndo }
+    enum ReplyNotification: Equatable { case modelReply, localToolResult, localUndo, submitted }
     private(set) var petPhase = PetPhase.thinking
+    var replySource = ReplySource.model
 
     func setPetPhase(_ phase: PetPhase, in chat: AIChatSession) {
         guard matches(chat), phase != petPhase else { return }
@@ -30,6 +33,17 @@ final class AIChatGeneration {
     func matches(_ chat: AIChatSession) -> Bool {
         chat.id == conversationID && chat.generation?.requestID == requestID && chat.messages.last?.id == messageID
     }
+
+    func replyNotification(for reply: AIChatMessage, state: AIChatMessage.State) -> ReplyNotification? {
+        guard state == .complete, !reply.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        switch replySource {
+        case .localToolResult: return .localToolResult
+        case .localUndo: return .localUndo
+        case .model:
+            return reply.toolRecords?.contains { [.submitted, .interrupted].contains($0.state) } == true
+                ? .submitted : .modelReply
+        }
+    }
 }
 
 extension AIChatStore {
@@ -55,6 +69,7 @@ extension AIChatStore {
         var record = AIChatToolRecord(tool: .undoSettings, state: .running, sharing: .withheld)
         let reply = AIChatMessage(sequence: question.sequence + 1, role: .assistant, content: "", state: .generating, toolRecords: [record])
         let request = AIChatGeneration(conversationID: chat.id, messageID: reply.id, usesTools: true)
+        request.replySource = .localUndo
         chat.generation = request
         recordTurn(in: chat, question: question, reply: reply, replacing: false, preserveDraft: true)
         request.setPetPhase(.executing, in: chat)
@@ -266,7 +281,7 @@ extension AIChatStore {
         if !reply.content.isEmpty { chat.info.preview = AIChatConversation.preview(from: reply.content) }
         save(chat, changes: [reply])
         historyRevision += 1
-        if state == .complete, !reply.content.isEmpty {
+        if request.replyNotification(for: reply, state: state) == .modelReply {
             notifyReplyReady(in: chat, sink: .shared)
         }
         if selected !== chat { chat.messages = [] }

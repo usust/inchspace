@@ -3,7 +3,7 @@ import XCTest
 @testable import inchspace
 
 nonisolated final class NetworkHealthSettingsTests: XCTestCase {
-    func testDefaultsGiveEachGroupItsOwnTargetsAndThresholds() {
+    func testDefaultsGiveEachGroupItsOwnTargetsWithFiveSecondTimeouts() {
         let settings = NetworkHealthSettings.initial
         XCTAssertNil(settings.validationError)
         XCTAssertEqual(settings.interval, 30)
@@ -16,17 +16,12 @@ nonisolated final class NetworkHealthSettingsTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(members.count, group == .lan ? 1 : 2)
             for member in members {
                 XCTAssertEqual(member.timeout, 5)
-                XCTAssertEqual(member.threshold, NetworkTarget.defaultThreshold(for: group, method: member.method))
                 if group != .lan {
                     XCTAssertEqual(member.method, .https)
                     XCTAssertNotNil(NetworkTarget.httpsURL(member.address))
                 }
             }
         }
-        XCTAssertEqual(NetworkTarget.defaultThreshold(for: .lan, method: .ping), 50)
-        XCTAssertEqual(NetworkTarget.defaultThreshold(for: .lan, method: .https), 500)
-        XCTAssertEqual(NetworkTarget.defaultThreshold(for: .internet, method: .https), 500)
-        XCTAssertEqual(NetworkTarget.defaultThreshold(for: .external, method: .https), 1000)
     }
 
     func testConfigurationRoundTripPreservesTargetIDsOrderAndIndependentPreferences() throws {
@@ -37,7 +32,7 @@ nonisolated final class NetworkHealthSettingsTests: XCTestCase {
         settings.targets.reverse()
         settings.targets[0].enabled = false
         settings.targets.insert(.init(group: .lan, name: "存储", method: .ping, address: "10.0.0.10",
-                                      timeout: 8, threshold: 40, alerts: false), at: 0)
+                                      timeout: 8, alerts: false), at: 0)
         XCTAssertNil(settings.validationError)
         let data = try JSONEncoder().encode(settings)
         let restored = try JSONDecoder().decode(NetworkHealthSettings.self, from: data)
@@ -47,6 +42,31 @@ nonisolated final class NetworkHealthSettingsTests: XCTestCase {
         XCTAssertEqual(restored.enabledTargets.first?.alerts, false)
         XCTAssertFalse(restored.enabledTargets.contains { $0.group == .internet })
         XCTAssertNil(restored.validationError)
+    }
+
+    func testLegacySettingsDiscardOnlyTheFixedLatencyThreshold() throws {
+        let id = UUID()
+        let legacy = Data("""
+        {
+          "interval": 45,
+          "groups": ["lan", {"name": "办公室", "enabled": true},
+                     "internet", {"name": "公网", "enabled": false},
+                     "external", {"name": "外网", "enabled": true}],
+          "targets": [{"id": "\(id)", "group": "lan", "name": "存储", "method": "ping", "address": "10.0.0.10",
+                       "timeout": 8, "threshold": 40, "enabled": true, "alerts": false}]
+        }
+        """.utf8)
+        let restored = try JSONDecoder().decode(NetworkHealthSettings.self, from: legacy)
+        XCTAssertNil(restored.validationError)
+        XCTAssertEqual(restored.interval, 45)
+        XCTAssertEqual(restored.name(for: .lan), "办公室")
+        XCTAssertFalse(restored.isEnabled(.internet))
+        XCTAssertEqual(restored.targets, [NetworkTarget(id: id, group: .lan, name: "存储", method: .ping,
+                                                       address: "10.0.0.10", timeout: 8, alerts: false)])
+
+        let saved = try JSONEncoder().encode(restored)
+        XCTAssertFalse(String(decoding: saved, as: UTF8.self).contains("\"threshold\""))
+        XCTAssertEqual(try JSONDecoder().decode(NetworkHealthSettings.self, from: saved), restored)
     }
 
     func testGroupSwitchPreservesPerTargetChoicesAndValidatesAllDisabledEntries() {
@@ -142,7 +162,7 @@ nonisolated final class NetworkHealthSettingsTests: XCTestCase {
         XCTAssertNotNil(settings.validationError)
     }
 
-    func testTargetNameTimingAndThresholdBoundaries() {
+    func testTargetNameAndTimeoutBoundaries() {
         var target = NetworkTarget(group: .lan, name: "路由器", method: .gateway)
         for name in ["", " \t ", "A\nB", "a\u{0}b", String(repeating: "字", count: 33)] {
             target.name = name
@@ -152,11 +172,6 @@ nonisolated final class NetworkHealthSettingsTests: XCTestCase {
         for timeout in [0, 1, 30, 31] {
             target.timeout = timeout
             XCTAssertEqual(target.validationError == nil, (1...30).contains(timeout))
-        }
-        target.timeout = 5
-        for threshold in [0, 1, 30_000, 30_001] {
-            target.threshold = threshold
-            XCTAssertEqual(target.validationError == nil, (1...30_000).contains(threshold))
         }
     }
 

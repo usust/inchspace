@@ -51,6 +51,28 @@ final class DesktopPetControllerTests: XCTestCase {
         XCTAssertTrue(DesktopPetController(defaults: defaults, monitor: monitor).isEnabled)
     }
 
+    func testTerminationPreservesOnlySafeMissedSummaryUntilNextLaunch() throws {
+        let defaults = try makeDefaults()
+        let alerts = PetAlertSink(defaults: defaults, factory: { _, _ in nil })
+        alerts.options.keepMissed = true
+        alerts.setEnabled(.servers, true)
+        alerts.setPetVisible(true)
+        alerts.remember(alert: PetAlert(kind: .servers, title: "生产数据库", detail: "prod-db.internal",
+                                        mood: .offline, actions: [PetAlertAction("停止服务", destructive: true) {}]))
+        let pet = DesktopPetController(defaults: defaults, monitor: FakePetMonitor(), alerts: alerts)
+        pet.prepareForTermination()
+
+        let restored = PetAlertSink(defaults: defaults, factory: { _, _ in nil })
+        XCTAssertEqual(restored.missed.count, 1)
+        XCTAssertEqual(restored.missed.first?.alert?.title, "服务器断连")
+        XCTAssertEqual(restored.missed.first?.alert?.detail, "连接状态异常，请打开寸空间查看。")
+        XCTAssertTrue(restored.missed.first?.alert?.actions.isEmpty == true)
+
+        restored.setPetVisible(true)
+        restored.setPetVisible(false)
+        XCTAssertTrue(PetAlertSink(defaults: defaults, factory: { _, _ in nil }).missed.isEmpty)
+    }
+
     func testOverridesFollowDeviceIdentityAndIgnoreMissingOutput() throws {
         let monitor = FakePetMonitor()
         let pet = DesktopPetController(defaults: try makeDefaults(), monitor: monitor)

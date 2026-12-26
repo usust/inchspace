@@ -64,6 +64,8 @@ struct Server: Codable, Identifiable, Hashable, Sendable {
     var credentialID: UUID
     var operatingSystem: ServerOperatingSystem = .linux
     var jumpHostID: UUID?
+    // A missing value preserves the automatic status checks of existing connections.
+    var skipsAutomaticChecks: Bool?
     var connectionTimeout = 8
     var keepAliveInterval = 60
     var notes = ""
@@ -71,6 +73,11 @@ struct Server: Codable, Identifiable, Hashable, Sendable {
     var updatedAt = Date()
 
     var endpoint: String { "\(user)@\(host):\(port)" }
+
+    nonisolated static func isValidMacLoginUser(_ user: String) -> Bool {
+        user.utf8.count <= 255 && user.wholeMatch(of: #/[A-Za-z0-9_][A-Za-z0-9_.-]*/#) != nil
+    }
+
     func savedConnection(in servers: [Server]) -> Server? {
         servers.first { $0.id == id && $0.endpoint == endpoint && $0.jumpHostID == jumpHostID }
     }

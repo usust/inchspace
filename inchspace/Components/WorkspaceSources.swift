@@ -96,7 +96,7 @@ enum WorkspaceSearchKind: String, CaseIterable, Identifiable {
     case app = "应用", folder = "目录", website = "网站", python = "Python 环境", conversation = "AI 对话"
     var id: Self { self }
     static let shortcuts: [Self] = [.all, .app, .folder, .website]
-    static let global = allCases.filter { $0 != .conversation }
+    static let global = allCases
 }
 
 /// Per-window bounded cache. Invalidation depends only on searchable labels, IDs, and recent order.

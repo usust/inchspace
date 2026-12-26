@@ -241,6 +241,7 @@ final class ProjectNavigationTests: XCTestCase {
             }
             XCTAssertEqual(executed, [refs[0]], mode)
             XCTAssertTrue(store.notice?.contains("1/3") == true)
+            XCTAssertEqual(store.noticeSeverity, .warning)
             XCTAssertNil(store.launching)
             XCTAssertNil(store.launchProgress)
             XCTAssertFalse(store.stopping)

@@ -33,7 +33,9 @@ final class TerminalAISettings: ObservableObject {
         static let redaction = prefix + "redaction"
         static let permission = prefix + "permission"
         static let width = prefix + "sidebarWidth"
+        static let privacyConsentVersion = prefix + "privacyConsentVersion"
     }
+    private static let currentPrivacyConsentVersion = 1
 
     init(defaults: UserDefaults = .standard, keyStore: (any TerminalAIKeyStore)? = nil) {
         self.defaults = defaults
@@ -68,8 +70,9 @@ final class TerminalAISettings: ObservableObject {
         providerProfiles = loadedProfiles
         activeProviderID = active.id
         configuration = active.configuration
-        terminalContextEnabled = defaults.object(forKey: Key.context) as? Bool ?? true
-        recentOutputEnabled = defaults.object(forKey: Key.output) as? Bool ?? true
+        let hasExplicitPrivacyConsent = defaults.integer(forKey: Key.privacyConsentVersion) >= Self.currentPrivacyConsentVersion
+        terminalContextEnabled = hasExplicitPrivacyConsent && (defaults.object(forKey: Key.context) as? Bool ?? false)
+        recentOutputEnabled = hasExplicitPrivacyConsent && (defaults.object(forKey: Key.output) as? Bool ?? false)
         secretRedactionEnabled = defaults.object(forKey: Key.redaction) as? Bool ?? true
         let storedPermission = TerminalAICommandPermission(rawValue: defaults.string(forKey: Key.permission) ?? "") ?? .askEveryTime
         permission = storedPermission == .autoApproveSession ? .askEveryTime : storedPermission
@@ -181,6 +184,7 @@ final class TerminalAISettings: ObservableObject {
         defaults.set(terminalContextEnabled, forKey: Key.context)
         defaults.set(recentOutputEnabled, forKey: Key.output)
         defaults.set(secretRedactionEnabled, forKey: Key.redaction)
+        defaults.set(Self.currentPrivacyConsentVersion, forKey: Key.privacyConsentVersion)
         if permission != .autoApproveSession { defaults.set(permission.rawValue, forKey: Key.permission) }
         defaults.set(min(max(sidebarWidth, 320), 520), forKey: Key.width)
     }
